@@ -91,6 +91,7 @@ struct ph_transfer_card {
     /* While receiving: Cancel, then Stop receiving / Keep to confirm. */
     SDL_Rect cancel_r, keep_r;
     bool hot_cancel, hot_keep, confirming, cancel_requested;
+    bool put_away; /* closed while this batch arrives: it stays away until the batch ends */
     SDL_Rect open_r, show_r, close_r;
 };
 
@@ -790,6 +791,7 @@ void ph_transfer_card_receiving(ph_transfer_card *c, const char *name, unsigned 
         c->item_count = 0;
         c->partial_of = 0;
         c->confirming = false;
+        c->put_away = false;
         c->batch = true;
         c->received = false;
         c->expanded = false;
@@ -805,7 +807,8 @@ void ph_transfer_card_receiving(ph_transfer_card *c, const char *name, unsigned 
     c->total = SDL_max(total, c->done);
     c->touch = now;
     c->dirty = true;
-    appear(c, now);
+    if (!c->put_away)
+        appear(c, now);
 }
 
 void ph_transfer_card_saved(ph_transfer_card *c, const char *path, int total, bool can_show, Uint64 now)
@@ -845,7 +848,11 @@ void ph_transfer_card_saved(ph_transfer_card *c, const char *path, int total, bo
     }
     c->touch = now;
     c->dirty = true;
-    appear(c, now);
+    /* Put away mid-batch: only the summary at the end comes back. */
+    if (!c->put_away || c->received) {
+        c->put_away = false;
+        appear(c, now);
+    }
 }
 
 void ph_transfer_card_dismiss(ph_transfer_card *c, Uint64 now)
@@ -1026,6 +1033,9 @@ bool ph_transfer_card_event(ph_transfer_card *c, const SDL_Event *event, Uint64 
             paint(c, now);
             c->touch = now;
         } else if (close) {
+            /* Closed while it arrives: no more progress pops up for this batch. */
+            if (!c->received)
+                c->put_away = true;
             ph_transfer_card_dismiss(c, now);
         } else if (open) {
             open_external(c->path);

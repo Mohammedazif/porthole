@@ -606,6 +606,10 @@ static void run_drag(void)
         DWORD effect = DROPEFFECT_NONE;
         SDL_CaptureMouse(SDL_FALSE);
         ReleaseCapture();
+        /* Windows draws the file under the pointer from here; Porthole's own
+         * preview would stay behind, frozen, while the drag runs. */
+        if (skip_window)
+            ShowWindow(skip_window, SW_HIDE);
         HRESULT hr = SHDoDragDrop(owner, data, NULL, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
         dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
         PH_LOGI("photo pull: dragged out of Porthole, %s", dropped ? "dropped into another app" : "not dropped");

@@ -1,5 +1,6 @@
 #include "app.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <openssl/rand.h>
 #include <signal.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
 #endif
@@ -503,8 +505,10 @@ static void screen_connected(void *user, const char *address)
     atomic_store(&a->held_pending, 0);
     bool announce = started && a->src.current != PH_SRC_USB && !a->src.have_wifi;
     pthread_mutex_unlock(&a->src_lock);
-    if (started)
+    if (started) {
         ph_origin_screen_live(a->origin, channel_epoch, true);
+        ph_inbox_screen_shared(a->inbox, true);
+    }
     if (announce) {
         char name[64];
         ph_origin_phone_name(a->origin, name, sizeof name);
@@ -614,6 +618,7 @@ static void screen_disconnected(void *user)
     app *a = user;
 
     ph_origin_screen_live(a->origin, channel_epoch, false);
+    ph_inbox_screen_shared(a->inbox, false);
     pthread_mutex_lock(&a->src_lock);
     if (a->src.current == PH_SRC_BROADCAST)
         ph_audio_flush(a->audio);
@@ -1117,6 +1122,22 @@ static bool on_picture(const app *a, int x, int y)
 {
     double vx, vy;
     return ph_window_picture_point(a->win, x, y, &vx, &vy);
+}
+
+/* Whether path is inside the folder dragged originals are kept in (either
+ * slash, any case: Windows hands back its own spelling). */
+static bool from_pull_dir(app *a, const char *path)
+{
+    size_t n = strlen(a->pull_dir);
+    if (!n || strlen(path) <= n)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char x = path[i] == '\\' ? '/' : (char)tolower((unsigned char)path[i]);
+        char y = a->pull_dir[i] == '\\' ? '/' : (char)tolower((unsigned char)a->pull_dir[i]);
+        if (x != y)
+            return false;
+    }
+    return path[n] == '/' || path[n] == '\\';
 }
 
 static bool ensure_pull_dir(app *a)
@@ -1671,10 +1692,16 @@ static bool ask_rect(app *a, ph_rect picture, bool with_screen)
                   && thumb_rect(a->pull_frame, a->pull_screen, screen.thumb)
                   && detail_rect(a->pull_frame, a->pull_screen, screen.detail);
     screen.aspect = have_screen ? (double)a->pull_screen.w / (double)a->pull_screen.h : 0;
-    if (!ensure_pull_dir(a)
+    /* Each drag gets its own folder, so the original keeps its own name
+     * (not 2-IMG_0042.JPG) wherever it is dropped. */
+    char dir[700];
+    static unsigned pulls;
+    if (!ensure_pull_dir(a) ||
+        snprintf(dir, sizeof dir, "%s/%llu-%u", a->pull_dir, (unsigned long long)time(NULL), ++pulls) >=
+            (int)sizeof dir ||
+        (ph_mkdir(dir) != 0 && errno != EEXIST)
         || !ph_origin_ask(a->origin, hash, aspect, have_thumb ? thumb : NULL,
-                          have_detail ? detail : NULL, have_screen ? &screen : NULL,
-                          a->pull_dir))
+                          have_detail ? detail : NULL, have_screen ? &screen : NULL, dir))
         return false;
     PH_LOGI("photo pull: item %dx%d aspect %.4f hash %016llx%s", picture.w, picture.h, aspect,
             (unsigned long long)hash, have_screen ? " (and the whole screen)" : "");
@@ -3347,7 +3374,12 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
         break;
     case SDL_DROPFILE:
         if (e->drop.file) {
-            queue_pc_file(a, e->drop.file);
+            /* A photo dragged out of Porthole and let go over Porthole again:
+             * it came from the iPhone, so it isn't sent back. */
+            if (from_pull_dir(a, e->drop.file))
+                PH_LOGI("photo pull: dropped back onto Porthole; not sent to the iPhone");
+            else
+                queue_pc_file(a, e->drop.file);
             SDL_free(e->drop.file);
         }
         break;

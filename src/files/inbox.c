@@ -57,6 +57,7 @@ struct ph_inbox {
     pthread_mutex_t client_lock;
     atomic_bool stop, disconnect;
     atomic_bool cancel; /* the person cancelled the batch arriving now */
+    atomic_bool shared; /* the screen is shared: read files at a gentler pace */
     ph_inbox_item item;
 };
 
@@ -125,7 +126,29 @@ static bool receive_file(ph_inbox *in, int fd, const char *path, unsigned long l
     bool ok = out != NULL;
     double next_update = ph_metrics_now_ms() + 200;
     uint64_t idle = first_wait_ms > INBOX_IDLE_MS ? first_wait_ms : INBOX_IDLE_MS;
+    double pace_start = 0, paced = 0;
     while (ok && size > 0) {
+        /* While the screen is shared, reading slower makes the iPhone send
+         * slower too, so the picture and the controls go first. */
+        if (atomic_load(&in->shared)) {
+            double now = ph_metrics_now_ms();
+            if (!pace_start || now - pace_start > 2000) {
+                pace_start = now;
+                paced = 0;
+            }
+            double due = paced / 12e6 * 1000 - (now - pace_start);
+            if (due > 1) {
+                int ms = due > 100 ? 100 : (int)due;
+#ifdef _WIN32
+                Sleep((DWORD)ms);
+#else
+                struct timespec pause = {0, ms * 1000000L};
+                nanosleep(&pause, NULL);
+#endif
+            }
+        } else {
+            pace_start = 0;
+        }
         size_t want = size < sizeof chunk ? (size_t)size : sizeof chunk;
         int got;
 
@@ -141,6 +164,7 @@ static bool receive_file(ph_inbox *in, int fd, const char *path, unsigned long l
             ok = false;
         else {
             idle = INBOX_IDLE_MS;
+            paced += got;
             size -= (unsigned long long)got;
             if (resume) {
                 in->item.bytes = in->item.total - size;
@@ -813,6 +837,12 @@ void ph_inbox_stop(ph_inbox *in)
     ph_sock_close(in->listen_fd);
     pthread_mutex_destroy(&in->client_lock);
     free(in);
+}
+
+void ph_inbox_screen_shared(ph_inbox *in, bool shared)
+{
+    if (in)
+        atomic_store(&in->shared, shared);
 }
 
 void ph_inbox_cancel(ph_inbox *in)

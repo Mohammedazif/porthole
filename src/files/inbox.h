@@ -40,6 +40,9 @@ typedef struct ph_inbox_callbacks {
 
 /* Saves batches under dir, each in its own folder. */
 ph_inbox *ph_inbox_start(const char *dir, const ph_inbox_callbacks *callbacks);
+/* While the screen is shared, files from the iPhone are read no faster than
+ * 12 MB/s, so the picture keeps its share of the Wi-Fi. */
+void ph_inbox_screen_shared(ph_inbox *inbox, bool shared);
 /* Stops the batch arriving now, as the person asked: what arrived is deleted. */
 void ph_inbox_cancel(ph_inbox *inbox);
 void ph_inbox_disconnect(ph_inbox *inbox);
