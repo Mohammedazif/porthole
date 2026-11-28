@@ -512,7 +512,7 @@ static void test_chunked_yield(ph_origin *origin, int fd, const char *path, cons
     CHECK(sscanf(reply, "PUSH3 %32s", again) == 1 && !strcmp(again, transfer));
     snprintf(command, sizeof command, "OFFSET %s %llu\n", transfer, got);
     say(fd, command);
-    while (got < 300000) {
+    while (got < 8000000) {
         line(fd, reply, sizeof reply);
         int length;
         CHECK(sscanf(reply, "CHUNK %d", &length) == 1 && length > 0);
@@ -524,7 +524,7 @@ static void test_chunked_yield(ph_origin *origin, int fd, const char *path, cons
             got += (unsigned long long)n;
         }
     }
-    CHECK(got == 300000);
+    CHECK(got == 8000000);
     snprintf(command, sizeof command, "SAVED %s\n", transfer);
     say(fd, command);
     expect_result(origin, 1);
@@ -1037,7 +1037,10 @@ int main(int argc, char **argv)
     test_screen_channel(o);
     test_chunked_send(o, phone, path_a);
     test_chunked_stop(o, phone, path_a);
-    test_chunked_yield(o, phone, path_a, dir);
+    char path_big[1200];
+    snprintf(path_big, sizeof path_big, "%s/big.mov", dir);
+    write_file(path_big, 8000000); /* long enough that a drag arrives mid-file */
+    test_chunked_yield(o, phone, path_big, dir);
     CHECK(ph_origin_ask(o, 0x1234, 1.0, NULL, NULL, NULL, dir));
     char original[256];
     line(phone, original, sizeof original);

@@ -499,9 +499,46 @@ static HWND window_handle(SDL_Window *window)
     return info.info.win.window;
 }
 
+/* UTF-8 to UTF-16, with every / turned into \ (the shell refuses a path
+ * that mixes them, and Porthole's own paths do). */
 static bool wide(const char *utf8, wchar_t *out, int cap)
 {
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out, cap) > 0;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out, cap) <= 0)
+        return false;
+    for (wchar_t *c = out; *c; c++)
+        if (*c == L'/')
+            *c = L'\\';
+    return true;
+}
+
+/* The files (one per line) as CF_HDROP: a DROPFILES header, each path in
+ * UTF-16, and an extra 0 at the end. NULL when it can't be made. */
+static HGLOBAL file_list(const char *paths)
+{
+    static wchar_t list[1 << 15];
+    char copy[1 << 15];
+    size_t chars = 0;
+    snprintf(copy, sizeof copy, "%s", paths);
+    for (char *line = copy, *next; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next)
+            *next++ = 0;
+        if (!wide(line, list + chars, (int)(sizeof list / sizeof list[0] - chars - 1)))
+            return NULL;
+        chars += wcslen(list + chars) + 1;
+    }
+    if (!chars)
+        return NULL;
+    list[chars++] = 0;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+    if (!memory)
+        return NULL;
+    DROPFILES *drop = GlobalLock(memory);
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    memcpy((char *)drop + sizeof(DROPFILES), list, chars * sizeof(wchar_t));
+    GlobalUnlock(memory);
+    return memory;
 }
 
 /* The files, one per line, as the shell's own data object (what File
@@ -531,6 +568,22 @@ static IDataObject *shell_data(void)
     }
     for (UINT i = 0; i < count; i++)
         CoTaskMemFree(items[i]);
+    if (data)
+        return data;
+    /* The shell couldn't describe them: a plain file list, which is what
+     * apps take from a drop of files anyway. */
+    if (FAILED(SHCreateDataObject(NULL, 0, NULL, NULL, &ph_iid_data_object, (void **)&data)) || !data)
+        return NULL;
+    HGLOBAL list = file_list(drag_paths);
+    FORMATETC format = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium = {.tymed = TYMED_HGLOBAL};
+    medium.hGlobal = list;
+    if (!list || FAILED(data->lpVtbl->SetData(data, &format, &medium, TRUE))) {
+        if (list)
+            GlobalFree(list);
+        data->lpVtbl->Release(data);
+        return NULL;
+    }
     return data;
 }
 
@@ -650,30 +703,9 @@ bool ph_xdnd_copy_files(const char *paths)
 {
     if (!paths || !paths[0])
         return false;
-    /* CF_HDROP: a DROPFILES header, then each path in UTF-16, then an extra 0. */
-    size_t chars = 0;
-    char copy[1 << 15];
-    snprintf(copy, sizeof copy, "%s", paths);
-    wchar_t list[1 << 15];
-    for (char *line = copy, *next; line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next)
-            *next++ = 0;
-        int got = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line, -1, list + chars,
-                                      (int)(sizeof list / sizeof list[0] - chars - 1));
-        if (got <= 0)
-            return false;
-        chars += (size_t)got;
-    }
-    list[chars++] = 0;
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+    HGLOBAL memory = file_list(paths);
     if (!memory)
         return false;
-    DROPFILES *drop = GlobalLock(memory);
-    drop->pFiles = sizeof(DROPFILES);
-    drop->fWide = TRUE;
-    memcpy((char *)drop + sizeof(DROPFILES), list, chars * sizeof(wchar_t));
-    GlobalUnlock(memory);
     HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
     if (effect) {
         *(DWORD *)GlobalLock(effect) = DROPEFFECT_COPY;

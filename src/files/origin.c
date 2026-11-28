@@ -1758,12 +1758,29 @@ void ph_origin_cancel_push(ph_origin *o)
     if (!o)
         return;
     pthread_mutex_lock(&o->lock);
-    /* Stops the file moving now and drops the ones waiting behind it. */
+    /* Stops the file moving now; the ones waiting behind it still go. */
     o->push_cancel = true;
-    for (int i = 0; i < o->push_count; i++)
-        append_result(o, PH_SEND_CANCELED, &o->push_queue[i]);
-    o->push_count = 0;
     pthread_mutex_unlock(&o->lock);
+}
+
+bool ph_origin_cancel_queued(ph_origin *o, uint64_t history_id, const char *transfer_id)
+{
+    bool found = false;
+    if (!o)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    for (int i = 0; i < o->push_count && !found; i++) {
+        ph_origin_send *job = &o->push_queue[i];
+        if ((history_id && job->history_id == history_id) ||
+            (transfer_id && transfer_id[0] && !strcmp(job->id, transfer_id))) {
+            append_result(o, PH_SEND_CANCELED, job);
+            memmove(job, job + 1, sizeof *job * (size_t)(o->push_count - i - 1));
+            o->push_count--;
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&o->lock);
+    return found;
 }
 
 ph_origin_send_state ph_origin_take_send(ph_origin *o, ph_origin_send *send)

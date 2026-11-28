@@ -73,6 +73,8 @@ void ph_origin_forget(ph_origin *origin);
 bool ph_origin_put_file(ph_origin *origin, const char *path);
 bool ph_origin_restart_file(ph_origin *origin, const char *path);
 void ph_origin_cancel_push(ph_origin *origin);
+/* Takes a file that hasn't started yet out of the queue; false if it isn't there. */
+bool ph_origin_cancel_queued(ph_origin *origin, uint64_t history_id, const char *transfer_id);
 
 typedef struct ph_origin_send {
     uint64_t history_id, bytes, confirmed;

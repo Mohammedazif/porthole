@@ -68,6 +68,7 @@ struct ph_workspace {
     ui_hit hits[PH_WORKSPACE_MAX_CONTROLS];
     ui_hit pressed, focused;
     int hits_n, section, filter, scroll, theme, confirm;
+    uint64_t confirm_id; /* the history record a question is about */
     int scroll_limit;
     uint64_t revision;
     size_t cursor, anchor;
@@ -249,13 +250,18 @@ static void copy_button(ph_workspace *u, SDL_Rect b, int action, bool enabled)
                             : action == PH_WORKSPACE_COPY_CODE ? "Copy connection code"
                                                               : "Copy certificate fingerprint");
 }
-static void close_button(ph_workspace *u, int x, int y, int action)
+static void close_button_for(ph_workspace *u, int x, int y, int action, uint64_t id)
 {
     SDL_Rect b = {x, y, 28, 28};
     ph_icon_draw(u->renderer, PH_ICON_CLOSE, (SDL_Rect){x + 5, y + 5, 18, 18}, u->muted);
-    hit(u, b, action, 0, action == PH_WORKSPACE_CANCEL_SEND      ? "Cancel send"
-                         : action == PH_WORKSPACE_CANCEL_RECEIVE ? "Stop receiving"
-                                                                 : "Close");
+    hit(u, b, action, id, action == PH_WORKSPACE_CANCEL_SEND      ? "Cancel send"
+                          : action == PH_WORKSPACE_CANCEL_RECEIVE ? "Stop receiving"
+                          : action == PH_WORKSPACE_DEQUEUE        ? "Remove from the queue"
+                                                                  : "Close");
+}
+static void close_button(ph_workspace *u, int x, int y, int action)
+{
+    close_button_for(u, x, y, action, 0);
 }
 static void status_dot(ph_workspace *u, int x, int y, bool good)
 {
@@ -757,8 +763,9 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             snprintf(sub, sizeof sub, "%s · %s %.128s", size, f->incoming ? "From" : "To", who);
             int right = b.w > 420 ? 120 : 86;
             file_badge(u, (SDL_Rect){b.x + 2, cy + 13, 34, 40}, f->name);
-            bool cancellable = f->state == PH_TRANSFER_ACTIVE &&
-                               (f->incoming ? u->live.incoming_file[0] != 0 : u->live.active_file[0] != 0);
+            bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
+            bool cancellable = queued || (f->state == PH_TRANSFER_ACTIVE &&
+                               (f->incoming ? u->live.incoming_file[0] != 0 : u->live.active_file[0] != 0));
             fitted_label(u, f->name, b.x + 50, cy + 12, b.w - right - 58 - (cancellable ? 34 : 0), 13, true,
                          u->ink);
             ph_icon_draw(u->renderer, f->incoming ? PH_ICON_RECEIVE : PH_ICON_SEND,
@@ -788,8 +795,10 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             /* The file going to the iPhone now can be stopped from its row,
              * however it started (sent, retried, or continued by itself). */
             if (cancellable)
-                close_button(u, edge - SDL_min(state_width, right - 10) - 34, cy + 6,
-                             f->incoming ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_CANCEL_SEND);
+                close_button_for(u, edge - SDL_min(state_width, right - 10) - 34, cy + 6,
+                                 queued ? PH_WORKSPACE_DEQUEUE
+                                 : f->incoming ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_CANCEL_SEND,
+                                 f->id);
             line(u, b.x + 12, cy + 65, b.w - 24);
         }
         cy += 66;
@@ -2485,15 +2494,16 @@ static void confirmation(ph_workspace *u)
                UI_CONFIRM, 0, true, true);
         return;
     }
-    if (u->confirm == 13 || u->confirm == 14) {
-        bool sending = u->confirm == 13;
-        text(u, sending ? "Cancel sending?" : "Stop receiving?", box.x + 22, box.y + 25, box.w - 70, 21,
-             true, u->ink);
-        text(u, sending ? "What reached the iPhone is deleted. You can send it again any time."
-                        : "What has arrived on this PC is deleted. Files already saved are kept.",
+    if (u->confirm == 13 || u->confirm == 14 || u->confirm == 15) {
+        bool sending = u->confirm == 13, queued = u->confirm == 15;
+        text(u, queued ? "Remove from the queue?" : sending ? "Cancel sending?" : "Stop receiving?", box.x + 22,
+             box.y + 25, box.w - 70, 21, true, u->ink);
+        text(u, queued    ? "It hasn't started yet and won't be sent. You can send it again any time."
+                : sending ? "What reached the iPhone is deleted. You can send it again any time."
+                          : "What has arrived on this PC is deleted. Files already saved are kept.",
              box.x + 22, box.y + 69, box.w - 44, 13, false, u->muted);
-        button(u, (SDL_Rect){box.x + 22, box.y + 153, 164, 34}, sending ? "Cancel sending" : "Stop receiving",
-               UI_CONFIRM, 0, true, true);
+        button(u, (SDL_Rect){box.x + 22, box.y + 153, 164, 34},
+               queued ? "Remove" : sending ? "Cancel sending" : "Stop receiving", UI_CONFIRM, 0, true, true);
         return;
     }
     if (u->confirm == 11) {
@@ -2660,12 +2670,15 @@ static void activate(ph_workspace *u, ui_hit h)
     bool had_error = u->error[0];
     u->error[0] = 0;
     /* Cancelling asks first. */
-    if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE) {
-        u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : 14;
+    if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE || a == PH_WORKSPACE_DEQUEUE) {
+        u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : a == PH_WORKSPACE_CANCEL_RECEIVE ? 14 : 15;
+        u->confirm_id = h.id;
         return;
     }
-    if (a == UI_CONFIRM && (u->confirm == 13 || u->confirm == 14)) {
-        queue(u, u->confirm == 13 ? PH_WORKSPACE_CANCEL_SEND : PH_WORKSPACE_CANCEL_RECEIVE, 0);
+    if (a == UI_CONFIRM && (u->confirm == 13 || u->confirm == 14 || u->confirm == 15)) {
+        queue(u, u->confirm == 13 ? PH_WORKSPACE_CANCEL_SEND
+                 : u->confirm == 14 ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_DEQUEUE,
+              u->confirm == 15 ? u->confirm_id : 0);
         u->confirm = 0;
         return;
     }

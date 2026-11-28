@@ -4089,6 +4089,18 @@ static void apply_window_action(app *a, bool *running)
         }
     } else if (action == PH_WORKSPACE_CANCEL_RECEIVE) {
         ph_inbox_cancel(a->inbox);
+    } else if (action == PH_WORKSPACE_DEQUEUE) {
+        for (size_t i = 0; i < ph_history_file_count(a->history); i++) {
+            const ph_file_entry *f = ph_history_file(a->history, i);
+            if (f->id != id)
+                continue;
+            /* Out of the queue; a row left queued from an earlier run just ends. */
+            if (!ph_origin_cancel_queued(a->origin, f->id, f->transfer_id))
+                ph_history_update_file(a->history, f->id, PH_TRANSFER_CANCELED, f->confirmed, f->path);
+            break;
+        }
+        track_push(a);
+        ph_workspace_refresh_files(ph_window_workspace(a->win));
     } else if (action == PH_WORKSPACE_REVEAL && !id) {
         if (!ph_place_save_dir(path, sizeof path) || !ph_place_reveal(path, false))
             ph_window_set_detail(a->win,
