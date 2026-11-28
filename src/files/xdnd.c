@@ -546,7 +546,7 @@ static void use_card(IDataObject *data)
     text->type = DROPIMAGE_COPY;
     wcscpy(text->szMessage, L"Copy");
     GlobalUnlock(memory);
-    FORMATETC format = {(CLIPFORMAT)RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION), NULL, DVASPECT_CONTENT, -1,
+    FORMATETC format = {(CLIPFORMAT)RegisterClipboardFormatW(L"DropDescription"), NULL, DVASPECT_CONTENT, -1,
                         TYMED_HGLOBAL};
     STGMEDIUM medium = {.tymed = TYMED_HGLOBAL};
     medium.hGlobal = memory;
