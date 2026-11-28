@@ -12,6 +12,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shlobj.h>
+#include <time.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -276,8 +278,35 @@ static HGLOBAL global_copy(const void *bytes, size_t len)
 }
 
 struct ph_winclip_image {
-    HGLOBAL png, dib;
+    HGLOBAL png, dib, files;
 };
+
+/* The photo as a file too (CF_HDROP), so Ctrl+V in a folder or on the
+ * Desktop saves it; apps that take pictures still get the picture. */
+static HGLOBAL photo_file(const void *png, size_t len)
+{
+    char path[1100];
+    wchar_t wide[1100];
+    if (!ph_clip_save_png(png, len, (long long)time(NULL), path, sizeof path) ||
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof wide / sizeof wide[0])) <= 0)
+        return NULL;
+    for (wchar_t *c = wide; *c; c++)
+        if (*c == L'/')
+            *c = L'\\';
+    size_t chars = wcslen(wide) + 2; /* its 0, and the list's */
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+    DROPFILES *drop = memory ? GlobalLock(memory) : NULL;
+    if (!drop) {
+        if (memory)
+            GlobalFree(memory);
+        return NULL;
+    }
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    memcpy((char *)drop + sizeof(DROPFILES), wide, (chars - 1) * sizeof(wchar_t));
+    GlobalUnlock(memory);
+    return memory;
+}
 
 ph_winclip_image *ph_winclip_prepare_image(const void *png, size_t len)
 {
@@ -294,6 +323,7 @@ ph_winclip_image *ph_winclip_prepare_image(const void *png, size_t len)
     }
 
     image->png = global_copy(png, len);
+    image->files = photo_file(png, len);
     {
         BITMAPINFOHEADER bi = {0};
         size_t pixels = (size_t)w * (size_t)h * 4;
@@ -341,6 +371,8 @@ int ph_winclip_publish_image(ph_winclip_image *image, uint32_t expected)
             image->dib = NULL;
             result = 1;
         }
+        if (result == 1 && image->files && SetClipboardData(CF_HDROP, image->files))
+            image->files = NULL;
     }
     CloseClipboard();
     return result;
@@ -354,6 +386,8 @@ void ph_winclip_discard_image(ph_winclip_image *image)
         GlobalFree(image->png);
     if (image->dib)
         GlobalFree(image->dib);
+    if (image->files)
+        GlobalFree(image->files);
     free(image);
 }
 

@@ -57,7 +57,8 @@ enum {
     UI_CLEAR_ALL_CLIPBOARD,
     UI_HELP_GUIDE,
     UI_SIGN_IN,
-    UI_KEEP_ASPECT
+    UI_KEEP_ASPECT,
+    UI_CLIP_PHOTO
 };
 struct ph_workspace {
     ph_history *history;
@@ -69,6 +70,7 @@ struct ph_workspace {
     ui_hit pressed, focused;
     int hits_n, section, filter, scroll, theme, confirm;
     uint64_t confirm_id; /* the history record a question is about */
+    int press_x, press_y; /* where the left button went down */
     int scroll_limit;
     uint64_t revision;
     size_t cursor, anchor;
@@ -1000,6 +1002,15 @@ static void draw_clipboard_thumbnail(ph_workspace *u, const ph_clip_entry *item,
     }
 }
 
+/* A photo gets a picture big enough to see; text keeps its short row. */
+#define CLIP_PHOTO_SIDE 132
+
+static int clip_row_height(const ph_clip_entry *item, bool stacked)
+{
+    int base = stacked ? 94 : 66;
+    return item->kind == 'P' ? SDL_max(base, CLIP_PHOTO_SIDE + 24) + (stacked ? 34 : 0) : base;
+}
+
 static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *item,
                           bool stacked, bool send)
 {
@@ -1016,9 +1027,13 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
         rounded(u, (SDL_Rect){check.x + 1, check.y + 1, 14, 14}, 3, u->surface);
 
     SDL_Rect tile = {row.x + 28, row.y + 12, 40, 40};
-    if (item->kind == 'P')
+    if (item->kind == 'P') {
+        /* Big enough to see; click to open it full size, or drag it to any
+         * folder or app to save it there. */
+        tile = (SDL_Rect){row.x + 28, row.y + 12, CLIP_PHOTO_SIDE, CLIP_PHOTO_SIDE};
         draw_clipboard_thumbnail(u, item, tile);
-    else {
+        hit(u, tile, UI_CLIP_PHOTO, item->id, "Open the photo, or drag it to a folder or app");
+    } else {
         rounded(u, tile, 7, u->selected_bg);
         ph_icon_draw(u->renderer, PH_ICON_CLIPBOARD,
                      (SDL_Rect){tile.x + 10, tile.y + 10, 20, 20}, u->muted);
@@ -1040,7 +1055,7 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
     hit(u, (SDL_Rect){row.x, row.y, label_right - row.x, 58}, UI_CLIP_CHECK, item->id,
         checked ? "Deselect clipboard item" : "Select clipboard item");
 
-    int y = row.y + (stacked ? 57 : 18);
+    int y = row.y + (stacked ? (item->kind == 'P' ? CLIP_PHOTO_SIDE + 20 : 57) : 18);
     if (stacked)
         actions = row.x + 3;
     action_button(u, (SDL_Rect){actions, y, COPY_W, 28}, "Copy", PH_WORKSPACE_CLIP_COPY,
@@ -1075,11 +1090,14 @@ static void clipboard_page(ph_workspace *u)
 
     bool stacked = b.w < 550;
     bool split_toolbar = total && b.w < 468;
-    int row_height = stacked ? 94 : 66;
     int toolbar_height = split_toolbar ? 78 : 44;
     int offset = panel ? 98 : 160;
     int available = SDL_max(0, b.h - offset - 18);
-    int content = total ? (int)total * row_height : 93;
+    int content = 0;
+    for (size_t i = 0; i < total; i++)
+        content += clip_row_height(ph_history_clip(u->history, i), stacked);
+    if (!total)
+        content = 93;
     SDL_Rect list = {b.x, b.y + offset, b.w, SDL_min(available, 20 + toolbar_height + content)};
     if (list.h <= toolbar_height + 10)
         return;
@@ -1114,12 +1132,16 @@ static void clipboard_page(ph_workspace *u)
 
     SDL_RenderSetClipRect(u->renderer, &rows);
     int row_y = rows.y - u->scroll;
-    for (size_t i = 0; i < total; i++, row_y += row_height) {
-        if (row_y + row_height <= rows.y)
+    for (size_t i = 0; i < total; i++) {
+        int row_height = clip_row_height(ph_history_clip(u->history, i), stacked);
+        if (row_y + row_height <= rows.y) {
+            row_y += row_height;
             continue;
+        }
         if (row_y >= rows.y + rows.h)
             break;
         SDL_Rect row = {rows.x, row_y, rows.w, row_height};
+        row_y += row_height;
         clipboard_row(u, row, ph_history_clip(u->history, i), stacked, ready && u->to_phone);
         if (i + 1 < total)
             line(u, row.x + 12, row.y + row.h - 1, row.w - 24);
@@ -2669,6 +2691,10 @@ static void activate(ph_workspace *u, ui_hit h)
     int a = h.action;
     bool had_error = u->error[0];
     u->error[0] = 0;
+    if (a == UI_CLIP_PHOTO) {
+        queue(u, PH_WORKSPACE_CLIP_OPEN, h.id);
+        return;
+    }
     /* Cancelling asks first. */
     if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE || a == PH_WORKSPACE_DEQUEUE) {
         u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : a == PH_WORKSPACE_CANCEL_RECEIVE ? 14 : 15;
@@ -3104,6 +3130,13 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
     }
     if (!inside)
         return false;
+    /* A clipboard photo pressed and moved: dragged out, to any folder or app. */
+    if (event->type == SDL_MOUSEMOTION && u->pressed.action == UI_CLIP_PHOTO &&
+        (event->motion.state & SDL_BUTTON_LMASK) && (abs(x - u->press_x) > 6 || abs(y - u->press_y) > 6)) {
+        queue(u, PH_WORKSPACE_CLIP_DRAG, u->pressed.id);
+        u->pressed = (ui_hit){0};
+        return true;
+    }
     if (event->type != SDL_MOUSEMOTION && event->button.button != SDL_BUTTON_LEFT)
         return true;
     for (int i = u->hits_n - 1; event->type != SDL_MOUSEMOTION && i >= 0; i--) {
@@ -3114,6 +3147,8 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
             if (u->editing && target->action != UI_SEARCH && target->action != UI_EDIT_DEVICE)
                 edit_stop(u);
             u->pressed = *target;
+            u->press_x = x;
+            u->press_y = y;
         } else {
             if (same_hit(&u->pressed, target) && SDL_RectEquals(&u->pressed.box, &target->box))
                 activate(u, *target);

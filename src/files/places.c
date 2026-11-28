@@ -619,3 +619,37 @@ int ph_place_pick_files(bool (*accept)(void *, const char *), void *user)
 #endif
     return sent;
 }
+
+bool ph_place_open(const char *path)
+{
+    if (!path || !path[0])
+        return false;
+#ifdef _WIN32
+    wchar_t *wide = ph_wide(path);
+    if (!wide)
+        return false;
+    for (wchar_t *c = wide; *c; c++)
+        if (*c == L'/')
+            *c = L'\\';
+    bool ok = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) > 32;
+    free(wide);
+    return ok;
+#else
+    pid_t pid = fork();
+    if (pid < 0)
+        return false;
+    if (pid == 0) {
+        if (fork() == 0) {
+            setsid();
+            for (int fd = 3, max = (int)sysconf(_SC_OPEN_MAX); fd < max && fd < 65536; fd++)
+                close(fd);
+            execlp("xdg-open", "xdg-open", path, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        ;
+    return true;
+#endif
+}

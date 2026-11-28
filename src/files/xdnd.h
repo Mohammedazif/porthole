@@ -30,5 +30,8 @@ bool ph_xdnd_copy_files(const char *paths);
 /* The picture Windows drags under the pointer (Porthole's card): 32-bit
  * pixels, B, G, R, A in memory, top row first. Copied; NULL clears it. */
 void ph_xdnd_set_image(const uint32_t *pixels, int w, int h);
+/* Drags a file that's already here, at once (the button is down): to any
+ * folder or app. True when it was dropped somewhere. Windows only. */
+bool ph_xdnd_drag_now(SDL_Window *window, const char *path);
 
 #endif

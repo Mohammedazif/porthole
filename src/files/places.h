@@ -31,6 +31,8 @@ bool ph_place_pick_folder(char *out, size_t cap);
 int ph_place_pick_files(bool (*accept)(void *, const char *), void *user);
 bool ph_place_pick_file(char *out, size_t cap);
 bool ph_place_reveal(const char *path, bool select_file);
+/* Opens a file in its default app (Photos for a picture). */
+bool ph_place_open(const char *path);
 
 /* Retain source, publish a complete copy under an unused name, and return its path. */
 bool ph_place_copy_unique(const char *source, const char *folder, const char *name,

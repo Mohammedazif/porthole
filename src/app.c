@@ -34,6 +34,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/mdns_name.h"
+#include "files/clip.h"
 #include "files/hostclip.h"
 #include "files/inbox.h"
 #include "files/origin.h"
@@ -4132,6 +4133,22 @@ static void apply_window_action(app *a, bool *running)
                 ph_window_set_detail(
                     a->win,
                     "Unable to send. Check the connection and clipboard settings on both devices.");
+            break;
+        }
+    } else if (action == PH_WORKSPACE_CLIP_OPEN || action == PH_WORKSPACE_CLIP_DRAG) {
+        for (size_t i = 0; i < ph_history_clip_count(a->history); i++) {
+            const ph_clip_entry *c = ph_history_clip(a->history, i);
+            if (c->id != id || c->kind != 'P')
+                continue;
+            /* The photo as a PNG file, to open full size or to drop anywhere. */
+            if (!ph_clip_save_png(c->data, c->size, c->time, path, sizeof path)) {
+                ph_window_set_detail(a->win, "Unable to save the photo on this PC.");
+                break;
+            }
+            if (action == PH_WORKSPACE_CLIP_OPEN)
+                ph_place_open(path);
+            else if (ph_xdnd_drag_now(SDL_GetWindowFromID(ph_window_id(a->win)), path))
+                ph_window_set_detail(a->win, "Photo saved where it was dropped.");
             break;
         }
     } else if (action == PH_WORKSPACE_CANCEL_RECEIVE) {

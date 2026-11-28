@@ -768,6 +768,23 @@ void ph_xdnd_skip(SDL_Window *window)
     skip_window = window_handle(window);
 }
 
+bool ph_xdnd_drag_now(SDL_Window *window, const char *path)
+{
+    if (!path || !path[0] || strlen(path) >= sizeof drag_paths || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        return false;
+    owner = window_handle(window);
+    if (!owner)
+        return false;
+    snprintf(drag_paths, sizeof drag_paths, "%s", path);
+    ph_xdnd_set_image(NULL, 0, 0); /* Windows shows the photo itself */
+    dropped = false;
+    run_drag();
+    bool result = dropped;
+    pending = ran = dropped = false;
+    drag_paths[0] = 0;
+    return result;
+}
+
 bool ph_xdnd_copy_files(const char *paths)
 {
     if (!paths || !paths[0])
@@ -865,5 +882,12 @@ void ph_xdnd_set_image(const uint32_t *pixels, int w, int h)
     (void)pixels;
     (void)w;
     (void)h;
+}
+
+bool ph_xdnd_drag_now(SDL_Window *window, const char *path)
+{
+    (void)window;
+    (void)path;
+    return false;
 }
 #endif

@@ -3022,11 +3022,19 @@ static void draw_controls(ph_window *w, int x, int width, int height)
         bool hot = w->chrome_hover == CHROME_ACT + i;
         if (box.y + box.h > height - 4)
             break;
-        if (hot)
+        /* Feed scrolling is a switch: on, its button is lit (white, dark icon). */
+        bool on = i == 7 && w->feed_on;
+        if (on)
+            rounded(w->renderer, box, 10, hot ? (SDL_Color){214, 218, 224, 255} : color_on_ink);
+        else if (hot)
             rounded(w->renderer, box, 10, color_stage_raised);
         if (i == 4 || i == 5 || i == 7)
             paint(w->renderer, (SDL_Rect){x + 18, box.y - 8, RAIL_W - 36, 1}, 42, 45, 49, 255);
-        draw_action_icon(w->renderer, i, box);
+        if (on)
+            ph_icon_draw(w->renderer, (ph_control_icon)i,
+                         (SDL_Rect){box.x + (box.w - 22) / 2, box.y + (box.h - 22) / 2, 22, 22}, color_stage);
+        else
+            draw_action_icon(w->renderer, i, box);
     }
 }
 
@@ -3042,11 +3050,12 @@ static void draw_action_tip(ph_window *w, int x, int win_w)
     if (x < 80)
         return;
     box = action_box(w, win_w, i);
-    name_w = ph_text_width(action_names[i], 1);
+    const char *name = i == 7 ? (w->feed_on ? "Feed scrolling: On" : "Feed scrolling: Off") : action_names[i];
+    name_w = ph_text_width(name, 1);
     key_w = ph_text_width(action_keys[i], 1);
     width = name_w + key_w + 34;
     rounded(w->renderer, (SDL_Rect){x - width - 6, box.y + 7, width, 26}, 8, color_stage_raised);
-    draw_text(w->renderer, action_names[i], x - width + 6, box.y + 10, name_w + 4, 1, color_on_ink);
+    draw_text(w->renderer, name, x - width + 6, box.y + 10, name_w + 4, 1, color_on_ink);
     draw_text(w->renderer, action_keys[i], x - key_w - 18, box.y + 10, key_w + 4, 1, color_stage_muted);
 }
 
