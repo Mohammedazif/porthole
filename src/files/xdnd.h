@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include <SDL.h>
 
@@ -26,5 +27,8 @@ void ph_xdnd_skip(SDL_Window *window);
 /* Puts the files (one per line) on the clipboard as files, to paste into any
  * app with Ctrl+V. Windows only; false elsewhere. */
 bool ph_xdnd_copy_files(const char *paths);
+/* The picture Windows drags under the pointer (Porthole's card): 32-bit
+ * pixels, B, G, R, A in memory, top row first. Copied; NULL clears it. */
+void ph_xdnd_set_image(const uint32_t *pixels, int w, int h);
 
 #endif

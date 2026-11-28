@@ -134,14 +134,12 @@ static void layout(ph_drag_ghost *g)
     SDL_RenderSetViewport(g->renderer, NULL);
 }
 
-static void paint(ph_drag_ghost *g)
+static void draw(ph_drag_ghost *g)
 {
     SDL_Rect frame, dest;
     SDL_Color ink;
     int text_w;
 
-    if (!g->renderer)
-        return;
     SDL_SetRenderDrawColor(g->renderer, 28, 28, 30, 255);
     SDL_RenderClear(g->renderer);
     int ow = 0, oh = 0;
@@ -161,7 +159,40 @@ static void paint(ph_drag_ghost *g)
     ink = g->aimed ? (SDL_Color){255, 255, 255, 255} : (SDL_Color){186, 186, 186, 255};
     if (g->caption[0])
         ph_ui_draw_text(g->renderer, g->caption, 10, 10 + g->img_h + 8, text_w, GHOST_SCALE, ink);
+}
+
+static void paint(ph_drag_ghost *g)
+{
+    if (!g->renderer)
+        return;
+    draw(g);
     SDL_RenderPresent(g->renderer);
+}
+
+bool ph_drag_ghost_snapshot(ph_drag_ghost *g, const char *caption, uint32_t **pixels, int *w, int *h)
+{
+    int ow = 0, oh = 0;
+    if (!g || !g->shown || !g->renderer || !pixels || !w || !h)
+        return false;
+    snprintf(g->caption, sizeof g->caption, "%s", caption ? caption : "");
+    g->aimed = true;
+    layout(g);
+    draw(g);
+    if (SDL_GetRendererOutputSize(g->renderer, &ow, &oh) != 0 || ow < 1 || oh < 1) {
+        SDL_RenderPresent(g->renderer);
+        return false;
+    }
+    uint32_t *copy = malloc((size_t)ow * (size_t)oh * 4);
+    bool ok = copy && SDL_RenderReadPixels(g->renderer, NULL, SDL_PIXELFORMAT_ARGB8888, copy, ow * 4) == 0;
+    SDL_RenderPresent(g->renderer);
+    if (!ok) {
+        free(copy);
+        return false;
+    }
+    *pixels = copy;
+    *w = ow;
+    *h = oh;
+    return true;
 }
 
 static bool crop_rgb(const AVFrame *frame, ph_rect rect, AVFrame *rgb, int *dw, int *dh)

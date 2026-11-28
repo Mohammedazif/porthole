@@ -403,6 +403,15 @@ void ph_drag_ghost_caption(ph_drag_ghost *g, const char *text, bool aimed) { (vo
 void ph_drag_ghost_move(ph_drag_ghost *g, int root_x, int root_y) { (void)g, (void)root_x, (void)root_y; }
 void ph_drag_ghost_hide(ph_drag_ghost *g) { (void)g; }
 SDL_Window *ph_drag_ghost_window(const ph_drag_ghost *g) { (void)g; return NULL; }
+bool ph_drag_ghost_snapshot(ph_drag_ghost *g, const char *caption, uint32_t **pixels, int *w, int *h)
+{
+    (void)g;
+    (void)caption;
+    (void)pixels;
+    (void)w;
+    (void)h;
+    return false;
+}
 bool ph_window_to_video(const ph_window *w, int x, int y, double *vx, double *vy);
 bool ph_window_picture_point(const ph_window *w, int x, int y, double *vx, double *vy)
 {

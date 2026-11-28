@@ -1612,8 +1612,23 @@ static void start_file_drag(app *a)
         gx = a->hold_gx;
         gy = a->hold_gy;
     }
-    if (ph_xdnd_begin(SDL_GetWindowFromID(ph_window_id(a->win)), a->pull_path))
+    if (ph_xdnd_begin(SDL_GetWindowFromID(ph_window_id(a->win)), a->pull_path)) {
+        /* Porthole's card, now with the file's own name, is what Windows
+         * drags from here to wherever it is let go. */
+        char name[256];
+        const char *end = strchr(a->pull_path, '\n');
+        size_t length = end ? (size_t)(end - a->pull_path) : strlen(a->pull_path);
+        snprintf(name, sizeof name, "%.*s", (int)(length < sizeof name ? length : sizeof name - 1), a->pull_path);
+        uint32_t *pixels = NULL;
+        int w = 0, h = 0;
+        if (a->ghost && ph_drag_ghost_snapshot(a->ghost, ph_path_base(name), &pixels, &w, &h)) {
+            ph_xdnd_set_image(pixels, w, h);
+            free(pixels);
+        } else {
+            ph_xdnd_set_image(NULL, 0, 0);
+        }
         ph_xdnd_motion(gx, gy);
+    }
 }
 
 static bool ask_rect(app *a, ph_rect picture, bool with_screen);

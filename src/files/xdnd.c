@@ -2,7 +2,9 @@
 
 #include "core/log.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(PH_HAVE_X11)
@@ -489,6 +491,68 @@ static const IID ph_iid_data_object = {0x0000010e, 0x0000, 0x0000, {0xc0, 0x00, 
 static char drag_paths[1 << 15];
 static bool pending, ran, dropped;
 static HWND owner, skip_window;
+static uint32_t *card;
+static int card_w, card_h;
+
+static const CLSID ph_clsid_drag_helper = {0x4657278a, 0x411b, 0x11d2, {0x83, 0x9a, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0}};
+static const IID ph_iid_drag_source_helper = {0xde5bf786, 0x477a, 0x11d2, {0x83, 0x9d, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0}};
+
+void ph_xdnd_set_image(const uint32_t *pixels, int w, int h)
+{
+    free(card);
+    card = NULL;
+    card_w = card_h = 0;
+    if (!pixels || w < 1 || h < 1 || w > 2000 || h > 2000)
+        return;
+    card = malloc((size_t)w * (size_t)h * 4);
+    if (!card)
+        return;
+    memcpy(card, pixels, (size_t)w * (size_t)h * 4);
+    card_w = w;
+    card_h = h;
+}
+
+/* Porthole's card as the picture under the pointer, with the pointer at its
+ * bottom middle so Windows' "+ Copy to …" sits just below it. */
+static void use_card(IDataObject *data)
+{
+    if (!card)
+        return;
+    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = card_w,
+                                     .biHeight = -card_h, .biPlanes = 1, .biBitCount = 32,
+                                     .biCompression = BI_RGB}};
+    void *bits = NULL;
+    HBITMAP bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bitmap || !bits)
+        return;
+    uint32_t *out = bits;
+    for (size_t i = 0; i < (size_t)card_w * (size_t)card_h; i++)
+        out[i] = card[i] | 0xff000000u; /* opaque */
+    IDragSourceHelper *helper = NULL;
+    SHDRAGIMAGE image = {.sizeDragImage = {card_w, card_h}, .ptOffset = {card_w / 2, card_h - 2},
+                         .hbmpDragImage = bitmap, .crColorKey = CLR_NONE};
+    if (FAILED(CoCreateInstance(&ph_clsid_drag_helper, NULL, CLSCTX_INPROC_SERVER, &ph_iid_drag_source_helper,
+                                (void **)&helper)) || !helper ||
+        FAILED(helper->lpVtbl->InitializeFromBitmap(helper, &image, data)))
+        DeleteObject(bitmap); /* Windows keeps it only when it took it */
+    if (helper)
+        helper->lpVtbl->Release(helper);
+    /* "+ Copy" where the app under the pointer says nothing itself; File
+     * Explorer and the Desktop put their own "+ Copy to …" in its place. */
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPDESCRIPTION));
+    if (!memory)
+        return;
+    DROPDESCRIPTION *text = GlobalLock(memory);
+    text->type = DROPIMAGE_COPY;
+    wcscpy(text->szMessage, L"Copy");
+    GlobalUnlock(memory);
+    FORMATETC format = {(CLIPFORMAT)RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION), NULL, DVASPECT_CONTENT, -1,
+                        TYMED_HGLOBAL};
+    STGMEDIUM medium = {.tymed = TYMED_HGLOBAL};
+    medium.hGlobal = memory;
+    if (FAILED(data->lpVtbl->SetData(data, &format, &medium, TRUE)))
+        GlobalFree(memory);
+}
 
 static HWND window_handle(SDL_Window *window)
 {
@@ -604,6 +668,7 @@ static void run_drag(void)
         PH_LOGW("photo pull: Windows could not offer the file for dragging");
     } else {
         DWORD effect = DROPEFFECT_NONE;
+        use_card(data);
         SDL_CaptureMouse(SDL_FALSE);
         ReleaseCapture();
         /* Windows draws the file under the pointer from here; Porthole's own
@@ -793,5 +858,12 @@ bool ph_xdnd_copy_files(const char *paths)
 {
     (void)paths;
     return false;
+}
+
+void ph_xdnd_set_image(const uint32_t *pixels, int w, int h)
+{
+    (void)pixels;
+    (void)w;
+    (void)h;
 }
 #endif
