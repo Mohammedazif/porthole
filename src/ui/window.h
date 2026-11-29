@@ -9,6 +9,7 @@
 #include <SDL.h>
 
 #include "video/crop.h"
+#include "media/snip.h"
 #include "ui/workspace.h"
 #include "control/connection_policy.h"
 #include "control/setup.h"
@@ -123,6 +124,28 @@ void ph_window_set_history_profile(ph_window *w, const char *profile);
 /* F1 opens/closes local help. Picture coordinates are rejected while it is open. */
 void ph_window_toggle_help(ph_window *w);
 void ph_window_toggle_statistics(ph_window *w);
+/* Screen snip: the picture shown now is frozen and the person chooses an area
+ * on it with the mouse or the keyboard. All its input stays on this PC. */
+typedef enum ph_snip_request {
+    PH_SNIP_NONE,
+    PH_SNIP_COPY_IMAGE,
+    PH_SNIP_COPY_TEXT,
+    PH_SNIP_CANCEL
+} ph_snip_request;
+/* Opens on this frame; screen is the part of it the window shows. The caller keeps
+ * the frame (its pixels are copied out for the clipboard) until the snip closes. */
+bool ph_window_open_snip(ph_window *w, const struct AVFrame *frame, const ph_rect *screen,
+                         bool text_available);
+void ph_window_close_snip(ph_window *w);
+bool ph_window_snip_active(const ph_window *w);
+/* What the person asked for, once. For a copy, area is the chosen part in frame pixels
+ * (even-aligned; the whole screen when nothing is chosen) and serial the selection's. */
+ph_snip_request ph_window_take_snip(ph_window *w, ph_rect *area, unsigned *serial);
+/* Changes whenever the selection does; text read for an older one is discarded. */
+unsigned ph_window_snip_serial(const ph_window *w);
+/* A short line beside the buttons ("No text found"); reading: text recognition runs. */
+void ph_window_snip_note(ph_window *w, const char *note, bool reading);
+
 /* Connection check: the latest snapshot (session/check.h). */
 void ph_window_set_check(ph_window *w, const ph_check_snapshot *check);
 /* Just started, waiting for the saved iPhone to come back. */

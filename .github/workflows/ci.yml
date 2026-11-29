@@ -139,6 +139,8 @@ jobs:
             mingw-w64-ucrt-x86_64-libusb
             mingw-w64-ucrt-x86_64-SDL2
             mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-tesseract-ocr
+            mingw-w64-ucrt-x86_64-tesseract-data-eng
 
       # ffmpeg pulls sdl2-compat, which drops injected keys and precise wheel deltas.
       - name: Use classic SDL2
@@ -218,6 +220,7 @@ jobs:
           python scripts/portable-windows/verify_payload.py out/porthole-windows-x64 \
             --report out/porthole-windows-x64-verification.json
           python -c 'import json; assert json.load(open("out/porthole-windows-x64-verification.json"))["helper"]["extract_all"] is False'
+          python -c 'import json; assert json.load(open("out/porthole-windows-x64-verification.json"))["ocr"]["present"] is True'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !inputs.windows_ui_only }}

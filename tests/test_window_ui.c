@@ -789,6 +789,117 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
 }
 #endif
 
+static void snip_mouse(ph_window *w, Uint32 type, int x, int y)
+{
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = type;
+    if (type == SDL_MOUSEMOTION) {
+        event.motion.windowID = ph_window_id(w);
+        event.motion.x = x;
+        event.motion.y = y;
+        event.motion.state = SDL_BUTTON_LMASK;
+    } else {
+        event.button.windowID = ph_window_id(w);
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = x;
+        event.button.y = y;
+    }
+    CHECK(ph_window_chrome_event(w, &event));
+}
+
+static bool snip_key(ph_window *w, SDL_Scancode key, SDL_Keymod mod)
+{
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_KEYDOWN;
+    event.key.windowID = ph_window_id(w);
+    event.key.keysym.scancode = key;
+    event.key.keysym.sym = SDL_GetKeyFromScancode(key);
+    event.key.keysym.mod = mod;
+    return ph_window_chrome_event(w, &event);
+}
+
+/* Screen snip on the shared picture: a drag, the keyboard, the buttons, and no
+ * input leaking to the iPhone. */
+static void test_snip_ui(ph_window *w, const AVFrame *frame, const ph_rect *screen, const char *dir)
+{
+    ph_rect area;
+    unsigned serial;
+    CHECK(!ph_window_snip_active(w));
+    CHECK(ph_window_open_snip(w, frame, screen, true));
+    CHECK(ph_window_snip_active(w) && !ph_window_open_snip(w, frame, screen, true));
+    screenshot(w, dir, "snip-open");
+    /* Every key belongs to the snip, including ones that would go to the iPhone. */
+    CHECK(snip_key(w, SDL_SCANCODE_A, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_H, KMOD_LALT));
+    SDL_Event text;
+    SDL_zero(text);
+    text.type = SDL_TEXTINPUT;
+    text.text.windowID = ph_window_id(w);
+    snprintf(text.text.text, sizeof text.text.text, "a");
+    CHECK(ph_window_chrome_event(w, &text));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_NONE);
+    /* Drag an area; the press and the move never reach the phone. */
+    unsigned before = ph_window_snip_serial(w);
+    snip_mouse(w, SDL_MOUSEBUTTONDOWN, 150, 200);
+    snip_mouse(w, SDL_MOUSEMOTION, 220, 300);
+    snip_mouse(w, SDL_MOUSEMOTION, 300, 400);
+    snip_mouse(w, SDL_MOUSEBUTTONUP, 300, 400);
+    CHECK(ph_window_snip_serial(w) != before);
+    screenshot(w, dir, "snip-selection");
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_COPY_IMAGE);
+    CHECK(serial == ph_window_snip_serial(w));
+    CHECK(area.x % 2 == 0 && area.y % 2 == 0 && area.w % 2 == 0 && area.h % 2 == 0);
+    CHECK(area.x >= 86 && area.x <= 96 && area.y >= 180 && area.y <= 190);
+    CHECK(area.w >= 160 && area.w <= 172 && area.h >= 214 && area.h <= 226);
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_NONE);
+    /* Keyboard: move, resize, Copy text with Ctrl+Shift+C. */
+    ph_rect moved = area;
+    CHECK(snip_key(w, SDL_SCANCODE_RIGHT, KMOD_LSHIFT));
+    CHECK(snip_key(w, SDL_SCANCODE_DOWN, KMOD_LCTRL));
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL | KMOD_LSHIFT));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_COPY_TEXT);
+    CHECK(moved.x >= area.x + PH_SNIP_BIG_STEP - 2 && moved.h >= area.h);
+    ph_window_snip_note(w, NULL, true);
+    screenshot(w, dir, "snip-reading");
+    /* Copy text waits while text is read; Copy image never does. */
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL | KMOD_LSHIFT));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_NONE);
+    ph_window_snip_note(w, "No text found", false);
+    screenshot(w, dir, "snip-no-text");
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_COPY_IMAGE);
+    /* Tab reaches the buttons; Enter presses the focused one. */
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_CANCEL);
+    /* A disconnect while choosing keeps the frozen picture until the snip closes. */
+    ph_window_clear(w);
+    CHECK(ph_window_snip_active(w));
+    double vx, vy;
+    CHECK(ph_window_picture_point(w, 230, 390, &vx, &vy));
+    CHECK(snip_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_CANCEL);
+    ph_window_close_snip(w);
+    CHECK(!ph_window_snip_active(w));
+    CHECK(!ph_window_picture_point(w, 230, 390, &vx, &vy));
+    /* Without OCR installed, Copy text stays off and says why. */
+    ph_window_present(w, frame, screen);
+    CHECK(ph_window_open_snip(w, frame, screen, false));
+    screenshot(w, dir, "snip-no-ocr");
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL | KMOD_LSHIFT));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_NONE);
+    /* Nothing chosen: Copy image takes the whole screen. */
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_COPY_IMAGE);
+    CHECK(moved.x == 0 && moved.y == 0 && moved.w == 360 && moved.h == 780);
+    ph_window_close_snip(w);
+}
+
 static void click_shortcut(ph_window *w, int x, int y, SDL_Scancode expected)
 {
     SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
@@ -1215,6 +1326,12 @@ int main(int argc, char **argv)
     CHECK(ph_window_to_video(w, 230, 386, &vx, &vy));
     CHECK(vx > .49 && vx < .51 && vy > .49 && vy < .51);
     CHECK(!ph_window_to_video(w, 230, 16, &vx, &vy));
+    for (int y = 0; y < frame->height; y++)
+        for (int x = 0; x < frame->width; x++)
+            frame->data[0][y * frame->linesize[0] + x] = (uint8_t)(((x / 40 + y / 40) & 1) ? 200 : 60);
+    ph_window_present(w, frame, &screen);
+    test_snip_ui(w, frame, &screen, dir);
+    CHECK(ph_window_to_video(w, 230, 386, &vx, &vy));
     ph_workspace_open_section(workspace, PH_SETTINGS_CONTROLS);
     ph_window_open_settings(w);
     CHECK(ph_window_help_visible(w));

@@ -60,6 +60,8 @@
 #include "hid/link.h"
 #include "polish/runtime.h"
 #include "session/check.h"
+#include "media/ocr.h"
+#include "media/shot.h"
 #include "ui/window.h"
 #include "usb/capture.h"
 #include "usb/packet.h"
@@ -301,6 +303,10 @@ typedef struct app {
     bool check_folder_started;
     pthread_t check_folder_thread;
     uint64_t check_folder_at;
+    /* Screen snip: the frozen frame (its own reference) and text being read from it. */
+    AVFrame *snip_frame;
+    ph_ocr *snip_ocr;
+    unsigned snip_ocr_serial;
 } app;
 
 static bool controls_wanted(app *a);
@@ -2199,6 +2205,8 @@ static void tick_metrics(app *a)
     }
 }
 
+static void open_snip(app *a);
+
 static uint16_t pc_consumer_usage(SDL_Scancode scancode)
 {
     switch (scancode) {
@@ -2264,6 +2272,12 @@ static void handle_key(app *a, const SDL_KeyboardEvent *e)
         a->gesture_keys[sc] = true;
         if (e->type == SDL_KEYDOWN && !e->repeat)
             ph_window_toggle_statistics(a->win);
+        return;
+    }
+    if (down && sc == SDL_SCANCODE_F7 && plain && !a->input.down[sc]) {
+        a->gesture_keys[sc] = true;
+        if (e->type == SDL_KEYDOWN && !e->repeat)
+            open_snip(a);
         return;
     }
     if (a->polish && ph_polish_key(a->polish, e, &a->input,
@@ -3331,6 +3345,137 @@ static void tick_control_connection(app *a)
                                 !a->presentation_mode, SDL_GetTicks64());
         update_title(a);
     }
+}
+
+/* ---- Screen snip */
+
+static void open_snip(app *a)
+{
+    if (ph_window_snip_active(a->win))
+        return;
+    if (!a->view_frame || !a->view_frame->data[0] || a->view_screen.w < 2 || a->view_screen.h < 2) {
+        ph_window_set_detail(a->win, "Screen snip works while your iPhone screen is shown.");
+        return;
+    }
+    /* Everything held on the iPhone is let go first: the snip keeps all input here. */
+    cancel_control_intent(a, SDL_GetTicks64());
+    if (a->pull.armed || a->pull.pulling || a->pull_hold) {
+        ph_xdnd_cancel();
+        ph_origin_cancel_pull(a->origin);
+        ph_pull_release(&a->pull);
+        drop_pull_snapshot(a);
+        hide_ghost(a);
+        a->pull_hold = false;
+    }
+    release_everything(a);
+    if (!a->snip_frame)
+        return;
+    av_frame_unref(a->snip_frame);
+    if (av_frame_ref(a->snip_frame, a->view_frame) < 0 ||
+        !ph_window_open_snip(a->win, a->snip_frame, &a->view_screen, ph_ocr_available())) {
+        av_frame_unref(a->snip_frame);
+        ph_window_set_detail(a->win, "Couldn’t open Screen snip.");
+        return;
+    }
+    PH_LOGI("snip: opened on a %dx%d picture", a->view_screen.w, a->view_screen.h);
+}
+
+static void close_snip(app *a)
+{
+    ph_ocr_cancel(a->snip_ocr);
+    a->snip_ocr = NULL;
+    ph_window_close_snip(a->win);
+    if (a->snip_frame)
+        av_frame_unref(a->snip_frame);
+}
+
+static bool snip_png(app *a, ph_rect area, uint8_t **png, size_t *len)
+{
+    return ph_shot_png_rect(a->snip_frame, area.x, area.y, area.w, area.h, png, len) == 0;
+}
+
+/* Copies stay on this PC: clipboard sync skips anything Porthole writes. */
+static void tick_snip(app *a)
+{
+    if (!ph_window_snip_active(a->win)) {
+        if (a->snip_frame && a->snip_frame->data[0])
+            close_snip(a);
+        return;
+    }
+    ph_rect area;
+    unsigned serial = 0;
+    uint8_t *png = NULL;
+    size_t len = 0;
+    switch (ph_window_take_snip(a->win, &area, &serial)) {
+    case PH_SNIP_CANCEL:
+        close_snip(a);
+        return;
+    case PH_SNIP_COPY_IMAGE: {
+        if (!snip_png(a, area, &png, &len)) {
+            ph_window_snip_note(a->win, "Couldn’t prepare the image. Try again.", false);
+            break;
+        }
+        bool copied = ph_hostclip_apply('P', png, len);
+        free(png);
+        if (!copied) {
+            ph_window_snip_note(a->win, "Couldn’t copy the image to the clipboard.", false);
+            break;
+        }
+        a->remote_clipboard_pending = false;
+        ph_window_set_detail(a->win, ph_hostclip_pending() ? "Copying the image to the clipboard…"
+                                                           : "Image copied to the clipboard.");
+        PH_LOGI("snip: copied a %dx%d image", area.w, area.h);
+        close_snip(a);
+        return;
+    }
+    case PH_SNIP_COPY_TEXT:
+        ph_ocr_cancel(a->snip_ocr);
+        a->snip_ocr = NULL;
+        if (snip_png(a, area, &png, &len)) {
+            a->snip_ocr = ph_ocr_start(png, len);
+            free(png);
+        }
+        if (!a->snip_ocr) {
+            ph_window_snip_note(a->win, "Text recognition isn’t available on this PC.", false);
+            break;
+        }
+        a->snip_ocr_serial = serial;
+        ph_window_snip_note(a->win, NULL, true);
+        break;
+    case PH_SNIP_NONE:
+        break;
+    }
+    if (!a->snip_ocr)
+        return;
+    /* Text read for an earlier selection is never published. */
+    if (ph_window_snip_serial(a->win) != a->snip_ocr_serial) {
+        ph_ocr_cancel(a->snip_ocr);
+        a->snip_ocr = NULL;
+        return;
+    }
+    char *text = NULL;
+    ph_ocr_state state = ph_ocr_poll(a->snip_ocr, &text);
+    if (state == PH_OCR_RUNNING)
+        return;
+    ph_ocr_cancel(a->snip_ocr);
+    a->snip_ocr = NULL;
+    if (state == PH_OCR_DONE && text && text[0]) {
+        bool copied = ph_hostclip_apply('T', text, strlen(text));
+        free(text);
+        if (copied) {
+            ph_window_set_detail(a->win, "Text copied to the clipboard.");
+            PH_LOGI("snip: copied recognized text");
+            close_snip(a);
+            return;
+        }
+        ph_window_snip_note(a->win, "Couldn’t copy the text to the clipboard.", false);
+        return;
+    }
+    free(text);
+    ph_window_snip_note(a->win, state == PH_OCR_DONE       ? "No text found"
+                                : state == PH_OCR_NO_MODEL ? "English text recognition data is missing."
+                                                           : "Couldn’t read text. Try again.",
+                        false);
 }
 
 /* ---- Connection check */
@@ -4568,6 +4713,7 @@ int ph_app_run(const ph_app_options *opt)
     a.pointer_reference = av_frame_alloc();
     a.pointer_after = av_frame_alloc();
     a.pull_frame = av_frame_alloc();
+    a.snip_frame = av_frame_alloc();
     a.win = ph_window_create(PORTHOLE_NAME);
     {
         char line[32];
@@ -4807,6 +4953,7 @@ int ph_app_run(const ph_app_options *opt)
         track_push(&a);
         resume_interrupted_sends(&a);
         sync_clipboard(&a);
+        tick_snip(&a);
         follow_pull(&a);
         ph_transfer_card_set_theme(a.card, ph_workspace_dark(ph_window_workspace(a.win)));
         ph_transfer_card_tick(a.card, SDL_GetTicks64());
@@ -4864,6 +5011,7 @@ done:
     a.ghost = NULL;
     ph_screen_stop(a.screen); /* before the origin its allow callback reads */
     stop_check(&a);
+    close_snip(&a);
     ph_inbox_stop(a.inbox);
     ph_origin_stop(atomic_exchange(&a.origin, NULL));
     ph_hostclip_shutdown();
@@ -4903,6 +5051,7 @@ done:
     av_frame_free(&a.pointer_reference);
     av_frame_free(&a.pointer_after);
     av_frame_free(&a.pull_frame);
+    av_frame_free(&a.snip_frame);
     SDL_Quit();
     return rc;
 }

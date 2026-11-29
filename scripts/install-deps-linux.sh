@@ -19,6 +19,8 @@ packages=(
     libusb-1.0-0-dev
     # Bluetooth HID experiments on Linux (spikes S3/S5)
     bluez python3-dbus python3-gi
+    # Screen snip: local text recognition (English) and the Wayland image clipboard
+    tesseract-ocr tesseract-ocr-eng wl-clipboard
 )
 
 if ! apt-get update; then

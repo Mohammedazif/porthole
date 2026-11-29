@@ -170,6 +170,12 @@ static const glyph_point search_points[] = {
     {194,267},{160,272},{126,267},{94,251},{69,226},{53,194},{48,160},{53,126},{69,94},
     {94,69},{126,53},{160,48},{-1,-1},{240,240},{336,336}
 };
+/* Screen snip: the corners of a selection around two lines of text. */
+static const glyph_point snip_points[] = {
+    {64,128},{64,64},{128,64},{-1,-1},{256,64},{320,64},{320,128},{-1,-1},
+    {64,256},{64,320},{128,320},{-1,-1},{256,320},{320,320},{320,256},{-1,-1},
+    {136,168},{248,168},{-1,-1},{136,216},{208,216}
+};
 static const struct {const glyph_point *p; size_t n;} shapes[] = {
     [PH_ICON_HOME]={home_points, SDL_arraysize(home_points)},
     [PH_ICON_APPS]={apps_points, SDL_arraysize(apps_points)},
@@ -201,4 +207,5 @@ static const struct {const glyph_point *p; size_t n;} shapes[] = {
     [PH_ICON_CHECK]={check_points, SDL_arraysize(check_points)},
     [PH_ICON_DOWN]={down_points, SDL_arraysize(down_points)},
     [PH_ICON_DEVICES]={devices_points, SDL_arraysize(devices_points)},
+    [PH_ICON_SNIP]={snip_points, SDL_arraysize(snip_points)},
 };

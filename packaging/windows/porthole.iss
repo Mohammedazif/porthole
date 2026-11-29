@@ -38,6 +38,7 @@ Source: "switch-*.png"; Flags: dontcopy
 Source: "{#BuildDir}\porthole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\ble-winrt\*"; DestDir: "{app}\ble-winrt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\ocr\*"; DestDir: "{app}\ocr"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 

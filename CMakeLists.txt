@@ -64,6 +64,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PORTHOLE_WITH_AIRPLAY)
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS
         "avahi-daemon, bluez, python3, python3-dbus, python3-gi, xdg-utils")
+    # Screen snip: Copy text reads the picture with Tesseract on this PC; images
+    # reach the Wayland clipboard through wl-copy. Copy image works without either.
+    set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "tesseract-ocr, tesseract-ocr-eng, wl-clipboard")
     include(CPack)
 endif()
 

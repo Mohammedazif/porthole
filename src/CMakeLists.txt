@@ -28,6 +28,7 @@ add_library(porthole_core STATIC
     security/gate.c
     session/devices.c
     session/check.c
+    media/snip.c
     touch/wda.c
     ui/placement.c
     ui/tray.c
@@ -109,6 +110,7 @@ if(PORTHOLE_WITH_AIRPLAY)
         ui/chrome.c
         video/decoder.c
         media/shot.c
+        media/ocr.c
         media/record.c
         files/origin.c
         files/hostclip.c

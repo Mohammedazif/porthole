@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import io
 import json
 import os
@@ -277,10 +278,37 @@ def verify_payload(path: Path | str) -> dict:
                 continue
             unresolved.append(f"{name} -> {dependency}")
     require(not unresolved, "Missing native dependencies: " + "; ".join(unresolved))
+    ocr = verify_ocr(files)
     inventory = [{"path": file.relative_to(root).as_posix(), "size": file.stat().st_size,
                   "sha256": hashlib.sha256(file.read_bytes()).hexdigest()} for _, file in sorted(files.items())]
     return {"payload_file_count": len(inventory), "native_imports": imports,
-            "helper": helper, "files": inventory}
+            "helper": helper, "ocr": ocr, "files": inventory}
+
+
+OCR_FILES = ("ocr/tesseract.exe", "ocr/tessdata/eng.traineddata", "ocr/provenance.txt")
+
+
+def verify_ocr(files: dict) -> dict:
+    """Screen snip's Copy text: all of Tesseract, its English model and their provenance, or none."""
+    present = [name for name in OCR_FILES if name in files]
+    if not any(name.startswith("ocr/") for name in files):
+        return {"present": False}
+    require(len(present) == len(OCR_FILES), "Incomplete OCR runtime: needs " + ", ".join(OCR_FILES))
+    model = files["ocr/tessdata/eng.traineddata"]
+    require(model.stat().st_size > 1024 * 1024, "The English OCR model is truncated")
+    provenance = files["ocr/provenance.txt"].read_text(encoding="utf-8").splitlines()
+    recorded = {}
+    for line in provenance[1:]:
+        fields = line.split("\t")
+        require(len(fields) == 3 and re.fullmatch(r"[0-9a-f]{64}", fields[2]) is not None,
+                f"Malformed OCR provenance line: {line!r}")
+        recorded[PurePosixPath(fields[0]).name.lower()] = fields[2]
+    for name in ("ocr/tesseract.exe", "ocr/tessdata/eng.traineddata"):
+        digest = hashlib.sha256(files[name].read_bytes()).hexdigest()
+        require(recorded.get(PurePosixPath(name).name) == digest,
+                f"OCR file does not match its recorded package copy: {name}")
+    return {"present": True, "model_bytes": model.stat().st_size,
+            "provenance": provenance[1:]}
 
 
 def verify_artifact(path: Path | str) -> dict:

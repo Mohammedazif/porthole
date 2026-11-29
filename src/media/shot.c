@@ -1,11 +1,15 @@
 #include "media/shot.h"
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 
 #include "core/log.h"
@@ -19,18 +23,20 @@ static void log_av(const char *what, int err)
     PH_LOGW("%s: %s", what, text);
 }
 
-int ph_shot_write_png(const struct AVFrame *frame, const char *path)
+/* One YUV 4:2:0 picture to PNG bytes in memory. Caller frees *out with free(). */
+static int encode_png(const struct AVFrame *frame, uint8_t **out, size_t *out_len)
 {
     const AVCodec *codec;
     AVCodecContext *ctx = NULL;
     AVFrame *rgb = NULL;
     AVPacket *packet = NULL;
     struct SwsContext *sws = NULL;
-    FILE *out = NULL;
     int err = -1;
     int failed = -1;
 
-    if (!frame || !path || !path[0] || frame->width <= 0 || frame->height <= 0)
+    *out = NULL;
+    *out_len = 0;
+    if (!frame || frame->width <= 0 || frame->height <= 0)
         return -1;
     if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
         return -1;
@@ -54,7 +60,8 @@ int ph_shot_write_png(const struct AVFrame *frame, const char *path)
     rgb->format = AV_PIX_FMT_RGB24;
     rgb->width = frame->width;
     rgb->height = frame->height;
-    if (av_frame_get_buffer(rgb, 1) < 0)
+    /* Padded rows: the scaler's SIMD paths write whole blocks past odd widths. */
+    if (av_frame_get_buffer(rgb, 64) < 0)
         goto done;
     sws = sws_getContext(frame->width, frame->height, (enum AVPixelFormat)frame->format,
                          frame->width, frame->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL,
@@ -80,27 +87,13 @@ int ph_shot_write_png(const struct AVFrame *frame, const char *path)
         log_av("PNG encoder produced no packet", err);
         goto done;
     }
-    out = ph_fopen(path, "wb");
-    if (!out) {
-        PH_LOGW("couldn't create PNG %s", path);
+    *out = malloc((size_t)packet->size);
+    if (!*out)
         goto done;
-    }
-    if (fwrite(packet->data, 1, (size_t)packet->size, out) != (size_t)packet->size) {
-        fclose(out);
-        out = NULL;
-        remove(path);
-        goto done;
-    }
-    if (fclose(out) != 0) {
-        out = NULL;
-        remove(path);
-        goto done;
-    }
-    out = NULL;
+    memcpy(*out, packet->data, (size_t)packet->size);
+    *out_len = (size_t)packet->size;
     failed = 0;
 done:
-    if (out)
-        fclose(out);
     sws_freeContext(sws);
     av_packet_free(&packet);
     av_frame_free(&rgb);
@@ -108,32 +101,89 @@ done:
     return failed;
 }
 
-int ph_shot_write_png_rect(const struct AVFrame *frame, int x, int y, int w, int h,
-                           const char *path)
+int ph_shot_write_png(const struct AVFrame *frame, const char *path)
 {
-    AVFrame view;
+    uint8_t *png = NULL;
+    size_t len = 0;
+    if (!path || !path[0] || encode_png(frame, &png, &len) != 0)
+        return -1;
+    FILE *out = ph_fopen(path, "wb");
+    if (!out) {
+        PH_LOGW("couldn't create PNG %s", path);
+        free(png);
+        return -1;
+    }
+    bool written = fwrite(png, 1, len, out) == len;
+    free(png);
+    if (fclose(out) != 0 || !written) {
+        remove(path);
+        return -1;
+    }
+    return 0;
+}
 
+/* The even-aligned rectangle of a YUV 4:2:0 picture, sharing its planes. */
+static bool crop_view(const struct AVFrame *frame, int x, int y, int w, int h, AVFrame *view)
+{
     if (!frame || x < 0 || y < 0 || w < 2 || h < 2)
-        return -1;
+        return false;
     if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
-        return -1;
+        return false;
     if (x + w > frame->width || y + h > frame->height)
-        return -1;
+        return false;
     x &= ~1;
     y &= ~1;
     w &= ~1;
     h &= ~1;
     if (w < 2 || h < 2 || x + w > frame->width || y + h > frame->height)
+        return false;
+    memset(view, 0, sizeof *view);
+    view->format = frame->format;
+    view->color_range = frame->color_range;
+    view->width = w;
+    view->height = h;
+    view->data[0] = frame->data[0] + (size_t)y * (size_t)frame->linesize[0] + (size_t)x;
+    view->data[1] = frame->data[1] + (size_t)(y / 2) * (size_t)frame->linesize[1] + (size_t)(x / 2);
+    view->data[2] = frame->data[2] + (size_t)(y / 2) * (size_t)frame->linesize[2] + (size_t)(x / 2);
+    view->linesize[0] = frame->linesize[0];
+    view->linesize[1] = frame->linesize[1];
+    view->linesize[2] = frame->linesize[2];
+    return true;
+}
+
+int ph_shot_png_rect(const struct AVFrame *frame, int x, int y, int w, int h, uint8_t **out,
+                     size_t *len)
+{
+    AVFrame view;
+    if (!out || !len)
         return -1;
-    memset(&view, 0, sizeof view);
-    view.format = frame->format;
-    view.width = w;
-    view.height = h;
-    view.data[0] = frame->data[0] + (size_t)y * (size_t)frame->linesize[0] + (size_t)x;
-    view.data[1] = frame->data[1] + (size_t)(y / 2) * (size_t)frame->linesize[1] + (size_t)(x / 2);
-    view.data[2] = frame->data[2] + (size_t)(y / 2) * (size_t)frame->linesize[2] + (size_t)(x / 2);
-    view.linesize[0] = frame->linesize[0];
-    view.linesize[1] = frame->linesize[1];
-    view.linesize[2] = frame->linesize[2];
+    *out = NULL;
+    *len = 0;
+    if ((size_t)w * (size_t)h > PH_SHOT_MAX_PIXELS || !crop_view(frame, x, y, w, h, &view))
+        return -1;
+    /* The crop starts anywhere in the frame's rows: give the scaler aligned planes. */
+    AVFrame *copy = av_frame_alloc();
+    int result = -1;
+    if (copy) {
+        copy->format = view.format;
+        copy->color_range = view.color_range;
+        copy->width = view.width;
+        copy->height = view.height;
+        if (av_frame_get_buffer(copy, 64) == 0) {
+            av_image_copy(copy->data, copy->linesize, (const uint8_t **)view.data, view.linesize,
+                          (enum AVPixelFormat)view.format, view.width, view.height);
+            result = encode_png(copy, out, len);
+        }
+        av_frame_free(&copy);
+    }
+    return result;
+}
+
+int ph_shot_write_png_rect(const struct AVFrame *frame, int x, int y, int w, int h,
+                           const char *path)
+{
+    AVFrame view;
+    if (!crop_view(frame, x, y, w, h, &view))
+        return -1;
     return ph_shot_write_png(&view, path);
 }

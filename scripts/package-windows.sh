@@ -34,28 +34,56 @@ fi
 git -C "$repo_root" rev-parse HEAD > "$package_dir/REVISION.txt"
 
 # Inspect every PE import recursively; never execute arbitrary dependency DLLs.
-declare -A included=() packages=()
-queue=("$package_dir/porthole.exe")
-for (( index=0; index<${#queue[@]}; index++ )); do
-    while IFS= read -r dll; do
-        dll=${dll//$'\r'/}
-        lower=${dll,,}
-        [[ -n ${included[$lower]:-} ]] && continue
-        included[$lower]=1
-        if [[ -f "$MINGW_PREFIX/bin/$dll" ]]; then
-            cp "$MINGW_PREFIX/bin/$dll" "$package_dir/$dll"
-            queue+=("$package_dir/$dll")
-            owner=$(pacman -Qoq "$MINGW_PREFIX/bin/$dll")
-            packages[$owner]=1
-        elif [[ $lower == api-ms-win-* || $lower == ext-ms-win-* ]] \
-             || [[ -f "$(cygpath -u "$SYSTEMROOT")/System32/$dll" ]]; then
-            : # Windows-provided DLL/API set, not redistributed
-        else
-            echo "Unresolved runtime DLL: $dll (imported by ${queue[$index]})" >&2
-            exit 1
-        fi
-    done < <(objdump -p "${queue[$index]}" | awk '/DLL Name:/ {print $3}')
+# Each program gets its DLLs in its own folder, where Windows looks first.
+declare -A packages=()
+bundle_imports() {
+    local folder=$1
+    local -A included=()
+    local -a queue=("${@:2}")
+    local index
+    for (( index=0; index<${#queue[@]}; index++ )); do
+        while IFS= read -r dll; do
+            dll=${dll//$'\r'/}
+            lower=${dll,,}
+            [[ -n ${included[$lower]:-} ]] && continue
+            included[$lower]=1
+            if [[ -f "$MINGW_PREFIX/bin/$dll" ]]; then
+                cp "$MINGW_PREFIX/bin/$dll" "$folder/$dll"
+                queue+=("$folder/$dll")
+                owner=$(pacman -Qoq "$MINGW_PREFIX/bin/$dll")
+                packages[$owner]=1
+            elif [[ $lower == api-ms-win-* || $lower == ext-ms-win-* ]] \
+                 || [[ -f "$(cygpath -u "$SYSTEMROOT")/System32/$dll" ]]; then
+                : # Windows-provided DLL/API set, not redistributed
+            else
+                echo "Unresolved runtime DLL: $dll (imported by ${queue[$index]})" >&2
+                exit 1
+            fi
+        done < <(objdump -p "${queue[$index]}" | awk '/DLL Name:/ {print $3}')
+    done
+}
+bundle_imports "$package_dir" "$package_dir/porthole.exe"
+
+# Screen snip's Copy text: Tesseract with the English model, run beside porthole.exe
+# as ocr/tesseract.exe. Record where each file came from.
+tesseract="$MINGW_PREFIX/bin/tesseract.exe"
+model="$MINGW_PREFIX/share/tessdata/eng.traineddata"
+for file in "$tesseract" "$model"; do
+    [[ -f $file ]] || { echo "Missing OCR runtime file: $file" >&2; exit 1; }
 done
+mkdir -p "$package_dir/ocr/tessdata"
+cp "$tesseract" "$package_dir/ocr/tesseract.exe"
+cp "$model" "$package_dir/ocr/tessdata/eng.traineddata"
+bundle_imports "$package_dir/ocr" "$package_dir/ocr/tesseract.exe"
+{
+    echo "Screen snip text recognition (ocr/)"
+    for file in "$tesseract" "$model"; do
+        owner=$(pacman -Qoq "$file")
+        packages[$owner]=1
+        printf '%s\t%s\t%s\n' "${file#"$MINGW_PREFIX"/}" "$(pacman -Q "$owner")" \
+            "$(sha256sum "$file" | cut -d' ' -f1)"
+    done
+} > "$package_dir/ocr/PROVENANCE.txt"
 
 # Preserve exact binary package versions, copyright/license files, build metadata
 # and matching complete MSYS2 source packages (upstream source + PKGBUILD/patches).

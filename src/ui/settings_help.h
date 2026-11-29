@@ -57,6 +57,7 @@ static const help_shortcut shared_screen_shortcuts[] = {
     {"Toggle always on top", "Alt + T"},
     {"Toggle actual pixel size", "Alt + 1"},
     {"Save a screenshot on this PC", "F8"},
+    {"Screen snip: copy part of the screen as an image or text", "F7"},
     {"Start or stop screen recording", "F9"},
 };
 

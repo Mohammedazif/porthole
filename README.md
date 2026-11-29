@@ -34,7 +34,13 @@ and image items within a 32 MiB limit on this PC. Each item supports Copy, Send 
 audio output, captures, saved devices, notifications and **Help and shortcuts**. Open
 Settings during sharing to change preferences alongside the picture. **F8** saves a PNG
 screenshot and **F9** starts or stops an H.264 recording. Open the Captures folder from
-**Screen and audio**. The embedded Geist and
+**Screen and audio**. **Screen snip** (**F7**, or the toolbar button under Screenshot)
+freezes the picture so you can drag an area, or move and resize it with the arrow keys
+(Ctrl+arrows), then **Copy image** or **Copy text**. Esc cancels. Nothing you do in a snip
+reaches the iPhone, and clipboard sync never sends a snip to it. Copy text reads the area
+with Tesseract on this PC (English): the Windows packages include it in `ocr/`; on Linux
+install `tesseract-ocr` and `tesseract-ocr-eng`. On Wayland, images are copied through
+`wl-copy` from `wl-clipboard` when it is installed. The embedded Geist and
 Geist Mono variable typefaces are rasterized by FreeType at the actual display pixel size and
 weight; Windows requests per-monitor DPI awareness to avoid OS bitmap scaling. The typeface
 license (SIL OFL 1.1) is in `src/ui/fonts/LICENSE`. Re-embed them with

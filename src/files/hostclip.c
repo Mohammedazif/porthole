@@ -10,6 +10,86 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+
+/* Wayland sessions: an image goes through wl-copy (wl-clipboard), which keeps
+ * serving it from its own process once Porthole has handed it the PNG. False
+ * outside Wayland, without wl-copy, or when it fails. */
+static bool wl_copy_png(const void *data, size_t len)
+{
+    const char *display = getenv("WAYLAND_DISPLAY"), *path = getenv("PATH");
+    char exe[1024] = "", dirs[4096];
+    if (!display || !*display)
+        return false;
+    snprintf(dirs, sizeof dirs, "%s", path && *path ? path : "/usr/local/bin:/usr/bin:/bin");
+    for (char *save = NULL, *dir = strtok_r(dirs, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+        struct stat info;
+        if (snprintf(exe, sizeof exe, "%s/wl-copy", dir) < (int)sizeof exe &&
+            stat(exe, &info) == 0 && S_ISREG(info.st_mode) && access(exe, X_OK) == 0)
+            break;
+        exe[0] = 0;
+    }
+    if (!exe[0])
+        return false;
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    int feed[2];
+    if (pipe(feed) != 0)
+        return false;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, feed[0], STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&actions, feed[1]);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    char *argv[] = {exe, "--type", "image/png", NULL};
+    pid_t pid;
+    int spawned = posix_spawn(&pid, exe, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(feed[0]);
+    if (spawned != 0) {
+        close(feed[1]);
+        return false;
+    }
+    const uint8_t *bytes = data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(feed[1], bytes + sent, len - sent);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        sent += (size_t)n;
+    }
+    close(feed[1]);
+    /* wl-copy reads everything, then leaves a background copy serving the clipboard. */
+    int status = 0;
+    for (int waited = 0; waited < 300; waited++) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid)
+            return sent == len && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (done < 0 && errno != EINTR)
+            return false;
+        SDL_Delay(10);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    PH_LOGW("clipboard: wl-copy did not finish");
+    return false;
+}
+#endif
+
 #if defined(PH_HAVE_X11)
 
 #include <errno.h>
@@ -733,15 +813,18 @@ bool ph_hostclip_apply(char kind, const void *data, size_t len)
             return false;
     } else if (kind == 'P' && len <= PH_CLIP_IMAGE_MAX && is_png(data, len)) {
 #if defined(PH_HAVE_X11)
-        if (!dpy)
-            return false;
-        own_png(data, len);
-        if (!we_own && !incr_on)
-            return false;
+        if (!wl_copy_png(data, len)) {
+            if (!dpy)
+                return false;
+            own_png(data, len);
+            if (!we_own && !incr_on)
+                return false;
+        }
 #elif defined(_WIN32)
         return queue_clip_image(data, len);
 #else
-        return false;
+        if (!wl_copy_png(data, len))
+            return false;
 #endif
     } else {
         return false;
