@@ -678,13 +678,14 @@ static void answer_probe(ph_inbox *in, int fd, const char *id, const char *addre
     else
         snprintf(reply, sizeof reply, "NOTREADY %s %s\n", id,
                  folder == PH_INBOX_FOLDER_FULL ? "space" : "folder");
+    /* Noted before the answer, so whoever hears READY can rely on it. */
+    if (in->cb.probe)
+        in->cb.probe(in->cb.user, id, folder);
     send_text(fd, reply);
     PH_LOGI("share: connection check from %s: %s", address,
             folder == PH_INBOX_FOLDER_OK ? "ready" : folder == PH_INBOX_FOLDER_FULL
                                                          ? "receive folder full"
                                                          : "receive folder unavailable");
-    if (in->cb.probe)
-        in->cb.probe(in->cb.user, id, folder);
 }
 
 static void serve(ph_inbox *in, int fd, const char *address)

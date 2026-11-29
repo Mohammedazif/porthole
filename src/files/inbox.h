@@ -42,7 +42,8 @@ typedef struct ph_inbox_callbacks {
     void (*saved)(void *user, const char *path); /* already in the receive folder */
     /* A finished legacy batch: each saved file's final path, one per line. */
     void (*received)(void *user, const char *paths, int count);
-    /* Connection check: an authorized "PROBE 1 <id>" was answered (session/check.h). */
+    /* Connection check: an authorized "PROBE 1 <id>", called just before the answer
+     * is sent (session/check.h). */
     void (*probe)(void *user, const char *id, ph_inbox_folder folder);
     /* "REVOKE 1": the iPhone that owns this ticket forgot this PC and asks it to
      * forget the pairing too. True when the request was taken. */
