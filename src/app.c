@@ -59,6 +59,7 @@
 #include "core/version.h"
 #include "hid/link.h"
 #include "polish/runtime.h"
+#include "session/check.h"
 #include "ui/window.h"
 #include "usb/capture.h"
 #include "usb/packet.h"
@@ -286,6 +287,20 @@ typedef struct app {
     bool pull_hold; /* button is up; wait for the phone before offering the file */
     Uint64 pull_hold_at;
     int hold_gx, hold_gy; /* where a file drag was let go before the file came */
+    /* Connection check (session/check.h), main thread. */
+    ph_check_probe check_probe;
+    ph_check_snapshot check_last;
+    ph_src check_src;
+    uint64_t check_src_since, check_src_lost_at, check_presented_ms;
+    Uint64 check_at;
+    bool check_pairing_failed;
+    bool ble_failed; /* the helper's last word was an error */
+    /* The receive folder, checked off the main thread: 0 unknown, else 1 + ph_inbox_folder. */
+    atomic_int check_folder;
+    atomic_bool check_folder_running;
+    bool check_folder_started;
+    pthread_t check_folder_thread;
+    uint64_t check_folder_at;
 } app;
 
 static bool controls_wanted(app *a);
@@ -845,6 +860,10 @@ static void handle_ble_status(app *a, const char *line)
     }
     if (!strcmp(line, "disconnected") || !strcmp(line, "exited"))
         a->ble_peer_name[0] = 0;
+    if (!strncmp(line, "error", 5))
+        a->ble_failed = true;
+    else if (!strcmp(line, "advertising") || !strcmp(line, "subscribed") || !strcmp(line, "connected"))
+        a->ble_failed = false;
     const char *state = NULL;
     bool was_on = !strcmp(a->ble_status, "on");
 
@@ -2840,6 +2859,7 @@ static void show_frame(app *a, const AVFrame *f)
     if (a->wheel.blocked_y && previous_edge != a->wheel.blocked_y)
         PH_LOGD("wheel stopped at %s boundary", a->wheel.blocked_y > 0 ? "top" : "bottom");
     ph_window_present(a->win, f, &screen);
+    a->check_presented_ms = ph_metrics_now_ms();
     if (a->polish)
         ph_polish_layout(a->polish, SDL_GetWindowFromID(ph_window_id(a->win)), screen.w, screen.h);
     ph_metrics_frame(&a->metrics, a->frame_timing.valid ? a->frame_timing.received_ms : 0,
@@ -3311,6 +3331,197 @@ static void tick_control_connection(app *a)
                                 !a->presentation_mode, SDL_GetTicks64());
         update_title(a);
     }
+}
+
+/* ---- Connection check */
+
+static ph_check_source check_source(ph_src src)
+{
+    switch (src) {
+    case PH_SRC_WIFI: return PH_CHECK_SOURCE_AIRPLAY;
+    case PH_SRC_BROADCAST: return PH_CHECK_SOURCE_BROADCAST;
+    case PH_SRC_USB: return PH_CHECK_SOURCE_USB;
+    case PH_SRC_NONE: break;
+    }
+    return PH_CHECK_SOURCE_NONE;
+}
+
+static ph_check_bluetooth check_bluetooth(const app *a, bool wanted)
+{
+    if (!a->opt->bluetooth || !a->opt->ble_helper)
+        return PH_CHECK_BT_OFF;
+    if (!strcmp(a->ble_status, "on") && a->link && !a->link_stopping)
+        return PH_CHECK_BT_ON;
+    if (a->ble_failed || !strncmp(a->ble_status, "error", 5) ||
+        !strncmp(a->ble_status, "unavailable", 11) || (!a->link && wanted && a->ble_retry_at))
+        return PH_CHECK_BT_UNAVAILABLE;
+    if (!wanted || !strcmp(a->ble_status, "controls inactive"))
+        return PH_CHECK_BT_INACTIVE;
+    if (!strcmp(a->ble_status, "connecting"))
+        return PH_CHECK_BT_CONNECTING;
+    if (!strcmp(a->ble_status, "waiting for iPhone"))
+        return PH_CHECK_BT_ADVERTISING;
+    return PH_CHECK_BT_STARTING;
+}
+
+static bool check_folder_known(const app *a, uint64_t now, ph_inbox_folder *folder)
+{
+    int value = atomic_load(&a->check_folder);
+    if (!value || !a->check_folder_at || now - a->check_folder_at >= PH_CHECK_RESULT_TTL_MS)
+        return false;
+    *folder = (ph_inbox_folder)(value - 1);
+    return true;
+}
+
+static ph_check_probe_env check_env(app *a, uint64_t now)
+{
+    ph_check_probe_env env = {.connected = a->companion_connected,
+                              .capable = ph_origin_check_capable(a->origin),
+                              .to_phone_busy = ph_origin_push_busy(a->origin, NULL, 0),
+                              .to_pc_busy = ph_inbox_receiving(a->inbox)};
+    ph_inbox_folder folder;
+    if (check_folder_known(a, now, &folder)) {
+        env.pc_folder_known = true;
+        env.pc_folder_ok = folder == PH_INBOX_FOLDER_OK;
+        env.pc_folder_reason = folder == PH_INBOX_FOLDER_FULL ? PH_CHECK_REASON_PC_SPACE
+                                                              : PH_CHECK_REASON_PC_FOLDER;
+    }
+    return env;
+}
+
+static void *check_folder_main(void *arg)
+{
+    app *a = arg;
+    atomic_store(&a->check_folder, 1 + (int)ph_inbox_folder_ready());
+    atomic_store(&a->check_folder_running, false);
+    return NULL;
+}
+
+/* Check again: the receive folder here, and a zero-file probe in each free direction. */
+static void run_check(app *a)
+{
+    uint64_t now = ph_metrics_now_ms();
+    if (!atomic_load(&a->check_folder_running)) {
+        if (a->check_folder_started)
+            pthread_join(a->check_folder_thread, NULL);
+        a->check_folder_started = false;
+        atomic_store(&a->check_folder_running, true);
+        a->check_folder_at = now;
+        if (pthread_create(&a->check_folder_thread, NULL, check_folder_main, a) == 0)
+            a->check_folder_started = true;
+        else
+            atomic_store(&a->check_folder_running, false);
+    }
+    ph_check_probe_context(&a->check_probe, ph_origin_check_context(a->origin));
+    ph_check_probe_env env = check_env(a, now);
+    uint64_t nonce = 0;
+    char dirs[3];
+    if (RAND_bytes((unsigned char *)&nonce, sizeof nonce) != 1)
+        nonce = now;
+    if (ph_check_probe_begin(&a->check_probe, &env, now, nonce, dirs)) {
+        if (ph_origin_ask_check(a->origin, a->check_probe.id, dirs))
+            PH_LOGI("connection check: asked the iPhone (%s)", dirs);
+        else
+            a->check_probe.running = false;
+    }
+}
+
+static void stop_check(app *a)
+{
+    if (a->check_folder_started)
+        pthread_join(a->check_folder_thread, NULL);
+    a->check_folder_started = false;
+}
+
+/* The typed snapshot for Connection check, a few times a second. */
+static void tick_check(app *a)
+{
+    Uint64 ticks = SDL_GetTicks64();
+    if (ticks < a->check_at)
+        return;
+    a->check_at = ticks + 250;
+    uint64_t now = ph_metrics_now_ms();
+    /* A different pairing or connection discards results and a probe in flight. */
+    if (ph_check_probe_context(&a->check_probe, ph_origin_check_context(a->origin)))
+        PH_LOGI("connection check: the iPhone connection changed; earlier results discarded");
+    char line[96];
+    if (ph_origin_take_check(a->origin, line, sizeof line) &&
+        !ph_check_probe_answer(&a->check_probe, line, now))
+        PH_LOGD("connection check: ignored an answer for another check");
+    ph_check_probe_tick(&a->check_probe, now);
+
+    ph_check_snapshot s = {.now_ms = now};
+    pthread_mutex_lock(&a->src_lock);
+    ph_src src = a->src.current;
+    uint64_t received = src == PH_SRC_WIFI ? a->src.last_wifi_ms
+                        : src == PH_SRC_BROADCAST ? a->src.last_broadcast_ms
+                        : src == PH_SRC_USB ? a->src.last_usb_ms : 0;
+    pthread_mutex_unlock(&a->src_lock);
+    if (src != a->check_src) {
+        if (src == PH_SRC_NONE)
+            a->check_src_lost_at = now;
+        a->check_src = src;
+        a->check_src_since = now;
+    }
+    s.source = check_source(src);
+    s.source_since_ms = a->check_src_since;
+    s.source_reconnecting = src == PH_SRC_NONE && a->check_src_lost_at &&
+                            now - a->check_src_lost_at < 10000;
+    s.last_received_ms = received >= a->check_src_since ? received : 0;
+    s.last_presented_ms = a->check_presented_ms >= a->check_src_since ? a->check_presented_ms : 0;
+    /* The switch may stamp a frame a moment before it becomes the shown source. */
+    if (src != PH_SRC_NONE && received && received + 1000 >= a->check_src_since && !s.last_received_ms)
+        s.last_received_ms = a->check_src_since;
+    ph_metrics_snapshot metrics;
+    ph_metrics_snapshot_get(&a->metrics, now, &metrics);
+    s.fps_known = metrics.fps_known;
+    s.fps = metrics.fps;
+    ph_decoder_stats stats;
+    ph_decoder_get_stats(src == PH_SRC_BROADCAST && a->screen_dec ? a->screen_dec : a->dec, &stats);
+    s.queued_packets = stats.queued_packets;
+    s.discarded_packets = stats.packets_discarded;
+    s.superseded_frames = stats.frames_superseded;
+
+    char selected[65] = "";
+    s.pairing_failed = a->check_pairing_failed;
+    s.paired = ph_origin_selected_id(a->origin, selected) && selected[0];
+    s.connected = s.paired && a->companion_connected;
+    s.reconnecting = s.paired && !s.connected && ph_window_reconnecting(a->win);
+    ph_session_state sessions = {0};
+    ph_origin_sessions(a->origin, &sessions);
+    for (int i = 0; i < sessions.count; i++)
+        s.saved_phones += sessions.devices[i].companion;
+    ph_origin_phone_name(a->origin, s.phone_name, sizeof s.phone_name);
+
+    ph_control_policy policy = ph_origin_broadcast_control_policy(a->origin);
+    s.controls_wanted = controls_wanted(a);
+    s.bluetooth = check_bluetooth(a, s.controls_wanted);
+    s.controls_paused = a->controls_paused;
+    s.policy_managed = policy.managed;
+    s.policy_connected = policy.connected;
+    s.policy_allowed = policy.enabled;
+    s.screen_only = policy.screen_only;
+    s.verified = policy.verified;
+    s.controls_ready = may_forward_controls(a);
+    s.broadcast = atomic_load(&a->screen_on);
+
+    ph_check_probe_env env = check_env(a, now);
+    s.to_phone = ph_check_probe_direction(&a->check_probe, true, &env, now);
+    s.to_pc = ph_check_probe_direction(&a->check_probe, false, &env, now);
+    s.probe_known = a->check_probe.measured_at != 0;
+    s.probe_age_ms = s.probe_known ? now - a->check_probe.measured_at : 0;
+    a->check_last = s;
+    ph_window_set_check(a->win, &s);
+}
+
+static void copy_diagnostics(app *a)
+{
+    char report[2048];
+    size_t n = ph_check_report(&a->check_last, PORTHOLE_VERSION, report, sizeof report);
+    /* Written like any app-managed copy: clipboard sync skips it. */
+    bool copied = n && ph_hostclip_apply('T', report, n);
+    ph_window_set_detail(a->win, copied ? "Diagnostics copied to the clipboard."
+                                        : "Unable to copy diagnostics to the clipboard.");
 }
 
 /* Returns false when the app should quit. */
@@ -3961,6 +4172,7 @@ static void retry_pairing(app *a)
     }
     ph_origin_start_status status;
     a->origin = ph_origin_start(hint, sizeof hint, &status);
+    a->check_pairing_failed = !a->origin || status != PH_ORIGIN_START_OK;
     ph_window_set_pairing_status(a->win, status);
     ph_window_set_share_available(a->win, a->origin && a->screen);
     if (a->origin) {
@@ -3984,6 +4196,14 @@ static void apply_window_action(app *a, bool *running)
     const char *phone_id = strncmp(device, "phone:", 6) == 0 ? device + 6 : NULL;
     if (action == PH_WORKSPACE_RETRY_PAIRING) {
         retry_pairing(a);
+    } else if (action == PH_WORKSPACE_CHECK_AGAIN) {
+        run_check(a);
+        a->check_at = 0;
+        tick_check(a);
+    } else if (action == PH_WORKSPACE_COPY_DIAGNOSTICS) {
+        a->check_at = 0;
+        tick_check(a);
+        copy_diagnostics(a);
     } else if (action == PH_WORKSPACE_ADD_PHONE) {
         if (a->origin && ph_origin_code_open(a->origin) && !ph_origin_code_expired(a->origin)) {
             ph_window_open_pairing(a->win);
@@ -4616,6 +4836,7 @@ int ph_app_run(const ph_app_options *opt)
             ph_hid_link_poll(a.link);
         tick_setup(&a);
         tick_metrics(&a);
+        tick_check(&a);
         if (a.link && !a.link_stopping
             && (ph_pointer_transport_stalled(&a.pointer) || a.wheel.failed)) {
             PH_LOGW("%s acknowledgement timed out; restarting control",
@@ -4642,6 +4863,7 @@ done:
     ph_drag_ghost_destroy(a.ghost);
     a.ghost = NULL;
     ph_screen_stop(a.screen); /* before the origin its allow callback reads */
+    stop_check(&a);
     ph_inbox_stop(a.inbox);
     ph_origin_stop(atomic_exchange(&a.origin, NULL));
     ph_hostclip_shutdown();

@@ -59,7 +59,8 @@ enum {
     UI_HELP_GUIDE,
     UI_SIGN_IN,
     UI_KEEP_ASPECT,
-    UI_CLIP_PHOTO
+    UI_CLIP_PHOTO,
+    UI_CHECK_ROW /* Connection check status, for focus and screen readers */
 };
 struct ph_workspace {
     ph_history *history;
@@ -2465,18 +2466,140 @@ static int notification_settings(ph_workspace *u, int x, int y, int width)
                 x, y, width, 11, false, u->muted);
 }
 
+/* What a Connection check step does on this PC; NONE for steps shown as text. */
+static ph_workspace_action check_step_action(ph_check_next next)
+{
+    switch (next) {
+    case PH_CHECK_NEXT_SHOW_CODE: return PH_WORKSPACE_ADD_PHONE;
+    case PH_CHECK_NEXT_RETRY_PAIRING: return PH_WORKSPACE_RETRY_PAIRING;
+    case PH_CHECK_NEXT_SET_UP_BLUETOOTH: return PH_WORKSPACE_SETUP;
+    case PH_CHECK_NEXT_ENABLE_CONTROLS: return PH_WORKSPACE_CONTROLS;
+    case PH_CHECK_NEXT_CHOOSE_FOLDER: return PH_WORKSPACE_FOLDER;
+    default: break;
+    }
+    return PH_WORKSPACE_NONE;
+}
+
+/* The shape says the state as well as the colour does. */
+static void check_indicator(ph_workspace *u, int x, int y, ph_check_level level)
+{
+    bool dark = ph_workspace_dark(u);
+    SDL_Color fail = dark ? (SDL_Color){255, 128, 118, 255} : (SDL_Color){196, 43, 28, 255};
+    SDL_Color wait = dark ? (SDL_Color){240, 190, 90, 255} : (SDL_Color){157, 93, 0, 255};
+    switch (level) {
+    case PH_CHECK_OK:
+        rounded(u, (SDL_Rect){x, y, 12, 12}, 6, u->positive);
+        ph_icon_draw(u->renderer, PH_ICON_CHECK, (SDL_Rect){x + 2, y + 2, 8, 8}, u->surface);
+        break;
+    case PH_CHECK_WAIT:
+        rounded(u, (SDL_Rect){x, y, 12, 12}, 6, wait);
+        rounded(u, (SDL_Rect){x + 3, y + 3, 6, 6}, 3, u->surface);
+        break;
+    case PH_CHECK_FAIL:
+        rounded(u, (SDL_Rect){x, y, 12, 12}, 3, fail);
+        rect(u, (SDL_Rect){x + 5, y + 2, 2, 5}, u->surface);
+        rect(u, (SDL_Rect){x + 5, y + 8, 2, 2}, u->surface);
+        break;
+    case PH_CHECK_IDLE:
+        rounded(u, (SDL_Rect){x, y, 12, 12}, 6, u->border);
+        rounded(u, (SDL_Rect){x + 2, y + 2, 8, 8}, 4, u->surface);
+        break;
+    }
+}
+
+static const char *check_level_label(ph_check_level level)
+{
+    switch (level) {
+    case PH_CHECK_OK: return "OK";
+    case PH_CHECK_IDLE: return "Not in use";
+    case PH_CHECK_WAIT: return "In progress";
+    case PH_CHECK_FAIL: return "Needs attention";
+    }
+    return "";
+}
+
+static int check_row(ph_workspace *u, SDL_Rect box, const ph_check_row *row, int index, bool draw)
+{
+    ph_workspace_action act = check_step_action(row->next);
+    const char *step = ph_check_next_label(row->next);
+    const char *detail = act ? NULL : ph_check_next_detail(row->next);
+    int button_w = act ? SDL_min(210, ph_text_width(step, PH_TEXT(12, PH_FONT_MEDIUM)) + 30) : 0;
+    bool stacked = act && box.w - button_w < 300;
+    int left = box.x + 40, width = box.x + box.w - 18 - left - (act && !stacked ? button_w + 18 : 0);
+    int title_h = ph_text_height(row->title, width, PH_TEXT(13, PH_FONT_MEDIUM));
+    int status_h = ph_text_height(row->status, width, PH_TEXT(12, PH_FONT_REGULAR));
+    int step_h = !act && step[0] ? 4 + ph_text_height(step, width, PH_TEXT(12, PH_FONT_MEDIUM)) : 0;
+    int detail_h = detail ? 2 + ph_text_height(detail, width, PH_TEXT(11, PH_FONT_REGULAR)) : 0;
+    int body = title_h + 3 + status_h + step_h + detail_h;
+    int height = SDL_max(67, 24 + body + (stacked ? 45 : 0));
+    if (!draw)
+        return height;
+    int y = box.y + (height - body - (stacked ? 45 : 0)) / 2;
+    char spoken[96 + 160];
+    snprintf(spoken, sizeof spoken, "%s: %s. %s%s%s", row->title, row->status,
+             check_level_label(row->level), step[0] && !act ? ". Next: " : "", act ? "" : step);
+    hit(u, (SDL_Rect){box.x + 1, box.y, box.w - 2, height}, UI_CHECK_ROW, (uint64_t)index, spoken);
+    check_indicator(u, box.x + 18, y + 3, row->level);
+    text(u, row->title, left, y, width, 13, true, u->ink);
+    y += title_h + 3;
+    text(u, row->status, left, y, width, 12, false, u->muted);
+    y += status_h;
+    if (step_h) {
+        text(u, step, left, y + 4, width, 12, true, u->ink);
+        y += step_h;
+    }
+    if (detail)
+        text(u, detail, left, y + 2, width, 11, false, u->muted);
+    if (act) {
+        SDL_Rect b = stacked ? (SDL_Rect){left, box.y + height - 46, button_w, 34}
+                             : (SDL_Rect){box.x + box.w - 18 - button_w, box.y + (height - 34) / 2,
+                                          button_w, 34};
+        button(u, b, step, act, 0, row->level == PH_CHECK_FAIL, true);
+    }
+    return height;
+}
+
+static int connection_check(ph_workspace *u, int x, int y, int width)
+{
+    ph_check_row rows[PH_CHECK_ROWS];
+    ph_check_rows(&u->live.check, rows);
+    text(u, "STATUS", x, y, width, 10, true, u->muted);
+    y += 23;
+    SDL_Rect group = {x, y, width, 2};
+    for (int i = 0; i < PH_CHECK_ROWS; i++)
+        group.h += check_row(u, group, &rows[i], i, false);
+    card(u, group);
+    y++;
+    for (int i = 0; i < PH_CHECK_ROWS; i++) {
+        if (i)
+            line(u, x + 1, y, width - 2);
+        y += check_row(u, (SDL_Rect){x, y, width, 0}, &rows[i], i, true);
+    }
+    y += 14;
+    bool checking = u->live.check.to_phone.state == PH_CHECK_DIR_CHECKING ||
+                    u->live.check.to_pc.state == PH_CHECK_DIR_CHECKING;
+    const char *again = checking ? "Checking…" : "Check again";
+    int again_w = ph_text_width(again, PH_TEXT(12, PH_FONT_MEDIUM)) + 30;
+    int copy_w = ph_text_width("Copy diagnostics", PH_TEXT(12, PH_FONT_MEDIUM)) + 30;
+    button(u, (SDL_Rect){x, y, again_w, 34}, again, PH_WORKSPACE_CHECK_AGAIN, 0, true, !checking);
+    if (x + again_w + 10 + copy_w <= x + width)
+        button(u, (SDL_Rect){x + again_w + 10, y, copy_w, 34}, "Copy diagnostics",
+               PH_WORKSPACE_COPY_DIAGNOSTICS, 0, false, true);
+    else {
+        y += 44;
+        button(u, (SDL_Rect){x, y, copy_w, 34}, "Copy diagnostics", PH_WORKSPACE_COPY_DIAGNOSTICS, 0,
+               false, true);
+    }
+    y += 46;
+    y = text(u, "Check again tests file transfers in both directions without sending a file. "
+                "Diagnostics contain status codes only: no names, addresses, codes or files.",
+             x, y, width, 11, false, u->muted) + 24;
+    return y;
+}
+
 static int statistics_settings(ph_workspace *u, int x, int y, int width)
 {
-    setting_row session[] = {
-        value_row("Device", NULL, u->live.phone[0] ? u->live.phone : "—"),
-        value_row("Connection", NULL, u->live.connected ? "Wi-Fi"
-                                     : u->live.mirroring ? "Screen connected"
-                                     : u->live.waiting_for_phone ? "Waiting for iPhone"
-                                                                 : "Disconnected"),
-        value_row("Screen sharing", NULL, u->live.mirroring ? "Active" : "Inactive"),
-        value_row("Bluetooth input", NULL, u->live.controls_connected ? "Active" : "Inactive")
-    };
-    y = setting_group(u, x, y, width, "SESSION", session, SDL_arraysize(session));
+    y = connection_check(u, x, y, width);
     const ph_metrics_snapshot *metrics = &u->live.metrics;
     if (!u->live.mirroring && !u->live.controls_connected)
         return y;
@@ -2499,12 +2622,13 @@ static int statistics_settings(ph_workspace *u, int x, int y, int width)
         value_row("Bluetooth helper acknowledgement", NULL, ack)
     };
     y = setting_group(u, x, y, width, "MEASUREMENTS", measured, SDL_arraysize(measured));
-    return text(u, "Times measure processing on this PC.", x, y, width, 11, false, u->muted);
+    return text(u, "Times measure processing on this PC. F3 opens this page.", x, y, width, 11,
+                false, u->muted);
 }
 
 static const char *const setting_sections[] = {
     "General", "Screen and audio", "Controls", "Transfers", "Notifications",
-    "Help and shortcuts", "Connection statistics", "Devices", "About"
+    "Help and shortcuts", "Connection check", "Devices", "About"
 };
 
 static void settings_scrollbar(ph_workspace *u, SDL_Rect viewport)
@@ -2633,12 +2757,13 @@ static void settings(ph_workspace *u)
         SDL_RenderSetClipRect(u->renderer, &clip);
         int y = top + (inline_settings ? 22 : 30) - u->scroll;
         const char *titles[] = {"General", "Screen and audio", "Mouse and keyboard", "Transfers",
-                                "Notifications", "Help and shortcuts", "Connection statistics",
+                                "Notifications", "Help and shortcuts", "Connection check",
                                 "Devices", "About Porthole"};
         const char *subtitles[] = {"Application preferences", "Screen-sharing preferences", NULL,
                                    "File storage and clipboard preferences", "Porthole alerts on this PC",
                                    "Guides for connecting, sharing, and controlling your iPhone.",
-                                   "Current connection details", NULL, "Version and license"};
+                                   "What works now, and the next step for anything that doesn’t",
+                                   NULL, "Version and license"};
         int section = SDL_clamp(u->section, 0, PH_SETTINGS_COUNT - 1);
         y = settings_heading(u, x, y, width, inline_settings, titles[section], subtitles[section]);
         switch (section) {
@@ -2882,6 +3007,8 @@ static void activate(ph_workspace *u, ui_hit h)
         queue(u, PH_WORKSPACE_CLIP_OPEN, h.id);
         return;
     }
+    if (a == UI_CHECK_ROW)
+        return; /* status only */
     /* Cancelling asks first. */
     if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE || a == PH_WORKSPACE_DEQUEUE) {
         u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : a == PH_WORKSPACE_CANCEL_RECEIVE ? 14 : 15;

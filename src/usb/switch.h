@@ -24,6 +24,7 @@ typedef struct ph_src_switch {
     bool broadcast_needs_key;
     uint64_t last_wifi_ms;
     uint64_t last_broadcast_ms;
+    uint64_t last_usb_ms;
 } ph_src_switch;
 
 void ph_src_switch_init(ph_src_switch *s);

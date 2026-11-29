@@ -328,3 +328,8 @@ add_executable(test_usb_sample test_usb_sample.c)
 target_link_libraries(test_usb_sample PRIVATE porthole_core)
 porthole_set_warnings(test_usb_sample)
 add_test(NAME usb_sample COMMAND test_usb_sample)
+
+add_executable(test_check test_check.c)
+target_link_libraries(test_check PRIVATE porthole_core)
+porthole_set_warnings(test_check)
+add_test(NAME check COMMAND test_check)

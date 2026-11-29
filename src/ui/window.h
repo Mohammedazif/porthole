@@ -123,6 +123,10 @@ void ph_window_set_history_profile(ph_window *w, const char *profile);
 /* F1 opens/closes local help. Picture coordinates are rejected while it is open. */
 void ph_window_toggle_help(ph_window *w);
 void ph_window_toggle_statistics(ph_window *w);
+/* Connection check: the latest snapshot (session/check.h). */
+void ph_window_set_check(ph_window *w, const ph_check_snapshot *check);
+/* Just started, waiting for the saved iPhone to come back. */
+bool ph_window_reconnecting(const ph_window *w);
 void ph_window_set_input_policy(ph_window *w, bool bluetooth_ready, ph_control_policy policy);
 void ph_window_set_bluetooth_peer(ph_window *w, const char *name);
 bool ph_window_help_visible(const ph_window *w);

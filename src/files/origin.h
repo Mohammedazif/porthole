@@ -162,6 +162,15 @@ unsigned ph_origin_clip_flags(ph_origin *origin);
 void ph_origin_ask_clip(ph_origin *origin);
 bool ph_origin_clip_waiting(ph_origin *origin);
 
+/* Connection check (session/check.h). capable: the connected phone said CHECK 1.
+ * context changes with the selected pairing and with every new connection, so
+ * the app can discard answers that belong to another. ask_check queues
+ * "CHECK? <id> <dirs>"; take_check hands back the latest "CHECK ..." answer. */
+bool ph_origin_check_capable(ph_origin *origin);
+uint64_t ph_origin_check_context(ph_origin *origin);
+bool ph_origin_ask_check(ph_origin *origin, const char *id, const char *dirs);
+bool ph_origin_take_check(ph_origin *origin, char *line, size_t capacity);
+
 /* Phone preferences negotiated over the authenticated photo/file connection. */
 ph_control_policy ph_origin_control_policy(ph_origin *origin);
 ph_control_policy ph_origin_broadcast_control_policy(ph_origin *origin);

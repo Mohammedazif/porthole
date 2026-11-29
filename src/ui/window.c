@@ -62,6 +62,7 @@ struct ph_window {
     Uint64 notice_until;
     bool workspace_drawn, companion_connected, recording, dark, clipboard_available;
     Uint64 startup_reconnect_until;
+    ph_check_snapshot check;
     unsigned unread_files;
     char unread_key[80];
     SDL_Texture *texture;
@@ -2389,6 +2390,25 @@ void ph_window_toggle_help(ph_window *w)
     ph_window_redraw(w);
 }
 
+void ph_window_set_check(ph_window *w, const ph_check_snapshot *check)
+{
+    if (!w || !check)
+        return;
+    ph_check_row before[PH_CHECK_ROWS], after[PH_CHECK_ROWS];
+    ph_check_rows(&w->check, before);
+    ph_check_rows(check, after);
+    w->check = *check;
+    bool showing = w->settings_visible && w->page == PH_WORKSPACE_HOME && w->workspace &&
+                   ph_workspace_current_section(w->workspace) == 6;
+    if (showing && memcmp(before, after, sizeof before))
+        ph_window_redraw(w);
+}
+
+bool ph_window_reconnecting(const ph_window *w)
+{
+    return w && w->startup_reconnect_until != 0;
+}
+
 void ph_window_toggle_statistics(ph_window *w)
 {
     if (!w->workspace || w->diagnostics_visible) {
@@ -3287,7 +3307,8 @@ static void draw_workspace(ph_window *w, SDL_Rect area, ph_workspace_view page)
                               .percent = w->transfer_percent,
                               .volume = w->volume,
                               .receiving_done = w->receiving_done,
-                              .receiving_total = w->receiving_total};
+                              .receiving_total = w->receiving_total,
+                              .check = w->check};
     char second[40] = "", third[40] = "";
     if (w->input_policy.verified)
         snprintf(live.bluetooth_peer, sizeof live.bluetooth_peer, "%s", w->bluetooth_peer);

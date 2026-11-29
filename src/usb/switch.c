@@ -57,9 +57,9 @@ ph_src ph_src_switch_broadcast_lost(ph_src_switch *s, uint64_t now_ms)
 
 ph_src ph_src_switch_usb_frame(ph_src_switch *s, bool is_keyframe, uint64_t now_ms)
 {
-    (void)now_ms;
     if (s->usb_unplugged)
         return s->current;
+    s->last_usb_ms = now_ms;
     if (is_keyframe) {
         s->broadcast_needs_key = true;
         s->current = PH_SRC_USB;

@@ -48,7 +48,7 @@ typedef struct {
 static const help_shortcut application_shortcuts[] = {
     {"Open Help and shortcuts in Settings", "F1"},
     {"Open the Bluetooth setup guide", "F2"},
-    {"Show connection statistics", "F3"},
+    {"Open Connection check and statistics", "F3"},
     {"Switch connected device", "F6"},
 };
 

@@ -58,6 +58,7 @@ struct ph_inbox {
     atomic_bool stop, disconnect;
     atomic_bool cancel; /* the person cancelled the batch arriving now */
     atomic_bool shared; /* the screen is shared: read files at a gentler pace */
+    atomic_bool receiving; /* a batch is being served now */
     ph_inbox_item item;
 };
 
@@ -649,6 +650,43 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
     return send_text(fd, "OK\n");
 }
 
+ph_inbox_folder ph_inbox_folder_ready(void)
+{
+    char folder[1024];
+    if (!ph_place_save_dir(folder, sizeof folder))
+        return PH_INBOX_FOLDER_UNAVAILABLE;
+    return volume_has_space(folder, INBOX_FREE_RESERVE) ? PH_INBOX_FOLDER_OK : PH_INBOX_FOLDER_FULL;
+}
+
+bool ph_inbox_parse_probe(const char *line, char id[17])
+{
+    char word[17], extra;
+    if (!line || strncmp(line, "PROBE 1 ", 8) || sscanf(line + 8, "%16s%c", word, &extra) != 1 ||
+        strlen(word) != 16 || strspn(word, "0123456789abcdef") != 16)
+        return false;
+    memcpy(id, word, 17);
+    return true;
+}
+
+/* Connection check: answers whether a file could be saved now. Nothing is stored. */
+static void answer_probe(ph_inbox *in, int fd, const char *id, const char *address)
+{
+    char reply[64];
+    ph_inbox_folder folder = ph_inbox_folder_ready();
+    if (folder == PH_INBOX_FOLDER_OK)
+        snprintf(reply, sizeof reply, "READY %s\n", id);
+    else
+        snprintf(reply, sizeof reply, "NOTREADY %s %s\n", id,
+                 folder == PH_INBOX_FOLDER_FULL ? "space" : "folder");
+    send_text(fd, reply);
+    PH_LOGI("share: connection check from %s: %s", address,
+            folder == PH_INBOX_FOLDER_OK ? "ready" : folder == PH_INBOX_FOLDER_FULL
+                                                         ? "receive folder full"
+                                                         : "receive folder unavailable");
+    if (in->cb.probe)
+        in->cb.probe(in->cb.user, id, folder);
+}
+
 static void serve(ph_inbox *in, int fd, const char *address)
 {
     char line[352], path[1024], name[96];
@@ -658,7 +696,17 @@ static void serve(ph_inbox *in, int fd, const char *address)
     unsigned long long size;
 
     atomic_store(&in->cancel, false);
-    if (!read_line(in, fd, line, sizeof line) || (total = ph_inbox_parse_hello(line)) < 0) {
+    if (!read_line(in, fd, line, sizeof line)) {
+        PH_LOGW("share: %s did not say hello", address);
+        return;
+    }
+    char probe[17];
+    if (ph_inbox_parse_probe(line, probe)) {
+        atomic_store(&in->receiving, false); /* a check is not a transfer */
+        answer_probe(in, fd, probe, address);
+        return;
+    }
+    if ((total = ph_inbox_parse_hello(line)) < 0) {
         PH_LOGW("share: %s did not say hello", address);
         return;
     }
@@ -785,8 +833,11 @@ static void *inbox_main(void *arg)
             PH_LOGW("share: refused %s (open the Porthole app on that iPhone first)", address);
         } else {
             ph_sock_nodelay(fd);
-            if (ph_tls_accept(fd) && ph_tls_authorize(fd, in->cb.authorize, in->cb.user))
+            if (ph_tls_accept(fd) && ph_tls_authorize(fd, in->cb.authorize, in->cb.user)) {
+                atomic_store(&in->receiving, true);
                 serve(in, fd, address);
+                atomic_store(&in->receiving, false);
+            }
             ph_tls_end();
         }
         pthread_mutex_lock(&in->client_lock);
@@ -860,4 +911,9 @@ void ph_inbox_disconnect(ph_inbox *in)
     if (in->client_fd >= 0)
         shutdown(in->client_fd, SHUT_RDWR);
     pthread_mutex_unlock(&in->client_lock);
+}
+
+bool ph_inbox_receiving(ph_inbox *in)
+{
+    return in && atomic_load(&in->receiving);
 }

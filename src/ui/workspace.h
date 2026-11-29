@@ -4,6 +4,7 @@
 #include "core/metrics.h"
 #include "files/history.h"
 #include "files/origin.h"
+#include "session/check.h"
 #include "session/devices.h"
 
 typedef struct ph_workspace ph_workspace;
@@ -71,7 +72,9 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_DEQUEUE, /* id: a file to the iPhone that hasn't started; it won't be sent */
     PH_WORKSPACE_CLIP_OPEN, /* id: open a clipboard photo full size */
     PH_WORKSPACE_CLIP_DRAG, /* id: a clipboard photo is being dragged out, to a folder or app */
-    PH_WORKSPACE_OPEN_FILE /* id: open a File history entry in the app Windows uses for it */
+    PH_WORKSPACE_OPEN_FILE, /* id: open a File history entry in the app Windows uses for it */
+    PH_WORKSPACE_CHECK_AGAIN, /* Connection check: probe both file directions now */
+    PH_WORKSPACE_COPY_DIAGNOSTICS /* Connection check: copy the allowlisted report */
 } ph_workspace_action;
 typedef struct ph_workspace_live {
     char bluetooth_peer[128];
@@ -90,6 +93,7 @@ typedef struct ph_workspace_live {
     uint64_t incoming_bytes, incoming_size;
     int percent, receiving_done, receiving_total, volume;
     unsigned unread_files;
+    ph_check_snapshot check;
 } ph_workspace_live;
 
 #ifdef _WIN32

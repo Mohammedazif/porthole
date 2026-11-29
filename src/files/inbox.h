@@ -25,6 +25,12 @@ typedef struct ph_inbox_item {
     enum { PH_INBOX_RECEIVING, PH_INBOX_INTERRUPTED, PH_INBOX_STORED, PH_INBOX_CANCELED } state;
 } ph_inbox_item;
 
+typedef enum ph_inbox_folder {
+    PH_INBOX_FOLDER_OK,
+    PH_INBOX_FOLDER_UNAVAILABLE, /* the receive folder is missing or can't be used */
+    PH_INBOX_FOLDER_FULL         /* less free space than a transfer keeps in reserve */
+} ph_inbox_folder;
+
 typedef struct ph_inbox_callbacks {
     void *user;
     /* Whether the phone at this IPv4 address may send files. */
@@ -36,6 +42,8 @@ typedef struct ph_inbox_callbacks {
     void (*saved)(void *user, const char *path); /* already in the receive folder */
     /* A finished legacy batch: each saved file's final path, one per line. */
     void (*received)(void *user, const char *paths, int count);
+    /* Connection check: an authorized "PROBE 1 <id>" was answered (session/check.h). */
+    void (*probe)(void *user, const char *id, ph_inbox_folder folder);
 } ph_inbox_callbacks;
 
 /* Saves batches under dir, each in its own folder. */
@@ -52,5 +60,13 @@ void ph_inbox_stop(ph_inbox *inbox);
 
 /* The file count of a "PSHR 1 <count>" hello, or -1. */
 int ph_inbox_parse_hello(const char *line);
+
+/* Connection check: "PROBE 1 <16 hex>" in place of the hello. The PC answers
+ * "READY <id>" or "NOTREADY <id> <folder|space>" and saves nothing. */
+bool ph_inbox_parse_probe(const char *line, char id[17]);
+/* Whether a file could be saved now. May touch the disk: not for the UI thread. */
+ph_inbox_folder ph_inbox_folder_ready(void);
+/* True while an authorized batch is being served. */
+bool ph_inbox_receiving(ph_inbox *inbox);
 
 #endif

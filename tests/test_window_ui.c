@@ -357,7 +357,7 @@ static int section_y(int index)
 static void capture_settings_pages(ph_window *w, const char *dir, const char *prefix)
 {
     const char *names[] = {"appearance", "screen-and-audio", "controls", "transfers",
-                          "notifications", "help", "connection-statistics", "devices", "about"};
+                          "notifications", "help", "connection-check", "devices", "about"};
     SDL_Window *native = SDL_GetWindowFromID(ph_window_id(w));
     ph_workspace *workspace = ph_window_workspace(w);
     SDL_SetWindowSize(native, 1280, 800);
@@ -1039,6 +1039,46 @@ int main(int argc, char **argv)
     CHECK(!ph_workspace_dark(workspace));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
+
+    /* Connection check: four rows, one next step each, Check again and Copy diagnostics. */
+    ph_check_snapshot check = {.now_ms = 50000, .paired = true, .connected = true, .saved_phones = 1,
+                               .source = PH_CHECK_SOURCE_BROADCAST, .source_since_ms = 40000,
+                               .last_received_ms = 49950, .last_presented_ms = 49960,
+                               .fps_known = true, .fps = 30, .bluetooth = PH_CHECK_BT_ON,
+                               .policy_managed = true, .policy_connected = true,
+                               .policy_allowed = true, .screen_only = true, .controls_wanted = true,
+                               .broadcast = true, .to_phone = {PH_CHECK_DIR_READY, PH_CHECK_REASON_NONE},
+                               .to_pc = {PH_CHECK_DIR_UNAVAILABLE, PH_CHECK_REASON_PC_FOLDER}};
+    snprintf(check.phone_name, sizeof check.phone_name, "Sample iPhone");
+    ph_window_set_check(w, &check);
+    SDL_SetWindowSize(native, 1280, 800);
+    ph_window_open_settings(w);
+    ph_workspace_open_section(workspace, 6);
+    ph_window_redraw(w);
+    screenshot(w, dir, "connection-check");
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_FOLDER, &tx, &ty));
+    click_at(w, tx, ty);
+    CHECK(ph_window_take_action(w) == PH_WINDOW_ACTION_PICK_FOLDER);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CHECK_AGAIN, &tx, &ty));
+    click_at(w, tx, ty);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_CHECK_AGAIN);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_DIAGNOSTICS, &tx, &ty));
+    click_at(w, tx, ty);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_COPY_DIAGNOSTICS);
+    /* While a probe runs, Check again waits. */
+    check.to_pc = (ph_check_files){PH_CHECK_DIR_CHECKING, PH_CHECK_REASON_NONE};
+    ph_window_set_check(w, &check);
+    ph_window_redraw(w);
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_CHECK_AGAIN, &tx, &ty));
+    /* Narrow, as beside the shared screen. */
+    check.to_pc = (ph_check_files){PH_CHECK_DIR_UNCHECKED, PH_CHECK_REASON_OLD_COMPANION};
+    check.verified = false;
+    ph_window_set_check(w, &check);
+    SDL_SetWindowSize(native, 460, 740);
+    ph_window_redraw(w);
+    screenshot(w, dir, "connection-check-narrow");
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CHECK_AGAIN, &tx, &ty));
+    click_workspace(w, PH_WORKSPACE_CLOSE);
 
     ph_window_open_settings(w);
     capture_settings(w, dir);

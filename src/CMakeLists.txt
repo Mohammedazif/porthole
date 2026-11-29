@@ -27,6 +27,7 @@ add_library(porthole_core STATIC
     control/paste.c
     security/gate.c
     session/devices.c
+    session/check.c
     touch/wda.c
     ui/placement.c
     ui/tray.c

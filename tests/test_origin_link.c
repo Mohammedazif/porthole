@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <dirent.h>
 #include <unistd.h>
 #endif
 
@@ -690,6 +691,108 @@ static void reject_credential(const char *credential)
     expect_rejected_credential(credential, NULL);
 }
 
+static atomic_int probes_seen;
+static void note_probe(void *user, const char *id, ph_inbox_folder folder)
+{
+    (void)user;
+    (void)folder;
+    if (strlen(id) == 16)
+        atomic_fetch_add(&probes_seen, 1);
+}
+
+static int entries(const char *dir)
+{
+    int n = 0;
+#ifndef _WIN32
+    DIR *d = opendir(dir);
+    CHECK(d);
+    for (struct dirent *e; (e = readdir(d));)
+        n += strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
+    closedir(d);
+#else
+    (void)dir;
+#endif
+    return n;
+}
+
+/* Connection check through the inbox: answered, nothing stored, and only for an
+ * authorized phone. */
+static void test_inbox_probe(const char *dir, ph_origin *origin, const char *key)
+{
+    char folder[1200], response[100];
+    snprintf(folder, sizeof folder, "%s/probe-folder", dir);
+    CHECK(ph_mkdir(folder) == 0);
+    CHECK(ph_place_set_save_dir(folder));
+    atomic_store(&probes_seen, 0);
+    ph_inbox_callbacks callbacks = {.user = origin, .authorize = verify_inbox_key,
+                                    .profile = receive_profile, .probe = note_probe};
+    ph_inbox *inbox = ph_inbox_start(dir, &callbacks);
+    CHECK(inbox);
+    int before = entries(dir);
+    CHECK(ph_inbox_folder_ready() == PH_INBOX_FOLDER_OK);
+    int fd = authenticated_channel(PH_INBOX_PORT, key);
+    say(fd, "PROBE 1 00000000000000aa\n");
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "READY 00000000000000aa"));
+    close_peer(fd);
+    CHECK(entries(dir) == before && entries(folder) == 0);
+    CHECK(atomic_load(&probes_seen) == 1);
+    /* The folder went away: the iPhone hears why. */
+    CHECK(ph_rmdir(folder) == 0);
+    CHECK(ph_inbox_folder_ready() == PH_INBOX_FOLDER_UNAVAILABLE);
+    fd = authenticated_channel(PH_INBOX_PORT, key);
+    say(fd, "PROBE 1 00000000000000ab\n");
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "NOTREADY 00000000000000ab folder"));
+    close_peer(fd);
+    CHECK(!ph_path_exists(folder));
+    /* A malformed probe is not a hello either. */
+    fd = authenticated_channel(PH_INBOX_PORT, key);
+    say(fd, "PROBE 2 00000000000000ac\n");
+    CHECK(read_peer(fd, response, 1, 0) <= 0);
+    close_peer(fd);
+    /* Without the file ticket there is no answer. */
+    char wrong[65];
+    memset(wrong, 'a', 64);
+    wrong[64] = 0;
+    fd = open_channel(PH_INBOX_PORT, wrong);
+    say(fd, "PROBE 1 00000000000000ad\n");
+    CHECK(read_peer(fd, response, 1, 0) <= 0);
+    close_peer(fd);
+    CHECK(atomic_load(&probes_seen) == 2);
+    CHECK(ph_place_set_save_dir(dir));
+    ph_inbox_stop(inbox);
+    CHECK(!ph_inbox_parse_probe("PROBE 1 00000000000000AA", response));
+    CHECK(!ph_inbox_parse_probe("PROBE 1 00000000000000aa x", response));
+    CHECK(ph_inbox_parse_probe("PROBE 1 0123456789abcdef", response) &&
+          !strcmp(response, "0123456789abcdef"));
+}
+
+/* Connection check on the companion link: asked only after CHECK 1, once. */
+static void test_connection_check(ph_origin *o, int phone)
+{
+    char reply[128];
+    CHECK(!ph_origin_check_capable(o));
+    CHECK(!ph_origin_ask_check(o, "0123456789abcdef", "RS"));
+    uint64_t context = ph_origin_check_context(o);
+    say(phone, "CHECK 1\n");
+    for (int i = 0; i < 200 && !ph_origin_check_capable(o); i++)
+        nap(10);
+    CHECK(ph_origin_check_capable(o) && ph_origin_check_context(o) == context);
+    CHECK(!ph_origin_ask_check(o, "0123456789ABCDEF", "RS"));
+    CHECK(!ph_origin_ask_check(o, "0123456789abcdef", "X"));
+    CHECK(!ph_origin_ask_check(o, "0123456789abcde", "R"));
+    CHECK(ph_origin_ask_check(o, "0123456789abcdef", "RS"));
+    line(phone, reply, sizeof reply);
+    CHECK(!strcmp(reply, "CHECK? 0123456789abcdef RS"));
+    say(phone, "CHECK 0123456789abcdef RECEIVE ok SEND unreachable\n");
+    bool got = false;
+    for (int i = 0; i < 200 && !(got = ph_origin_take_check(o, reply, sizeof reply)); i++)
+        nap(10);
+    CHECK(got && !strcmp(reply, "CHECK 0123456789abcdef RECEIVE ok SEND unreachable"));
+    CHECK(!ph_origin_take_check(o, reply, sizeof reply));
+}
+
 static void test_extension_keys(const char *dir, ph_origin *origin, const char *key)
 {
     char reply[96], screen[65], share[65], profile[65];
@@ -711,6 +814,7 @@ static void test_extension_keys(const char *dir, ph_origin *origin, const char *
     CHECK(!ph_origin_generation(origin, share) && !ph_origin_receive_profile(origin, screen, profile));
     test_resume_receive(dir, origin, share);
     test_resume_receive_sum_after(dir, origin, share);
+    test_inbox_probe(dir, origin, share);
     ph_screen_callbacks callbacks = {.user = origin, .authorize = verify_broadcast_key};
     ph_screen *server = ph_screen_start(&callbacks);
     CHECK(server);
@@ -1016,6 +1120,7 @@ int main(int argc, char **argv)
     CHECK(!strcmp(device_name, "Zoë’s iPhone"));
 
     /* The phone leaving fails anything still queued instead of showing it forever. */
+    uint64_t first_context = ph_origin_check_context(o);
     close_peer(phone);
     nap(400);
     CHECK(!(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY));
@@ -1026,6 +1131,9 @@ int main(int argc, char **argv)
     CHECK(!ph_control_connection_wanted(policy, true, true, false));
     test_resume_send(o, path_b, key);
     phone = reconnect_phone(key);
+    /* A new connection is a new context: old check answers are discarded. */
+    CHECK(ph_origin_check_context(o) != first_context);
+    test_connection_check(o, phone);
     char capability[96];
     say(phone, "SCREEN?\nSCREEN? 3\nIV?\n");
     line(phone, capability, sizeof capability);

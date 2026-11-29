@@ -172,6 +172,8 @@ ph_setup_action ph_window_setup_click(const ph_window *w, int x, int y)
 { (void)w; (void)x; (void)y; return PH_SETUP_ACTION_NONE; }
 void ph_window_toggle_diagnostics(ph_window *w) { (void)w; }
 void ph_window_toggle_statistics(ph_window *w) { (void)w; }
+void ph_window_set_check(ph_window *w, const ph_check_snapshot *check) { (void)w; (void)check; }
+bool ph_window_reconnecting(const ph_window *w) { (void)w; return false; }
 void ph_window_set_input_policy(ph_window *w, bool ready, ph_control_policy policy)
 {
     (void)w;

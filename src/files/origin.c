@@ -126,6 +126,12 @@ struct ph_origin {
     uint8_t *in_data;
     size_t in_len;
     bool note_sent, note_got;
+    /* Connection check (session/check.h): the phone said CHECK 1; one question
+     * waits to be sent and the latest answer waits for the app. connection_serial
+     * counts authenticated connections so old answers can be told apart. */
+    bool check_capable, check_ask_pending, check_answer_ready;
+    char check_ask[48], check_answer[96];
+    unsigned connection_serial;
 };
 
 static bool make_token(char *out, size_t len)
@@ -534,6 +540,25 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         *consumed = true;
         return verify_input_line(o, fd, line);
     }
+    /* Connection check: the phone can answer CHECK?, and one answer. */
+    if (!strcmp(line, "CHECK 1")) {
+        *consumed = true;
+        pthread_mutex_lock(&o->lock);
+        o->check_capable = true;
+        pthread_mutex_unlock(&o->lock);
+        return true;
+    }
+    if (!strncmp(line, "CHECK ", 6)) {
+        *consumed = true;
+        size_t n = strlen(line);
+        pthread_mutex_lock(&o->lock);
+        if (n < sizeof o->check_answer && o->check_capable) {
+            memcpy(o->check_answer, line, n + 1);
+            o->check_answer_ready = true;
+        }
+        pthread_mutex_unlock(&o->lock);
+        return true;
+    }
     if (!strncmp(line, "INPUT ", 6)) {
         unsigned enabled, screen_only;
         char extra, id[37], reply[80];
@@ -890,6 +915,7 @@ static bool new_send_id(char out[33])
 static bool read_pending_commands(ph_origin *o, int fd);
 static bool send_clip_ask(ph_origin *o, int fd);
 static bool send_audio_set(ph_origin *o, int fd);
+static bool send_check_ask(ph_origin *o, int fd);
 
 struct hash_transfer {
     ph_origin *origin;
@@ -1122,7 +1148,7 @@ static bool send_push(ph_origin *o, int fd)
          * the final acknowledgement once the last chunk is written. */
         if (ok && chunked && left)
             ok = read_pending_commands(o, fd) && send_verification_reset(o, fd) &&
-                 send_clip_ask(o, fd) && send_outgoing(o, fd);
+                 send_clip_ask(o, fd) && send_check_ask(o, fd) && send_outgoing(o, fd);
     }
     fclose(file);
     if (yield && ok) {
@@ -1220,7 +1246,20 @@ static bool service_idle(ph_origin *o, int fd)
 {
     return read_pending_commands(o, fd) && send_verification_reset(o, fd) &&
            send_push(o, fd) && send_clip_ask(o, fd) && send_audio_set(o, fd) &&
-           send_outgoing(o, fd);
+           send_check_ask(o, fd) && send_outgoing(o, fd);
+}
+
+/* Connection check: one question for a phone that said CHECK 1. */
+static bool send_check_ask(ph_origin *o, int fd)
+{
+    char line[sizeof o->check_ask];
+    pthread_mutex_lock(&o->lock);
+    bool due = o->check_ask_pending && o->check_capable;
+    o->check_ask_pending = false;
+    if (due)
+        snprintf(line, sizeof line, "%s", o->check_ask);
+    pthread_mutex_unlock(&o->lock);
+    return !due || send_all(fd, line, strlen(line));
 }
 
 /* The sound choice changed on the PC: tell a phone that understands SOUND. */
@@ -1379,6 +1418,10 @@ static void serve_client(ph_origin *o, int fd)
                 o->phone_audio = -1;
         }
         o->audio_capable = false;
+        o->check_capable = false;
+        o->check_ask_pending = false;
+        o->check_answer_ready = false;
+        o->connection_serial++;
         o->control.connected = true;
         snprintf(o->known, sizeof o->known, "%s", o->peer);
     }
@@ -1570,6 +1613,11 @@ done:
     o->files_ok = false;
     o->resumable = false;
     o->chunked = false;
+    if (o->check_capable)
+        o->connection_serial++;
+    o->check_capable = false;
+    o->check_ask_pending = false;
+    o->check_answer_ready = false;
     o->client_fd = -1;
     o->clip_ready = false;
     o->ask_clip = false;
@@ -2701,4 +2749,62 @@ bool ph_origin_code_expired(ph_origin *o)
         !*o->reconnect_key && !o->have_client && (!o->code_open || time(NULL) >= o->code_expiry);
     pthread_mutex_unlock(&o->lock);
     return expired;
+}
+
+bool ph_origin_check_capable(ph_origin *o)
+{
+    if (!o)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool capable = paired_client(o) && o->check_capable;
+    pthread_mutex_unlock(&o->lock);
+    return capable;
+}
+
+uint64_t ph_origin_check_context(ph_origin *o)
+{
+    if (!o)
+        return 0;
+    /* FNV-1a over the selected pairing and the connection serving it. */
+    uint64_t hash = UINT64_C(1469598103934665603);
+    pthread_mutex_lock(&o->lock);
+    const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
+    const char *id = phone ? phone->id : "";
+    unsigned serial = paired_client(o) ? o->connection_serial : 0;
+    pthread_mutex_unlock(&o->lock);
+    for (const char *c = id; *c; c++)
+        hash = (hash ^ (unsigned char)*c) * UINT64_C(1099511628211);
+    for (int i = 0; i < 4; i++)
+        hash = (hash ^ ((serial >> (8 * i)) & 0xff)) * UINT64_C(1099511628211);
+    return hash ? hash : 1;
+}
+
+bool ph_origin_ask_check(ph_origin *o, const char *id, const char *dirs)
+{
+    if (!o || !id || strlen(id) != 16 || strspn(id, "0123456789abcdef") != 16 || !dirs ||
+        (strcmp(dirs, "R") && strcmp(dirs, "S") && strcmp(dirs, "RS")))
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool ok = paired_client(o) && o->check_capable;
+    if (ok) {
+        snprintf(o->check_ask, sizeof o->check_ask, "CHECK? %s %s\n", id, dirs);
+        o->check_ask_pending = true;
+        o->check_answer_ready = false;
+        pthread_cond_broadcast(&o->cond);
+    }
+    pthread_mutex_unlock(&o->lock);
+    return ok;
+}
+
+bool ph_origin_take_check(ph_origin *o, char *line, size_t capacity)
+{
+    if (!o || !line || !capacity)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool ready = o->check_answer_ready && strlen(o->check_answer) < capacity;
+    if (ready)
+        snprintf(line, capacity, "%s", o->check_answer);
+    o->check_answer_ready = false;
+    pthread_mutex_unlock(&o->lock);
+    return ready;
 }

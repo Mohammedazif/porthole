@@ -209,7 +209,13 @@ passes transport tests, which do not prove iOS recognizes it as a native double-
 Apps can choose separate content for an external display
 ([Apple documentation](https://developer.apple.com/library/archive/documentation/WindowsViews/Conceptual/WindowAndScreenGuide/UsingExternalDisplay/UsingExternalDisplay.html)).
 
-**F3** shows measured local diagnostics: displayed video FPS, receive-to-decode/present
+**F3** opens **Settings › Connection check**. It shows four checks (iPhone paired, screen
+frames, Bluetooth controls and file transfers in each direction), each with one next step
+when something is wrong. **Check again** tests both file directions without sending a file:
+the iPhone answers `CHECK?` on the companion link and opens the inbox with a `PROBE`.
+**Copy diagnostics** copies a versioned report of status codes and counters only (no names,
+addresses, codes, keys, file names or paths). Clipboard sync never sends it to the iPhone.
+Below the checks are measured local diagnostics: displayed video FPS, receive-to-decode/present
 time, accepted-input handoff time, helper dispatch ACK time, and queue/drop counters.
 Use `--diagnostics` to show it on launch and log summaries. An idle phone can report zero
 video FPS because AirPlay stops sending unchanged pictures. Radio interval and iPhone
