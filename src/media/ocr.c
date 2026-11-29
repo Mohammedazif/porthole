@@ -214,7 +214,8 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     if (n < 0 || n >= (int)sizeof command)
         goto fail;
     wchar_t *wide = ph_wide(command), *exe = ph_wide(tool->exe);
-    STARTUPINFOW startup = {sizeof startup};
+    STARTUPINFOW startup = {0};
+    startup.cb = sizeof startup;
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = child_in;
     startup.hStdOutput = child_out;
