@@ -1,9 +1,6 @@
 /* Screen snip text recognition, end to end: text drawn the way the iPhone shows
  * it, cropped from a YUV frame into an in-memory PNG, read by Tesseract through
  * pipes. Exits 77 (skipped) when Tesseract isn't installed on this machine. */
-#ifdef main
-#undef main
-#endif
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,8 +74,10 @@ static void test_tidy(void)
     CHECK(ph_ocr_tidy(blank) == 0 && !blank[0]);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
     test_tidy();
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
     CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
