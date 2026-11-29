@@ -1,4 +1,5 @@
 #include "ui/workspace.h"
+#include "files/thumbs.h"
 #include "ui/clipboard_preview.h"
 #include "ui/control_icons.h"
 #include "ui/display_scale.h"
@@ -89,6 +90,16 @@ struct ph_workspace {
         SDL_Texture *texture;
         int width, height;
     } previews[24];
+    /* File history pictures, by path and size; least recently drawn goes first. */
+    struct {
+        char path[1024];
+        int side, width, height, media_width, media_height;
+        ph_thumb_kind kind;
+        double duration;
+        SDL_Texture *texture;
+        uint64_t used;
+    } thumbs[32];
+    uint64_t thumb_clock;
     bool history_open, editing, tray, notifications, sync, to_phone, to_pc, shortcuts;
     bool launch_at_sign_in, launch_managed, keep_aspect;
     unsigned expanded_guides;
@@ -112,6 +123,10 @@ static void clear_previews(ph_workspace *u)
         if (u->previews[i].texture)
             SDL_DestroyTexture(u->previews[i].texture);
     memset(u->previews, 0, sizeof u->previews);
+    for (size_t i = 0; i < SDL_arraysize(u->thumbs); i++)
+        if (u->thumbs[i].texture)
+            SDL_DestroyTexture(u->thumbs[i].texture);
+    memset(u->thumbs, 0, sizeof u->thumbs);
 }
 static void color(SDL_Renderer *r, SDL_Color c)
 {
@@ -724,6 +739,147 @@ static SDL_Rect history_header(ph_workspace *u, const char *title, const char *s
     return b;
 }
 
+/* A file's own picture: the thumbnail File Explorer shows (a photo, a
+ * video's frame, a page), made in the background and kept as a texture. */
+typedef struct file_picture {
+    SDL_Texture *texture;
+    int width, height, media_width, media_height;
+    ph_thumb_kind kind;
+    double duration;
+} file_picture;
+
+static file_picture picture_of(ph_workspace *u, const ph_file_entry *f, int side)
+{
+    file_picture p = {.kind = ph_thumbs_kind_of(f->name)};
+    if (!f->path[0] || availability(u, f) != PH_FILE_PRESENT)
+        return p;
+    size_t slot = 0;
+    for (size_t i = 0; i < SDL_arraysize(u->thumbs); i++) {
+        if (u->thumbs[i].side == side && !strcmp(u->thumbs[i].path, f->path)) {
+            u->thumbs[i].used = ++u->thumb_clock;
+            return (file_picture){u->thumbs[i].texture, u->thumbs[i].width, u->thumbs[i].height,
+                                  u->thumbs[i].media_width, u->thumbs[i].media_height,
+                                  u->thumbs[i].kind, u->thumbs[i].duration};
+        }
+        if (u->thumbs[i].used < u->thumbs[slot].used)
+            slot = i;
+    }
+    ph_thumb made;
+    if (!ph_thumbs_take(f->path, side, &made))
+        return p;
+    if (u->thumbs[slot].texture)
+        SDL_DestroyTexture(u->thumbs[slot].texture);
+    memset(&u->thumbs[slot], 0, sizeof u->thumbs[slot]);
+    SDL_Texture *texture = NULL;
+    if (made.rgba && made.width > 0 && made.height > 0) {
+        texture = SDL_CreateTexture(u->renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                                    made.width, made.height);
+        if (texture) {
+            SDL_UpdateTexture(texture, NULL, made.rgba, made.width * 4);
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+        }
+    }
+    free(made.rgba);
+    snprintf(u->thumbs[slot].path, sizeof u->thumbs[slot].path, "%s", f->path);
+    u->thumbs[slot].side = side;
+    u->thumbs[slot].texture = texture;
+    u->thumbs[slot].width = texture ? made.width : 0;
+    u->thumbs[slot].height = texture ? made.height : 0;
+    u->thumbs[slot].media_width = made.media_width;
+    u->thumbs[slot].media_height = made.media_height;
+    u->thumbs[slot].kind = made.kind;
+    u->thumbs[slot].duration = made.duration;
+    u->thumbs[slot].used = ++u->thumb_clock;
+    return (file_picture){texture, u->thumbs[slot].width, u->thumbs[slot].height, made.media_width,
+                          made.media_height, made.kind, made.duration};
+}
+
+/* Fills box (cropped, for a row) or fits inside it (the preview). */
+static bool draw_picture(ph_workspace *u, SDL_Rect box, const file_picture *p, bool fill)
+{
+    if (!p->texture || p->width <= 0 || p->height <= 0 || box.w <= 0 || box.h <= 0)
+        return false;
+    SDL_Rect src = {0, 0, p->width, p->height}, dst = box;
+    bool wider = (int64_t)p->width * box.h > (int64_t)p->height * box.w;
+    if (fill && wider) {
+        src.w = SDL_max(1, p->height * box.w / box.h);
+        src.x = (p->width - src.w) / 2;
+    } else if (fill) {
+        src.h = SDL_max(1, p->width * box.h / box.w);
+        src.y = (p->height - src.h) / 2;
+    } else if (wider) {
+        dst.h = SDL_max(1, p->height * box.w / p->width);
+        dst.y += (box.h - dst.h) / 2;
+    } else {
+        dst.w = SDL_max(1, p->width * box.h / p->height);
+        dst.x += (box.w - dst.w) / 2;
+    }
+    SDL_RenderCopy(u->renderer, p->texture, &src, &dst);
+    return true;
+}
+
+/* 4:12, or 2:18:40 past an hour. */
+static void clock_text(double seconds, char out[24])
+{
+    long total = (long)(seconds + 0.5);
+    if (total >= 3600)
+        snprintf(out, 24, "%ld:%02ld:%02ld", total / 3600, total / 60 % 60, total % 60);
+    else
+        snprintf(out, 24, "%ld:%02ld", total / 60, total % 60);
+}
+
+static void duration_badge(ph_workspace *u, SDL_Rect box, double seconds, int size)
+{
+    char label[24];
+    clock_text(seconds, label);
+    int font = PH_TEXT(size, PH_FONT_SEMIBOLD);
+    int width = ph_text_width(label, font) + 8, height = size + 7;
+    SDL_Rect pill = {box.x + box.w - width - 3, box.y + box.h - height - 3, width, height};
+    rounded(u, pill, 4, (SDL_Color){24, 26, 30, 235});
+    ph_text_draw(u->renderer, label, pill.x + 4, pill.y + 2, width, font, (SDL_Color){255, 255, 255, 255});
+}
+
+/* A row's picture; the type badge only when Windows has no thumbnail. */
+static void file_thumb(ph_workspace *u, SDL_Rect box, const ph_file_entry *f)
+{
+    file_picture p = picture_of(u, f, 96);
+    if (!p.texture) {
+        file_badge(u, (SDL_Rect){box.x + (box.w - 34) / 2, box.y + (box.h - 40) / 2, 34, 40}, f->name);
+        return;
+    }
+    rounded(u, box, 6, u->border);
+    draw_picture(u, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2}, &p, true);
+    if (p.kind == PH_THUMB_VIDEO && p.duration > 0)
+        duration_badge(u, box, p.duration, 8);
+}
+
+/* Video · 1920 × 1080 · 4 min 12 s, and the like. */
+static void kind_text(const file_picture *p, const char *name, char *out, size_t capacity)
+{
+    static const char *const kinds[] = {"File", "Image", "Video", "Audio"};
+    char length[48] = "";
+    if (p->duration > 0) {
+        long total = (long)(p->duration + 0.5);
+        if (total >= 3600)
+            snprintf(length, sizeof length, " · %ld h %ld min", total / 3600, total / 60 % 60);
+        else if (total >= 60)
+            snprintf(length, sizeof length, " · %ld min %ld s", total / 60, total % 60);
+        else
+            snprintf(length, sizeof length, " · %ld s", total);
+    }
+    if (p->kind == PH_THUMB_OTHER) {
+        const char *dot = strrchr(name, '.');
+        char type[12] = "";
+        for (size_t i = 0; dot && dot[i + 1] && i + 1 < sizeof type; i++)
+            type[i] = (char)SDL_toupper((unsigned char)dot[i + 1]), type[i + 1] = 0;
+        snprintf(out, capacity, type[0] ? "%s file" : "File", type);
+    } else if (p->media_width > 0 && p->media_height > 0)
+        snprintf(out, capacity, "%s · %d × %d%s", kinds[p->kind], p->media_width, p->media_height,
+                 p->kind == PH_THUMB_AUDIO ? "" : length);
+    else
+        snprintf(out, capacity, "%s%s", kinds[p->kind], length);
+}
+
 static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
 {
     const char *filters[] = {"All transfers", "Sent", "Received"};
@@ -764,15 +920,15 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             const char *who = f->device[0] ? f->device : u->live.phone[0] ? u->live.phone : "iPhone";
             snprintf(sub, sizeof sub, "%s · %s %.128s", size, f->incoming ? "From" : "To", who);
             int right = b.w > 420 ? 120 : 86;
-            file_badge(u, (SDL_Rect){b.x + 2, cy + 13, 34, 40}, f->name);
+            file_thumb(u, (SDL_Rect){b.x + 2, cy + 11, 44, 44}, f);
             bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
             bool cancellable = queued || (f->state == PH_TRANSFER_ACTIVE &&
                                (f->incoming ? u->live.incoming_file[0] != 0 : u->live.active_file[0] != 0));
-            fitted_label(u, f->name, b.x + 50, cy + 12, b.w - right - 58 - (cancellable ? 34 : 0), 13, true,
+            fitted_label(u, f->name, b.x + 58, cy + 12, b.w - right - 66 - (cancellable ? 34 : 0), 13, true,
                          u->ink);
             ph_icon_draw(u->renderer, f->incoming ? PH_ICON_RECEIVE : PH_ICON_SEND,
-                         (SDL_Rect){b.x + 50, cy + 35, 13, 13}, u->muted);
-            fitted_label(u, sub, b.x + 68, cy + 35, b.w - right - 76, 10, false, u->muted);
+                         (SDL_Rect){b.x + 58, cy + 35, 13, 13}, u->muted);
+            fitted_label(u, sub, b.x + 76, cy + 35, b.w - right - 84, 10, false, u->muted);
             const char *state = f->state == PH_TRANSFER_COMPLETE
                                     ? (f->incoming ? "Received" : "Sent")
                                 : f->state == PH_TRANSFER_CHANGED  ? "Source changed"
@@ -833,27 +989,51 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
     const ph_file_entry *f = selected_file(u);
     if (!f)
         return;
-    b.h = SDL_min(b.h, 370);
+    b.h = SDL_min(b.h, 660);
     card(u, b);
-    int x = b.x + 18, y = b.y + 18, width = b.w - 36;
-    SDL_Rect heading_clip = {x, y, width - 26, 48};
-    SDL_RenderSetClipRect(u->renderer, &heading_clip);
-    int title_end = text(u, f->name, x, y, width - 26, 16, true, u->ink);
-    SDL_RenderSetClipRect(u->renderer, NULL);
-    y = SDL_min(title_end, y + 48) + 7;
+    int x = b.x + 18, width = b.w - 36;
     close_button(u, b.x + b.w - 38, b.y + 10, UI_CANCEL);
-    char date[40];
-    timestamp(f->time, date);
-    y = text(u, date, x, y, width, 11, false, u->muted) + 24;
-    y = text(u, f->incoming ? "SAVED LOCATION" : "SOURCE LOCATION", x, y, width, 10, true,
-             u->muted) +
-        9;
-    SDL_Rect location_clip = {x, y, width, 36};
-    SDL_RenderSetClipRect(u->renderer, &location_clip);
-    int path_end = text(u, f->path[0] ? f->path : "Location not recorded",
-                        x, y, width, 11, false, u->ink);
+
+    /* Preview pane: the file's own picture, whole; its type badge when Windows has none. */
+    SDL_Rect preview = {x, b.y + 46, width, SDL_clamp(b.h - 380, 96, 200)};
+    rounded(u, preview, 8, u->selected_bg);
+    file_picture p = picture_of(u, f, 480);
+    if (!draw_picture(u, preview, &p, false))
+        file_badge(u, (SDL_Rect){preview.x + (preview.w - 46) / 2, preview.y + (preview.h - 56) / 2, 46, 56},
+                   f->name);
+    else if (p.kind == PH_THUMB_VIDEO && p.duration > 0)
+        duration_badge(u, preview, p.duration, 10);
+    int y = preview.y + preview.h + 14;
+
+    SDL_Rect heading_clip = {x, y, width, 42};
+    SDL_RenderSetClipRect(u->renderer, &heading_clip);
+    int title_end = text(u, f->name, x, y, width, 15, true, u->ink);
     SDL_RenderSetClipRect(u->renderer, NULL);
-    y = SDL_min(path_end, y + 36) + 14;
+    y = SDL_min(title_end, y + 42) + 4;
+    char who[200];
+    const char *phone = f->device[0] ? f->device : u->live.phone[0] ? u->live.phone : "iPhone";
+    snprintf(who, sizeof who, "%s %.150s", f->incoming ? "Received from" : "Sent to", phone);
+    y = text(u, who, x, y, width, 12, false,
+             f->state == PH_TRANSFER_COMPLETE ? u->positive : u->muted) + 14;
+
+    /* Details pane: what it is, how big, when, and where it is on this PC. */
+    char kind[120], size[40], date[40];
+    kind_text(&p, f->name, kind, sizeof kind);
+    size_text(f->bytes, size);
+    timestamp(f->time, date);
+    const char *labels[] = {"Kind", "Size", "When"};
+    const char *values[] = {kind, size, date};
+    for (int i = 0; i < 3; i++) {
+        text(u, labels[i], x, y, 84, 11, false, u->muted);
+        y = SDL_max(y + 16, text(u, values[i], x + 92, y, width - 92, 11, false, u->ink)) + 6;
+    }
+    text(u, "On this PC", x, y, 84, 11, false, u->muted);
+    SDL_Rect location_clip = {x + 92, y, width - 92, 32};
+    SDL_RenderSetClipRect(u->renderer, &location_clip);
+    int path_end = text(u, f->path[0] ? f->path : "Location not recorded", x + 92, y, width - 92, 11,
+                        false, u->ink);
+    SDL_RenderSetClipRect(u->renderer, NULL);
+    y = SDL_min(path_end, y + 32) + 16;
     if (f->incoming && f->state == PH_TRANSFER_PAUSED)
         y = text(u, "Retry from your iPhone to resume this transfer.", x, y, width, 12, false,
                  u->muted) +
@@ -870,10 +1050,17 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
                  x, y, width, 12, false, u->muted) +
             18;
     }
-    action_button(u, (SDL_Rect){x, y, SDL_min(width, 160), 34},
-                  can_locate ? "Locate file…" : "Show in folder",
-                  can_locate ? PH_WORKSPACE_LOCATE : PH_WORKSPACE_REVEAL, f->id, false,
-                  can_locate || state == PH_FILE_PRESENT, true, PH_ICON_FOLDER);
+    if (can_locate) {
+        action_button(u, (SDL_Rect){x, y, SDL_min(width, 160), 34}, "Locate file…", PH_WORKSPACE_LOCATE,
+                      f->id, false, true, true, PH_ICON_FOLDER);
+    } else {
+        /* Open in the app Windows uses for it, or show it in File Explorer. */
+        int half = SDL_min((width - 8) / 2, 150);
+        action_button(u, (SDL_Rect){x, y, half, 34}, "Open", PH_WORKSPACE_OPEN_FILE, f->id, true,
+                      state == PH_FILE_PRESENT, true, PH_ICON_FILE);
+        action_button(u, (SDL_Rect){x + half + 8, y, half, 34}, "Show in folder", PH_WORKSPACE_REVEAL,
+                      f->id, false, state == PH_FILE_PRESENT, true, PH_ICON_FOLDER);
+    }
     if (f->state == PH_TRANSFER_ACTIVE && (f->incoming ? u->live.incoming_file[0] : u->live.active_file[0])) {
         y += 48;
         button(u, (SDL_Rect){x, y, width < 230 ? width : 180, 32},
@@ -906,7 +1093,7 @@ static void history_page(ph_workspace *u)
     button(u, date, dates[u->date_range], UI_DATE, 0, false, true);
     ph_icon_draw(u->renderer, PH_ICON_DOWN,
                  (SDL_Rect){date.x + date.w - 22, date.y + 11, 14, 14}, u->muted);
-    int detail = u->selected && u->rect.w >= 850 ? 340 : 0;
+    int detail = u->selected && u->rect.w >= 850 ? 360 : 0;
     int remaining = b.h - 184;
     int matches = history_row_count(u, SDL_max(1, remaining / 66));
     int list_height = SDL_min(remaining, matches ? 64 + matches * 66 : 157);

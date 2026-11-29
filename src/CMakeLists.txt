@@ -113,6 +113,7 @@ if(PORTHOLE_WITH_AIRPLAY)
         files/hostclip.c
         files/winclip.c
         files/xdnd.c
+        files/thumbs.c
         control/paste_sdl.c
         touch/wda_net.c
         polish/runtime.c

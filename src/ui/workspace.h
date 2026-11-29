@@ -70,7 +70,8 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_CANCEL_RECEIVE, /* stop the batch arriving from the iPhone */
     PH_WORKSPACE_DEQUEUE, /* id: a file to the iPhone that hasn't started; it won't be sent */
     PH_WORKSPACE_CLIP_OPEN, /* id: open a clipboard photo full size */
-    PH_WORKSPACE_CLIP_DRAG /* id: a clipboard photo is being dragged out, to a folder or app */
+    PH_WORKSPACE_CLIP_DRAG, /* id: a clipboard photo is being dragged out, to a folder or app */
+    PH_WORKSPACE_OPEN_FILE /* id: open a File history entry in the app Windows uses for it */
 } ph_workspace_action;
 typedef struct ph_workspace_live {
     char bluetooth_peer[128];

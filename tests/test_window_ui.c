@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 #include <SDL.h>
 #include <libavcodec/avcodec.h>
@@ -185,6 +186,94 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         SDL_FreeSurface(surface);
     }
     ph_workspace_destroy(workspace);
+}
+
+static bool reddish(const SDL_Surface *surface, SDL_Rect area)
+{
+    for (int y = area.y; y < area.y + area.h; y++)
+        for (int x = area.x; x < area.x + area.w; x++) {
+            if (x < 0 || y < 0 || x >= surface->w || y >= surface->h)
+                continue;
+            const Uint8 *p = (const Uint8 *)surface->pixels + y * surface->pitch + x * 4;
+            if (p[0] > 200 && p[1] < 80 && p[2] < 80)
+                return true;
+        }
+    return false;
+}
+
+/* File history shows the file's own picture in its row and in the Preview
+ * pane, with its details beside it. */
+static void test_history_pictures(const char *dir)
+{
+    char temp[512], photo[600];
+    int fd = ph_test_temp_file(temp, sizeof temp);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(snprintf(photo, sizeof photo, "%s-Beach.bmp", temp) < (int)sizeof photo);
+    SDL_Surface *picture = SDL_CreateRGBSurfaceWithFormat(0, 160, 120, 32, SDL_PIXELFORMAT_RGBA32);
+    CHECK(picture);
+    SDL_FillRect(picture, NULL, SDL_MapRGB(picture->format, 230, 30, 30));
+    SDL_Rect lower = {0, 60, 160, 60};
+    SDL_FillRect(picture, &lower, SDL_MapRGB(picture->format, 30, 60, 200));
+    CHECK(SDL_SaveBMP(picture, photo) == 0);
+    SDL_FreeSurface(picture);
+
+    ph_history *history = ph_history_open(NULL);
+    CHECK(history);
+    ph_file_entry received = {.name = "Beach.bmp", .incoming = true, .bytes = 57654, .confirmed = 57654,
+                              .time = (int64_t)time(NULL), .state = PH_TRANSFER_COMPLETE};
+    snprintf(received.device, sizeof received.device, "Alex’s iPhone");
+    snprintf(received.path, sizeof received.path, "%s", photo);
+    CHECK(ph_history_add_file(history, &received));
+
+    ph_workspace *workspace = ph_workspace_create();
+    CHECK(workspace);
+    ph_workspace_set_history(workspace, history);
+    enum { WIDTH = 1120, HEIGHT = 720 };
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, WIDTH, HEIGHT, 32, SDL_PIXELFORMAT_RGBA32);
+    CHECK(surface);
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer(surface);
+    CHECK(renderer && ph_text_attach(renderer));
+    SDL_Rect area = {0, 0, WIDTH, HEIGHT};
+    ph_workspace_live live = {.pc = "Porthole Windows", .paired = true, .connected = true};
+    snprintf(live.phone, sizeof live.phone, "Alex’s iPhone");
+    ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HISTORY, &live);
+    /* Click the row (UI_SELECT in workspace.c) to open its Preview and Details panes. */
+    enum { HISTORY_ROW = 140 };
+    int rx, ry;
+    CHECK(ph_workspace_target(workspace, (ph_workspace_action)HISTORY_ROW, &rx, &ry));
+    SDL_Event press = {0};
+    press.type = SDL_MOUSEBUTTONDOWN;
+    press.button.button = SDL_BUTTON_LEFT;
+    press.button.x = rx;
+    press.button.y = ry;
+    ph_workspace_event(workspace, &press, 1.f);
+    press.type = SDL_MOUSEBUTTONUP;
+    ph_workspace_event(workspace, &press, 1.f);
+    /* The pictures are made in the background: draw until both are in. */
+    bool row = false, preview = false;
+    for (int tries = 0; tries < 300 && !(row && preview); tries++) {
+        SDL_Delay(10);
+        ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HISTORY, &live);
+        SDL_RenderPresent(renderer);
+        row = reddish(surface, (SDL_Rect){0, 0, WIDTH - 380, HEIGHT});
+        preview = reddish(surface, (SDL_Rect){WIDTH - 380, 0, 380, HEIGHT});
+    }
+    CHECK(row && preview);
+    int x, y;
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_OPEN_FILE, &x, &y) && x > WIDTH - 420);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &x, &y));
+    screenshot_renderer(renderer, dir, "file-history-preview");
+
+    ph_workspace_destroy(workspace);
+    ph_ui_release_drawing(renderer);
+    ph_icon_release(renderer);
+    ph_text_detach(renderer);
+    SDL_DestroyRenderer(renderer);
+    SDL_FreeSurface(surface);
+    ph_history_close(history);
+    remove(photo);
+    remove(temp);
 }
 
 static void click_at(ph_window *window, int x, int y)
@@ -1174,6 +1263,7 @@ int main(int argc, char **argv)
     copy.type = SDL_MOUSEBUTTONDOWN;
     CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
     test_scaled_workspace(history, dir);
+    test_history_pictures(dir);
     ph_history_close(history);
     ph_window_destroy(w);
 

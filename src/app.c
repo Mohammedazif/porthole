@@ -40,6 +40,7 @@
 #include "files/origin.h"
 #include "files/picture_hash.h"
 #include "files/places.h"
+#include "files/thumbs.h"
 #include "core/upath.h"
 #ifdef _WIN32
 #include <SDL_syswm.h>
@@ -4165,6 +4166,16 @@ static void apply_window_action(app *a, bool *running)
         }
         track_push(a);
         ph_workspace_refresh_files(ph_window_workspace(a->win));
+    } else if (action == PH_WORKSPACE_OPEN_FILE) {
+        for (size_t i = 0; i < ph_history_file_count(a->history); i++) {
+            const ph_file_entry *f = ph_history_file(a->history, i);
+            if (f->id == id && !ph_place_open(f->path)) {
+                ph_workspace_refresh_files(ph_window_workspace(a->win));
+                ph_window_set_detail(a->win, ph_history_file_availability(f) == PH_FILE_PRESENT
+                                                 ? "No app on this PC opens this kind of file."
+                                                 : "File not found. Locate it in File history.");
+            }
+        }
     } else if (action == PH_WORKSPACE_REVEAL && !id) {
         if (!ph_place_save_dir(path, sizeof path) || !ph_place_reveal(path, false))
             ph_window_set_detail(a->win,
@@ -4487,6 +4498,8 @@ int ph_app_run(const ph_app_options *opt)
         }
         if (!running || stop_requested)
             break;
+        if (ph_thumbs_changed()) /* a File history picture is ready */
+            ph_window_redraw(a.win);
         if (SDL_GetTicks64() - a.session_poll >= 250) {
             ph_session_state state;
             if (!strcmp(a.ble_status, "on") &&
@@ -4659,6 +4672,7 @@ done:
     if (a.screen_dec)
         ph_decoder_stop(a.screen_dec);
     discard_pending_events(&a); /* all event producers have stopped */
+    ph_thumbs_stop();
     ph_window_destroy(a.win);
     ph_history_close(a.history);
     av_frame_free(&frame);
