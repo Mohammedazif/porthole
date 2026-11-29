@@ -20,6 +20,7 @@
 #include "core/secure_link.h"
 #include "core/upath.h"
 #include "files/hostclip.h"
+#include "files/thumbs.h"
 #include "files/places.h"
 #include "temp_path.h"
 #include "core/version.h"
@@ -971,12 +972,14 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     if (native_review) {
         windows_visual_review(w, native, dir);
+        ph_thumbs_stop(); /* as the app does: no picture is made while the process exits */
         ph_window_destroy(w);
         SDL_Quit();
         return 0;
     }
     if (test_accessibility) {
         test_windows_accessibility(w, native);
+        ph_thumbs_stop();
         ph_window_destroy(w);
         SDL_Quit();
         puts("Windows accessibility: named controls, roles, values and actions passed");
@@ -1429,6 +1432,7 @@ int main(int argc, char **argv)
     CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
     test_scaled_workspace(history, dir);
     test_history_pictures(dir);
+    ph_thumbs_stop();
     ph_history_close(history);
     ph_window_destroy(w);
 
