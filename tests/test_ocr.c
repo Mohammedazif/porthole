@@ -14,6 +14,7 @@
 
 #include "media/ocr.h"
 #include "media/shot.h"
+#include "core/upath.h"
 #include "ui/text.h"
 #include "temp_path.h"
 
@@ -125,6 +126,7 @@ int main(void)
     }
 
     /* Tesseract without its English model. */
+#ifndef _WIN32
     char empty[1024], exe[1100];
     CHECK(ph_test_temp_dir(empty, sizeof empty));
     const char *path = getenv("PATH");
@@ -153,7 +155,8 @@ int main(void)
         SDL_setenv("PORTHOLE_TESSERACT", "", 1);
         SDL_setenv("PORTHOLE_TESSDATA", "", 1);
     }
-    rmdir(empty);
+    ph_rmdir(empty);
+#endif
     free(png);
     av_frame_free(&frame);
     SDL_Quit();
