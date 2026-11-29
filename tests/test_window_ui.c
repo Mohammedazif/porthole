@@ -116,7 +116,8 @@ static void test_scaled_corners_and_icons(SDL_Surface *surface, SDL_Renderer *re
 
 static void workspace_click(ph_workspace *workspace, int x, int y)
 {
-    SDL_Event event = {0};
+    SDL_Event event;
+    SDL_zero(event);
     event.type = SDL_MOUSEBUTTONDOWN;
     event.button.button = SDL_BUTTON_LEFT;
     event.button.x = x;
@@ -135,7 +136,8 @@ static void test_short_settings_menu(ph_workspace *workspace, SDL_Renderer *rend
     workspace_click(workspace, 45, 20);
     ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_SETTINGS, live);
 
-    SDL_Event end = {0};
+    SDL_Event end;
+    SDL_zero(end);
     end.type = SDL_KEYDOWN;
     end.key.keysym.sym = SDLK_END;
     CHECK(ph_workspace_event(workspace, &end, 1.0f));
@@ -242,7 +244,8 @@ static void test_history_pictures(const char *dir)
     enum { HISTORY_ROW = 140 };
     int rx, ry;
     CHECK(ph_workspace_target(workspace, (ph_workspace_action)HISTORY_ROW, &rx, &ry));
-    SDL_Event press = {0};
+    SDL_Event press;
+    SDL_zero(press);
     press.type = SDL_MOUSEBUTTONDOWN;
     press.button.button = SDL_BUTTON_LEFT;
     press.button.x = rx;
@@ -278,7 +281,8 @@ static void test_history_pictures(const char *dir)
 
 static void click_at(ph_window *window, int x, int y)
 {
-    SDL_Event event = {0};
+    SDL_Event event;
+    SDL_zero(event);
     event.type = SDL_MOUSEBUTTONDOWN;
     event.button.button = SDL_BUTTON_LEFT;
     event.button.windowID = ph_window_id(window);
@@ -394,7 +398,8 @@ static void capture_settings(ph_window *w, const char *dir)
 
 static void workspace_key(ph_window *window, SDL_Scancode key, SDL_Keymod mod)
 {
-    SDL_Event event = {0};
+    SDL_Event event;
+    SDL_zero(event);
     event.type = SDL_KEYDOWN;
     event.key.windowID = ph_window_id(window);
     event.key.keysym.scancode = key;
@@ -632,7 +637,9 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     ph_window_toggle_help(w);
     click_role(w, "Guides");
     click_role(w, "Search help and shortcuts");
-    SDL_Event input = {.type = SDL_TEXTINPUT};
+    SDL_Event input;
+    SDL_zero(input);
+    input.type = SDL_TEXTINPUT;
     input.text.windowID = ph_window_id(w);
     snprintf(input.text.text, sizeof input.text.text, "broadcast");
     CHECK(ph_window_chrome_event(w, &input));
@@ -1205,7 +1212,8 @@ int main(int argc, char **argv)
     ph_window_set_clipboard_available(w, true);
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIP_SEND, &tx, &ty));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIP_COPY, &tx, &ty));
-    SDL_Event changing = {0};
+    SDL_Event changing;
+    SDL_zero(changing);
     changing.type = SDL_MOUSEBUTTONDOWN;
     changing.button.button = SDL_BUTTON_LEFT;
     changing.button.x = tx;
