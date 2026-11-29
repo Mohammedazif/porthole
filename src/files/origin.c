@@ -2227,6 +2227,59 @@ unsigned ph_origin_inbox_generation(ph_origin *o, const char *ticket)
     return generation;
 }
 
+/* Which saved phone a file ticket belongs to, or -1. Each saved phone keeps its
+ * own upload grant (its key's "file inbox" HMAC), so an iPhone can send files here
+ * while another phone is selected, or while it is connected to another PC. The
+ * live session ticket counts only for the selected phone. Called with o->lock held. */
+static int inbox_phone_index(const ph_origin *o, const char *ticket)
+{
+    int selected = ph_paired_phones_selected(&o->phones) ? o->phones.selected : -1;
+    if (selected >= 0 && channel_authorized(o, ticket, o->share_key))
+        return selected;
+    int found = -1;
+    for (int i = 0; i < o->phones.count; i++) {
+        char key[65];
+        if (i == selected)
+            continue;
+        derive_channel_key(&o->phones.items[i], "Porthole file inbox v1", key);
+        if (key[0] && !CRYPTO_memcmp(key, ticket, 64))
+            found = i;
+        OPENSSL_cleanse(key, sizeof key);
+    }
+    return found;
+}
+
+unsigned ph_origin_inbox_phone(ph_origin *o, const char *ticket, char id[65])
+{
+    if (id)
+        id[0] = 0;
+    if (!o || !ticket || strlen(ticket) != 64)
+        return 0;
+    pthread_mutex_lock(&o->lock);
+    int index = inbox_phone_index(o, ticket);
+    unsigned generation = index < 0 ? 0
+                          : index == o->phones.selected ? o->pairing_generation
+                                                        : PH_ORIGIN_INBOX_OTHER;
+    if (index >= 0 && id)
+        snprintf(id, 65, "%s", o->phones.items[index].id);
+    pthread_mutex_unlock(&o->lock);
+    return generation;
+}
+
+bool ph_origin_saved_phone_name(ph_origin *o, const char *id, char *out, size_t len)
+{
+    if (!o || !id || !out || !len)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    int index = ph_paired_phones_find(&o->phones, id);
+    if (index >= 0) {
+        const ph_paired_phone *phone = &o->phones.items[index];
+        snprintf(out, len, "%s", phone->alias[0] ? phone->alias : phone->remote[0] ? phone->remote : "iPhone");
+    }
+    pthread_mutex_unlock(&o->lock);
+    return index >= 0;
+}
+
 void ph_origin_screen_live(ph_origin *o, unsigned generation, bool live)
 {
     if (!o || !generation)
@@ -2731,8 +2784,10 @@ bool ph_origin_receive_profile(ph_origin *o, const char *ticket, char out[65])
     unsigned char digest[32];
     unsigned n = 0;
     pthread_mutex_lock(&o->lock);
-    bool allowed = channel_authorized(o, ticket, o->share_key);
-    bool ok = allowed && EVP_Digest(o->reconnect_key, 32, digest, &n, EVP_sha256(), NULL) == 1 &&
+    /* Durable inbox records belong to the phone that owns the ticket. */
+    int index = inbox_phone_index(o, ticket);
+    bool ok = index >= 0 &&
+              EVP_Digest(o->phones.items[index].key, 32, digest, &n, EVP_sha256(), NULL) == 1 &&
               n == sizeof digest;
     pthread_mutex_unlock(&o->lock);
     if (ok)

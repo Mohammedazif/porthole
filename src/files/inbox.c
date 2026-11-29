@@ -700,6 +700,14 @@ static void serve(ph_inbox *in, int fd, const char *address)
         PH_LOGW("share: %s did not say hello", address);
         return;
     }
+    if (!strcmp(line, "REVOKE 1")) {
+        atomic_store(&in->receiving, false);
+        const char *ticket = ph_tls_ticket();
+        bool taken = ticket && in->cb.revoke && in->cb.revoke(in->cb.user, ticket);
+        send_text(fd, taken ? "REVOKED\n" : "NO\n");
+        PH_LOGI("share: %s asked this PC to forget its pairing%s", address, taken ? "" : " (refused)");
+        return;
+    }
     char probe[17];
     if (ph_inbox_parse_probe(line, probe)) {
         atomic_store(&in->receiving, false); /* a check is not a transfer */

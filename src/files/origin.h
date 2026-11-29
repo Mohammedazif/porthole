@@ -64,6 +64,12 @@ bool ph_origin_pairing_tag(ph_origin *origin, char out[17]);
  * controls are off on the phone, or while a verification is in progress. */
 bool ph_origin_trust_controls(ph_origin *origin);
 void ph_origin_reset_control_verification(ph_origin *origin);
+/* Any saved phone's file ticket (its upload grant). Returns the current pairing
+ * generation for the selected phone, PH_ORIGIN_INBOX_OTHER for another saved
+ * phone, and 0 when no saved phone owns it; id receives that phone's id. */
+#define PH_ORIGIN_INBOX_OTHER 0xffffffffu
+unsigned ph_origin_inbox_phone(ph_origin *origin, const char *ticket, char id[65]);
+bool ph_origin_saved_phone_name(ph_origin *origin, const char *id, char *out, size_t len);
 /* A stable opaque namespace for durable inbox records on this pairing. */
 bool ph_origin_receive_profile(ph_origin *origin, const char *ticket, char out[65]);
 void ph_origin_forget(ph_origin *origin);

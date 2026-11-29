@@ -9,6 +9,8 @@
 #include "core/secure_link.h"
 #include "broadcast/screen.h"
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/ssl.h>
 #include <signal.h>
 #include "core/upath.h"
@@ -832,6 +834,30 @@ static void test_extension_keys(const char *dir, ph_origin *origin, const char *
     ph_screen_stop(server);
 }
 
+/* What the PC derives as a saved phone's upload grant. */
+static void inbox_grant(const char *key, char out[65])
+{
+    unsigned char digest[32];
+    unsigned size = 0;
+    const char *purpose = "Porthole file inbox v1";
+    CHECK(HMAC(EVP_sha256(), key, 32, (const unsigned char *)purpose, strlen(purpose), digest, &size) &&
+          size == 32);
+    for (int i = 0; i < 32; i++)
+        snprintf(out + 2 * i, 3, "%02x", digest[i]);
+}
+
+static bool verify_any_grant(void *origin, const char *grant)
+{
+    char id[65];
+    return ph_origin_inbox_phone(origin, grant, id) != 0;
+}
+
+static bool revoke_grant(void *origin, const char *grant)
+{
+    char id[65];
+    return ph_origin_inbox_phone(origin, grant, id) && ph_origin_remove_saved_phone(origin, id);
+}
+
 static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *token, const char *key)
 {
     char response[128], hint[96];
@@ -873,11 +899,46 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     ph_origin_sessions(origin, &state);
     CHECK(state.count == 2 && state.devices[0].active && !state.devices[1].active);
     CHECK(!strcmp(state.devices[0].name, "Saved test phone"));
+    /* Saved PCs: every phone saved here keeps its own upload grant, even while
+     * another phone is selected, and its records stay its own. */
+    char grant_first[65], grant_second[65], owner[65], profile_first[65], profile_second[65];
+    inbox_grant(key, grant_first);
+    inbox_grant(second_key, grant_second);
+    CHECK(ph_origin_inbox_phone(origin, grant_first, owner) == ph_origin_generation(origin, NULL) &&
+          !strcmp(owner, first_id));
+    CHECK(ph_origin_inbox_phone(origin, grant_second, owner) == PH_ORIGIN_INBOX_OTHER &&
+          !strcmp(owner, next_id));
+    CHECK(ph_origin_receive_profile(origin, grant_first, profile_first) &&
+          ph_origin_receive_profile(origin, grant_second, profile_second) &&
+          strcmp(profile_first, profile_second));
+    CHECK(ph_origin_saved_phone_name(origin, first_id, owner, sizeof owner) &&
+          !strcmp(owner, "Saved test phone"));
+    /* A grant is for files only: never the screen, never the companion. */
+    CHECK(!ph_origin_generation(origin, grant_second) && !ph_origin_authorize(origin, grant_second));
+    char wrong_grant[65];
+    snprintf(wrong_grant, sizeof wrong_grant, "%s", grant_second);
+    wrong_grant[0] = wrong_grant[0] == 'a' ? 'b' : 'a';
+    CHECK(!ph_origin_inbox_phone(origin, wrong_grant, owner) && !owner[0]);
     CHECK(ph_origin_choose_phone(origin, next_id));
     fd = reconnect_phone(second_key);
     close_peer(fd);
     CHECK(ph_origin_choose_phone(origin, first_id));
-    CHECK(ph_origin_remove_saved_phone(origin, next_id));
+    /* The second iPhone forgot this PC: its grant asks the PC to forget it too. */
+    ph_inbox_callbacks callbacks = {.user = origin, .authorize = verify_any_grant,
+                                    .profile = receive_profile, .revoke = revoke_grant};
+    ph_inbox *inbox = ph_inbox_start(dir, &callbacks);
+    CHECK(inbox);
+    fd = authenticated_channel(PH_INBOX_PORT, grant_second);
+    say(fd, "REVOKE 1\n");
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "REVOKED"));
+    close_peer(fd);
+    CHECK(!ph_origin_inbox_phone(origin, grant_second, owner));
+    fd = open_channel(PH_INBOX_PORT, grant_second);
+    CHECK(read_peer(fd, response, 1, 0) <= 0);
+    close_peer(fd);
+    ph_inbox_stop(inbox);
+    CHECK(ph_origin_inbox_phone(origin, grant_first, owner) && !strcmp(owner, first_id));
     reject_credential(second_key);
 
     fd = reconnect_phone(key);

@@ -127,8 +127,18 @@ enum {
     EV_INBOX_NOTE,
     EV_INBOX_SAVED,
     EV_INBOX_ITEM,
+    EV_INBOX_OTHER_ITEM,  /* data: inbox_other, a file from a saved phone that isn't selected */
+    EV_INBOX_OTHER_SAVED, /* data: inbox_other with the saved path */
+    EV_PHONE_REVOKED,     /* data: the id of a saved phone that forgot this PC */
     EV_COUNT
 };
+
+/* A file from a saved iPhone other than the selected one: it goes in that phone's history. */
+typedef struct inbox_other {
+    char phone[65];
+    ph_inbox_item item;
+    char path[1024];
+} inbox_other;
 
 typedef struct app {
     const ph_app_options *opt;
@@ -315,6 +325,8 @@ static bool may_forward_controls(app *a);
 /* ------------------------------------------------------------ cross-thread notifications */
 
 static _Thread_local unsigned channel_epoch;
+/* The inbox thread: the saved phone whose ticket authorized the connection. */
+static _Thread_local char inbox_phone[65];
 
 static bool push_event(app *a, int which, void *data)
 {
@@ -466,16 +478,29 @@ static bool authorize_channel(void *user, const char *ticket)
 static bool authorize_inbox(void *user, const char *ticket)
 {
     app *a = user;
-    unsigned epoch = ph_origin_inbox_generation(a->origin, ticket);
+    char phone[65];
+    unsigned epoch = ph_origin_inbox_phone(a->origin, ticket, phone);
     if (!epoch)
         return false;
     channel_epoch = epoch;
+    memcpy(inbox_phone, phone, sizeof inbox_phone);
     return true;
+}
+
+static bool inbox_revoke(void *user, const char *ticket)
+{
+    app *a = user;
+    char phone[65];
+    if (!ph_origin_inbox_phone(a->origin, ticket, phone) || !phone[0])
+        return false;
+    return push_event(a, EV_PHONE_REVOKED, strdup(phone));
 }
 
 static void inbox_progress(void *user, int done, int total)
 {
     char line[96];
+    if (channel_epoch == PH_ORIGIN_INBOX_OTHER)
+        return; /* the live progress belongs to the selected iPhone */
 
     snprintf(line, sizeof line, done < total ? "Receiving %d of %d from the iPhone"
                                              : "Received %d of %d from the iPhone",
@@ -487,6 +512,15 @@ static void inbox_progress(void *user, int done, int total)
 
 static void inbox_item(void *user, const ph_inbox_item *item)
 {
+    if (channel_epoch == PH_ORIGIN_INBOX_OTHER) {
+        inbox_other *other = calloc(1, sizeof *other);
+        if (other) {
+            memcpy(other->phone, inbox_phone, sizeof other->phone);
+            other->item = *item;
+            push_event(user, EV_INBOX_OTHER_ITEM, other);
+        }
+        return;
+    }
     ph_inbox_item *copy = malloc(sizeof *copy);
     if (copy) {
         *copy = *item;
@@ -496,6 +530,15 @@ static void inbox_item(void *user, const ph_inbox_item *item)
 
 static void inbox_saved(void *user, const char *path)
 {
+    if (channel_epoch == PH_ORIGIN_INBOX_OTHER) {
+        inbox_other *other = calloc(1, sizeof *other);
+        if (other) {
+            memcpy(other->phone, inbox_phone, sizeof other->phone);
+            snprintf(other->path, sizeof other->path, "%s", path);
+            push_event(user, EV_INBOX_OTHER_SAVED, other);
+        }
+        return;
+    }
     push_event(user, EV_INBOX_SAVED, strdup(path));
 }
 
@@ -2901,6 +2944,96 @@ static void clear_view(app *a)
     a->input_pending = false;
 }
 
+/* Forgets a saved iPhone here: its pairing goes, and with it the upload grant and
+ * screen key derived from it. The selected phone leaves a fresh pairing code. */
+static bool forget_phone(app *a, const char *phone_id)
+{
+    char selected[65] = "", hint[96];
+    ph_origin_selected_id(a->origin, selected);
+    if (strcmp(phone_id, selected))
+        return ph_origin_remove_saved_phone(a->origin, phone_id);
+    if (!ph_origin_renew(a->origin, hint, sizeof hint))
+        return false;
+    ph_inbox_disconnect(a->inbox);
+    ph_screen_disconnect(a->screen);
+    sync_pairing_history(a);
+    ph_window_set_phone_name(a->win, "");
+    ph_window_set_pull_hint(a->win, hint);
+    ph_window_set_code_open(a->win, true);
+    return true;
+}
+
+/* One file from the iPhone in File history: added, or brought up to date. */
+static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, const char *device)
+{
+    if (!history)
+        return;
+    bool active = item->state == PH_INBOX_RECEIVING;
+    ph_transfer_state state = active                             ? PH_TRANSFER_ACTIVE
+                              : item->state == PH_INBOX_STORED   ? PH_TRANSFER_COMPLETE
+                              : item->state == PH_INBOX_CANCELED ? PH_TRANSFER_CANCELED
+                                                                 : PH_TRANSFER_PAUSED;
+    const ph_file_entry *existing = NULL;
+    for (size_t i = 0; i < ph_history_file_count(history); i++) {
+        const ph_file_entry *entry = ph_history_file(history, i);
+        if (entry->incoming && !strcmp(entry->transfer_id, item->id)) {
+            existing = entry;
+            break;
+        }
+    }
+    if (existing) {
+        if (existing->state != state || !active ||
+            (item->digest[0] && strcmp(existing->digest, item->digest))) {
+            ph_file_entry updated = *existing;
+            updated.state = state;
+            updated.confirmed = item->bytes;
+            if (item->path[0])
+                snprintf(updated.path, sizeof updated.path, "%s", item->path);
+            if (item->digest[0])
+                memcpy(updated.digest, item->digest, sizeof updated.digest);
+            ph_history_replace_file(history, existing->id, &updated);
+        }
+        return;
+    }
+    ph_file_entry entry = {.incoming = true,
+                           .bytes = item->total,
+                           .confirmed = item->bytes,
+                           .state = state};
+    snprintf(entry.name, sizeof entry.name, "%s", item->name);
+    snprintf(entry.path, sizeof entry.path, "%s", item->path);
+    memcpy(entry.transfer_id, item->id, sizeof entry.transfer_id);
+    memcpy(entry.digest, item->digest, sizeof entry.digest);
+    snprintf(entry.device, sizeof entry.device, "%s", device);
+    ph_history_add_file(history, &entry);
+}
+
+/* A saved iPhone that isn't selected sent a file with its own upload grant: it
+ * goes in that phone's File history, and the person hears where it came from. */
+static void inbox_from_other_phone(app *a, const inbox_other *other, bool saved)
+{
+    char name[80] = "", file[96], path[1100];
+    if (!ph_origin_saved_phone_name(a->origin, other->phone, name, sizeof name))
+        return; /* forgotten since */
+    if (!saved) {
+        snprintf(file, sizeof file, "history-%.32s.bin", other->phone);
+        if (!ph_config_path(file, path, sizeof path))
+            return;
+        ph_history *history = ph_history_open(path);
+        record_inbox_entry(history, &other->item, name);
+        ph_history_close(history);
+        if (other->item.message[0])
+            ph_window_set_detail(a->win, other->item.message);
+        return;
+    }
+    char label[128] = "", note[200];
+    ph_place_save_label(label, sizeof label);
+    ph_window_note_received(a->win, 1);
+    tray_notice(a, other->path, 1, label);
+    snprintf(note, sizeof note, "Received %.100s from %.60s", ph_path_base(other->path), name);
+    ph_window_note_transfer(a->win, note);
+    ph_window_set_detail(a->win, note);
+}
+
 static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *seq)
 {
     switch ((int)(e->type - a->ev_base)) {
@@ -3022,42 +3155,9 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
             if (active && a->card && ph_workspace_notifications(ph_window_workspace(a->win)))
                 ph_transfer_card_receiving(a->card, item->name, item->bytes, item->total, a->inbox_saved,
                                            SDL_max(a->inbox_total, a->inbox_saved + 1), SDL_GetTicks64());
-            ph_transfer_state state = active                             ? PH_TRANSFER_ACTIVE
-                                      : item->state == PH_INBOX_STORED   ? PH_TRANSFER_COMPLETE
-                                      : item->state == PH_INBOX_CANCELED ? PH_TRANSFER_CANCELED
-                                                                         : PH_TRANSFER_PAUSED;
-            const ph_file_entry *existing = NULL;
-            for (size_t i = 0; i < ph_history_file_count(a->history); i++) {
-                const ph_file_entry *entry = ph_history_file(a->history, i);
-                if (entry->incoming && !strcmp(entry->transfer_id, item->id)) {
-                    existing = entry;
-                    break;
-                }
-            }
-            if (existing) {
-                if (existing->state != state || !active ||
-                    (item->digest[0] && strcmp(existing->digest, item->digest))) {
-                    ph_file_entry updated = *existing;
-                    updated.state = state;
-                    updated.confirmed = item->bytes;
-                    if (item->path[0])
-                        snprintf(updated.path, sizeof updated.path, "%s", item->path);
-                    if (item->digest[0])
-                        memcpy(updated.digest, item->digest, sizeof updated.digest);
-                    ph_history_replace_file(a->history, existing->id, &updated);
-                }
-            } else {
-                ph_file_entry entry = {.incoming = true,
-                                       .bytes = item->total,
-                                       .confirmed = item->bytes,
-                                       .state = state};
-                snprintf(entry.name, sizeof entry.name, "%s", item->name);
-                snprintf(entry.path, sizeof entry.path, "%s", item->path);
-                memcpy(entry.transfer_id, item->id, sizeof entry.transfer_id);
-                memcpy(entry.digest, item->digest, sizeof entry.digest);
-                ph_origin_phone_name(a->origin, entry.device, sizeof entry.device);
-                ph_history_add_file(a->history, &entry);
-            }
+            char device[sizeof ((ph_file_entry *)0)->device];
+            ph_origin_phone_name(a->origin, device, sizeof device);
+            record_inbox_entry(a->history, item, device);
             if (item->state == PH_INBOX_INTERRUPTED || item->state == PH_INBOX_CANCELED) {
                 ph_window_set_receiving(a->win, 0, 0);
                 ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
@@ -3066,6 +3166,30 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
                 ph_window_set_detail(a->win, item->message);
         }
         free(item);
+        break;
+    }
+    case EV_INBOX_OTHER_ITEM:
+    case EV_INBOX_OTHER_SAVED: {
+        inbox_other *other = e->user.data1;
+        if (other)
+            inbox_from_other_phone(a, other, (int)(e->type - a->ev_base) == EV_INBOX_OTHER_SAVED);
+        free(other);
+        break;
+    }
+    case EV_PHONE_REVOKED: {
+        char *phone = e->user.data1;
+        if (phone) {
+            char name[80] = "";
+            ph_origin_saved_phone_name(a->origin, phone, name, sizeof name);
+            if (forget_phone(a, phone)) {
+                char note[160];
+                snprintf(note, sizeof note, "%s forgot this PC. Its pairing was removed here too.",
+                         name[0] ? name : "An iPhone");
+                ph_window_set_detail(a->win, note);
+                PH_LOGI("pairing: an iPhone forgot this PC; removed its pairing");
+            }
+        }
+        free(phone);
         break;
     }
     case EV_INBOX_SAVED: {
@@ -4419,15 +4543,9 @@ static void apply_window_action(app *a, bool *running)
             char selected[65] = "";
             ph_origin_selected_id(a->origin, selected);
             if (phone_id && strcmp(phone_id, selected)) {
-                if (!forget || !ph_origin_remove_saved_phone(a->origin, phone_id))
+                if (!forget || !forget_phone(a, phone_id))
                     ph_window_set_detail(a->win, "Could not remove this device.");
-            } else if (forget && ph_origin_renew(a->origin, path, sizeof path)) {
-                ph_inbox_disconnect(a->inbox);
-                ph_screen_disconnect(a->screen);
-                sync_pairing_history(a);
-                ph_window_set_phone_name(a->win, "");
-                ph_window_set_pull_hint(a->win, path);
-                ph_window_set_code_open(a->win, true);
+            } else if (forget && forget_phone(a, selected)) {
                 ph_window_open_pairing(a->win);
             } else if (!forget) {
                 ph_inbox_disconnect(a->inbox);
@@ -4814,6 +4932,7 @@ int ph_app_run(const ph_app_options *opt)
             .profile = inbox_profile,
             .item = inbox_item,
             .saved = inbox_saved,
+            .revoke = inbox_revoke,
         };
         a.inbox = ph_inbox_start(a.pull_dir, &inbox_cb);
     }
