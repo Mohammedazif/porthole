@@ -885,8 +885,9 @@ static void draw_help(ph_window *w, int width, int height, int top)
                         "Alt+K shows or hides the iPhone keyboard.\n"
                         "PC keys stay on Bluetooth.\n"
                         PH_PAIR_LINE "\n"
-                        "Buttons 3-6: Apps, Controls,\n"
-                        "Notifications, Screenshot.";
+                        "Buttons 3-6: App Switcher,\n"
+                        "Control Center, Notification Center,\n"
+                        "Screenshot.";
     const char *tools = "F8  Save screenshot\n"
                         "F9  Start or stop recording\n"
                         "F6  Switch connected device\n"
@@ -3005,7 +3006,7 @@ static void dashed_box(SDL_Renderer *renderer, SDL_Rect box, int radius)
 }
 
 static const char *const action_names[8] = {
-    "Home", "App Switcher", "Control Center", "Notifications", "Screenshot", "Volume up",
+    "Home", "App Switcher", "Control Center", "Notification Center", "Screenshot", "Volume up",
     "Volume down", "Feed scrolling"
 };
 static const char *const action_keys[8] = {
