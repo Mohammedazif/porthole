@@ -244,7 +244,7 @@ dxva2 evr gdi32 gdiplus glu32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat m
 mpr msacm32 mscoree msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof
 propsys psapi rpcrt4 runtimeobject secur32 setupapi shcore shell32 shlwapi strmiids user32 userenv
 ucrtbase usp10 uxtheme version vfw32 winhttp wininet winmm winspool wintrust wldap32 ws2_32 wtsapi32
-wsock32 mswsock win32u authz dhcpcsvc dhcpcsvc6 dinput8 xinput1_4 xinput9_1_0""".split())
+wsock32 mswsock win32u authz dhcpcsvc dhcpcsvc6 dinput8 xinput1_4 xinput9_1_0 xmllite""".split())
 
 
 def verify_payload(path: Path | str) -> dict:
