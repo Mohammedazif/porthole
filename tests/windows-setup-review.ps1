@@ -115,7 +115,7 @@ try {
     for ($page = 0; $page -lt 3; $page++) {
         $startup = [SetupReview]::FindVisible($wizard, 'TBitmapButton', 'Start Porthole at sign-in for all users')
         if ($startup -ne [IntPtr]::Zero) {
-            if (![SetupReview]::ReadText($startup).EndsWith(': Off') -or
+            if (![SetupReview]::ReadText($startup).EndsWith(': On') -or
                 [SetupReview]::FindVisible($wizard, 'TBitmapButton', 'Allow connections on private networks') -ne [IntPtr]::Zero) {
                 throw 'Incorrect initial installer options'
             }
@@ -124,10 +124,15 @@ try {
                 throw 'Could not toggle the installer options'
             }
             Start-Sleep -Milliseconds 300
-            if (![SetupReview]::ReadText($startup).EndsWith(': On')) {
-                throw 'The installer switches did not update'
+            if (![SetupReview]::ReadText($startup).EndsWith(': Off')) {
+                throw 'Could not turn off launch at sign-in'
             }
-            Save-WizardImage $wizard (Join-Path $OutputDirectory 'setup-options-selected.png')
+            Save-WizardImage $wizard (Join-Path $OutputDirectory 'setup-options-disabled.png')
+            if (![SetupReview]::Click($startup)) { throw 'Could not enable launch at sign-in again' }
+            Start-Sleep -Milliseconds 300
+            if (![SetupReview]::ReadText($startup).EndsWith(': On')) {
+                throw 'Could not turn on launch at sign-in'
+            }
             $next = [SetupReview]::FindVisible($wizard, 'TNewButton', 'Next')
             if ($next -eq [IntPtr]::Zero) { throw 'Cannot review the selected options' }
             [void][SetupReview]::PostMessage($next, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
