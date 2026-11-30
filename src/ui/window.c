@@ -417,7 +417,7 @@ typedef struct setting_row {
 
 static const setting_row setting_rows[SET_ROWS] = {
     [SET_POINTER] = {"CONTROLS", "Pointer", "Absolute puts the iPhone pointer where your mouse is. "
-                     "A change applies next time Porthole opens, after pairing again.",
+                     "Restart Porthole on this PC and pair the iPhone again.",
                      SET_CHOICE, "Absolute", "Relative"},
     [SET_WHEEL] = {NULL, "Wheel scrolling", "Feed turns each wheel burst into one swipe, for Reels "
                    "and Shorts. F4 switches.", SET_CHOICE, "Normal", "Feed"},
@@ -429,7 +429,7 @@ static const setting_row setting_rows[SET_ROWS] = {
                   SET_SWITCH, NULL, NULL},
     [SET_MEDIA] = {NULL, "Media keys go to the iPhone", "Play, pause, next track and volume keys.",
                    SET_SWITCH, NULL, NULL},
-    [SET_BLUR] = {NULL, "Release keys when Porthole loses focus", "Stops a key staying held on the iPhone.",
+    [SET_BLUR] = {NULL, "Release keys when the window loses focus", "Stops a key staying held on the iPhone.",
                   SET_SWITCH, NULL, NULL},
     [SET_SOUND] = {"SOUND", "Play iPhone sound on this PC", "Uses this PC's default speakers.",
                    SET_SWITCH, NULL, NULL},

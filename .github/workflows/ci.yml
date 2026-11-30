@@ -317,10 +317,9 @@ jobs:
           $destination = Join-Path $env:RUNNER_TEMP 'Porthole installer test'
           $startupShortcut = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Porthole.lnk'
           $firewallRules = @('Porthole Installed TCP', 'Porthole Installed UDP', 'Porthole Installed mDNS')
-          $installed = Start-Process -FilePath $installer.FullName -ArgumentList @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=startwithwindows',
-            ('/DIR="{0}"' -f $destination)
-          ) -Wait -PassThru
+          $installArguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+            ('/DIR="{0}"' -f $destination))
+          $installed = Start-Process -FilePath $installer.FullName -ArgumentList $installArguments -Wait -PassThru
           if ($installed.ExitCode -ne 0) { throw "Installation failed: $($installed.ExitCode)" }
           if (!(Test-Path $startupShortcut)) { throw 'The sign-in option did not install its shortcut' }
           foreach ($name in $firewallRules) {
@@ -340,6 +339,12 @@ jobs:
             throw "Installed Porthole failed: $($app.ExitCode) $version"
           }
           Write-Output $version.Trim()
+          # Simulate upgrading an older install that remembered the old Off default.
+          $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F4C1A2E-6B7D-4E19-9C30-5A1D7E2B64F8}_is1'
+          Remove-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup CodeFile: LaunchAtSignInDefault'
+          Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: Selected Tasks' -Value ''
+          Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: Deselected Tasks' -Value 'startwithwindows'
+          Remove-Item -LiteralPath $startupShortcut
           $config = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'Fresh Porthole app data')).FullName
           $env:APPDATA = $config
           $startupLog = Join-Path $env:RUNNER_TEMP 'porthole-startup.txt'
@@ -364,7 +369,7 @@ jobs:
             $upgrade = Start-Process -FilePath $installer.FullName -ArgumentList @(
               '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010',
               '/CLOSEAPPLICATIONS', '/NOFORCECLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS',
-              '/TASKS=startwithwindows', ('/DIR="{0}"' -f $destination)
+              ('/DIR="{0}"' -f $destination)
             ) -Wait -PassThru
             if ($upgrade.ExitCode -ne 0) { throw "Upgrade failed: $($upgrade.ExitCode)" }
             if (!$app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
@@ -375,6 +380,13 @@ jobs:
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
             $app.WaitForExit()
           }
+          if (!(Test-Path $startupShortcut)) { throw 'An older installation did not pick up the new sign-in default' }
+          $optOut = Start-Process -FilePath $installer.FullName -ArgumentList (
+            $installArguments + '/MERGETASKS=!startwithwindows'
+          ) -Wait -PassThru
+          if ($optOut.ExitCode -ne 0 -or (Test-Path $startupShortcut)) { throw 'Could not turn off launch at sign-in' }
+          $reinstall = Start-Process -FilePath $installer.FullName -ArgumentList $installArguments -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0 -or (Test-Path $startupShortcut)) { throw 'Setup ignored the saved sign-in choice' }
           $uninstaller = Get-Item (Join-Path $destination 'unins*.exe')
           $removed = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           if ($removed.ExitCode -ne 0 -or (Test-Path (Join-Path $destination 'porthole.exe'))) {

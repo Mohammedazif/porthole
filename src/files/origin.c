@@ -1748,12 +1748,12 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
 {
     ph_origin_send send = {0};
     if (!o)
-        return "Porthole’s connection service is unavailable.";
+        return "The connection service is unavailable.";
     if (!path || !ph_path_absolute(path) || strlen(path) >= sizeof send.path)
         return "Choose a file with a valid path.";
     long long size = ph_file_size(path);
     if (size < 0)
-        return "Porthole couldn’t access this file.";
+        return "Couldn’t access this file.";
     if (size == 0)
         return "This file is empty.";
     if ((unsigned long long)size > PH_PUSH_MAX)
@@ -1774,10 +1774,10 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
                 memcpy(send.id, previous->id, sizeof send.id);
         }
     }
-    const char *reason = "Porthole couldn’t prepare this file.";
+    const char *reason = "Couldn’t prepare this file.";
     pthread_mutex_lock(&o->lock);
     if (o->channels_paused) {
-        reason = "Reconnect your iPhone in Porthole, then try again.";
+        reason = "Reconnect your iPhone, then try again.";
         goto reject;
     }
     if (!o->have_client && !o->reconnect_key[0]) {

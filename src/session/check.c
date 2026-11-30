@@ -248,7 +248,7 @@ const char *ph_check_next_detail(ph_check_next next)
     case PH_CHECK_NEXT_ALLOW_ON_IPHONE:
         return "In Porthole on your iPhone, open Mouse and keyboard.";
     case PH_CHECK_NEXT_UPDATE_COMPANION:
-        return "This version of Porthole on your iPhone can’t check file transfers.";
+        return "This version of the iPhone app can’t check file transfers.";
     case PH_CHECK_NEXT_CHECK_FIREWALL:
 #ifdef _WIN32
         return "Allow Porthole on private networks in Windows Security › Firewall & network protection.";
@@ -256,7 +256,7 @@ const char *ph_check_next_detail(ph_check_next next)
         return "Allow incoming TCP connections to port 47733 from your iPhone.";
 #endif
     case PH_CHECK_NEXT_PHONE_STORAGE:
-        return "Porthole on your iPhone couldn’t prepare its save folder. Free space or choose another folder.";
+        return "Couldn’t prepare the save folder on your iPhone. Free up space or choose another folder in Porthole.";
     default:
         break;
     }

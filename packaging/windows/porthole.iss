@@ -52,7 +52,7 @@ Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"
 
 [Messages]
 WizardSelectTasks=Installation options
-SelectTasksDesc=Choose whether to open Porthole automatically at sign-in.
+SelectTasksDesc=Choose whether to open the app automatically at sign-in.
 ReadyMemoTasks=Installation options
 FinishedHeadingLabel=Porthole is installed
 FinishedLabel=Porthole is ready to pair with your iPhone.
@@ -73,12 +73,35 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 
 [Code]
 const
+  StartupTask = 'startwithwindows';
   StartupTitle = 'Start Porthole at sign-in for all users';
+  StartupDefaultVersion = 'LaunchAtSignInDefault';
   LaunchTitle = 'Open Porthole';
 
 var
   StartupSwitch, LaunchSwitch: TBitmapButton;
   SwitchOn, SwitchOff: TPngImage;
+  ApplyStartupDefault: Boolean;
+
+function HasTaskOverride: Boolean;
+var
+  I: Integer;
+  Arg: String;
+begin
+  Result := False;
+  for I := 1 to ParamCount do begin
+    Arg := Uppercase(ParamStr(I));
+    if (Pos('/TASKS=', Arg) = 1) or (Pos('/MERGETASKS=', Arg) = 1) or (Pos('/LOADINF=', Arg) = 1) then begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, StartupDefaultVersion, '1');
+end;
 
 procedure UpdateSwitch(Button: TBitmapButton; const Title: String; Enabled: Boolean);
 begin
@@ -93,11 +116,11 @@ end;
 
 procedure OptionClick(Sender: TObject);
 begin
-  if WizardIsTaskSelected('startwithwindows') then
-    WizardSelectTasks('!startwithwindows')
+  if WizardIsTaskSelected(StartupTask) then
+    WizardSelectTasks('!' + StartupTask)
   else
-    WizardSelectTasks('startwithwindows');
-  UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected('startwithwindows'));
+    WizardSelectTasks(StartupTask);
+  UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected(StartupTask));
 end;
 
 procedure LaunchClick(Sender: TObject);
@@ -148,6 +171,7 @@ procedure InitializeWizard;
 var
   Theme: String;
 begin
+  ApplyStartupDefault := (GetPreviousData(StartupDefaultVersion, '') <> '1') and not HasTaskOverride;
   WizardForm.RunList.MinItemHeight := ScaleY(32);
   if HighContrastActive then
     Exit;
@@ -164,17 +188,25 @@ begin
   WizardForm.TasksList.Visible := False;
   WizardForm.SelectTasksLabel.Visible := False;
   StartupSwitch := AddOption(StartupTitle,
-    'Opens Porthole automatically when anyone signs in to this PC.', ScaleY(14));
+    'Opens the app automatically when anyone signs in to this PC.', ScaleY(14));
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 var
   LaunchLabel: TNewStaticText;
 begin
+  if CurPageID = wpSelectTasks then begin
+    { The previous installer defaulted to Off. Let the installer with the On
+      default present it once, then keep the person's choice across upgrades. }
+    if ApplyStartupDefault then begin
+      WizardSelectTasks(StartupTask);
+      ApplyStartupDefault := False;
+    end;
+    if Assigned(StartupSwitch) then
+      UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected(StartupTask));
+  end;
   if not Assigned(StartupSwitch) then
     Exit;
-  if CurPageID = wpSelectTasks then
-    UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected('startwithwindows'));
   if (CurPageID = wpFinished) and (WizardForm.RunList.Items.Count = 1) then begin
     WizardForm.RunList.Visible := False;
     LaunchSwitch := AddSwitch(WizardForm.RunList.Parent,

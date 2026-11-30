@@ -1666,13 +1666,13 @@ static const char *pairing_recovery(const ph_workspace *u)
 {
     switch (u->live.pairing_status) {
     case PH_ORIGIN_START_IDENTITY:
-        return "Porthole couldn’t open its connection credentials. Check that your app data "
+        return "Couldn’t open the connection credentials. Check that the app data "
                "folder is accessible, then try again.";
     case PH_ORIGIN_START_LISTENER:
         return "The pairing port is in use or blocked. Quit any other copy of Porthole, "
                "including in the system tray, then try again.";
     case PH_ORIGIN_START_FAILED:
-        return "Porthole couldn’t start pairing. Try again.";
+        return "Couldn’t start pairing. Try again.";
     default:
         return "Connect this PC to the same local network as your iPhone using Wi-Fi or Ethernet, "
                "then try again.";
@@ -2067,7 +2067,7 @@ static int appearance_settings(ph_workspace *u, int x, int y, int width, bool in
     int column = (width - 2 * padding - 2 * gap) / 3;
     int tile_h = thumb_h + 48;
     int copy_width = width - 2 * padding;
-    const char *subtitle = "Choose an appearance for Porthole.";
+    const char *subtitle = "Choose how the app looks.";
     const char *note = "System follows your light or dark appearance setting.";
     int subtitle_h = ph_text_height(subtitle, copy_width, PH_TEXT(12, PH_FONT_REGULAR));
     int note_h = ph_text_height(note, copy_width, PH_TEXT(11, PH_FONT_REGULAR));
@@ -2284,7 +2284,7 @@ static int device_row(ph_workspace *u, int x, int y, int width, int index)
     text(u, *name ? name : "iPhone", x + 14, y + 10, width - 28, 15, true, u->ink);
     text(u,
          sharing && !connected ? "iPhone app inactive"
-         : companion ? "Porthole companion · Files and clipboard"
+         : companion ? "Files and clipboard"
          : d->usb  ? "USB · Screen only"
                    : "AirPlay · Screen only",
          x + 14, y + 35, width - 28, 12, false, u->muted);
@@ -2426,7 +2426,7 @@ static int control_settings(ph_workspace *u, int x, int y, int width)
         y = setting_group(u, x, y, width, "SHARING WINDOW", &sharing, 1);
     }
     setting_row pointer[] = {
-        segment_row("Pointer mode", "Changes apply after restarting Porthole and pairing again.",
+        segment_row("Pointer mode", "Restart Porthole on this PC and pair the iPhone again.",
                     "Absolute", "Relative", PH_WORKSPACE_POINTER, u->live.relative),
         segment_row("Wheel scrolling", "Feed mode converts each scroll burst into a swipe. F4 toggles this mode.",
                     "Normal", "Feed", PH_WORKSPACE_FEED, u->live.feed)
@@ -2438,7 +2438,7 @@ static int control_settings(ph_workspace *u, int x, int y, int width)
         toggle_row("Forward media keys", "Send playback and volume keys to your iPhone.",
                    PH_WORKSPACE_MEDIA, u->live.media_keys),
         toggle_row("Release input when switching apps",
-                   "Release held keys and mouse buttons when Porthole loses focus.",
+                   "Release held keys and mouse buttons when the window loses focus.",
                    PH_WORKSPACE_RELEASE, u->live.release_blur)
     };
     y = setting_group(u, x, y, width, "KEYBOARD", keyboard, SDL_arraysize(keyboard));
@@ -2481,7 +2481,7 @@ static int transfer_settings(ph_workspace *u, int x, int y, int width)
 static int notification_settings(ph_workspace *u, int x, int y, int width)
 {
     setting_row notifications = toggle_row("Transfer notifications",
-                                            "Notify me when files are received while Porthole is minimized.",
+                                            "Notify me when files arrive while the app is minimized.",
                                             UI_NOTIFY, u->notifications);
     y = setting_group(u, x, y, width, "DESKTOP NOTIFICATIONS", &notifications, 1);
     setting_row behavior = value_row("Notification action",
@@ -2790,7 +2790,7 @@ static void settings(ph_workspace *u)
                                 "Notifications", "Help and shortcuts", "Connection check",
                                 "Devices", "About Porthole"};
         const char *subtitles[] = {"Application preferences", "Screen-sharing preferences", NULL,
-                                   "File storage and clipboard preferences", "Porthole alerts on this PC",
+                                   "File storage and clipboard preferences", "Desktop alerts for file transfers",
                                    "Guides for connecting, sharing, and controlling your iPhone.",
                                    "What works now, and the next step for anything that doesn’t",
                                    NULL, "Version and license"};

@@ -35,7 +35,7 @@ static const help_guide help_guides[] = {
      "Relative pointer mode requires AssistiveTouch button assignments. Clicks and typing in Settings stay on this PC."},
     {PH_ICON_CLIPBOARD, "Use clipboard sync",
      "Manage text and image synchronization.",
-     {"Connect your iPhone and PC in Porthole.",
+     {"Open Porthole on your iPhone and connect to this PC.",
       "Manage Clipboard sync in the iPhone app and allow the desired transfer directions.",
       "Keep Porthole active on your iPhone when sending or receiving clipboard content."},
      "File transfers and clipboard sync work independently of screen sharing."},

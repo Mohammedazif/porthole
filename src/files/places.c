@@ -470,15 +470,15 @@ int ph_place_send_command(int count, char **paths)
     if (taken < count) {
         char text[256];
         snprintf(text, sizeof text,
-                 count == 1 ? "Porthole couldn't send this file.\n\n"
+                 count == 1 ? "Couldn't send this file.\n\n"
                               "Open Porthole on this PC, connect your iPhone, then try again."
-                            : "Porthole sent %d of %d files.\n\n"
+                            : "Sent %d of %d files.\n\n"
                               "Open Porthole on this PC, connect your iPhone, then try again.",
                  taken, count);
 #ifdef _WIN32
         {
             wchar_t *wide = ph_wide(text);
-            MessageBoxW(NULL, wide ? wide : L"Porthole couldn't send the files.", L"Porthole",
+            MessageBoxW(NULL, wide ? wide : L"Couldn't send the files.", L"Porthole",
                         MB_OK | MB_ICONWARNING);
             free(wide);
         }
