@@ -44,7 +44,8 @@ int ph_inbox_parse_hello(const char *line)
 #define INBOX_STAGING_MAX (8ULL * 1024 * 1024 * 1024)
 #define INBOX_PAIR_STAGING_MAX (4ULL * 1024 * 1024 * 1024)
 #define INBOX_FREE_RESERVE (32ULL * 1024 * 1024)
-#define INBOX_PART_MAX_AGE (7 * 24 * 60 * 60)
+#define INBOX_PART_MAX_AGE (6 * 60 * 60)
+#define INBOX_PLAN_MAX_AGE (7 * 24 * 60 * 60)
 #define INBOX_RECEIPT_MAX_AGE (30 * 24 * 60 * 60)
 /* A phone that stops sending for this long has gone. */
 #define INBOX_IDLE_MS 60000
@@ -279,9 +280,15 @@ static void count_staging(const char *folder, const char *name, const char *curr
         return;
     time_t modified = ph_file_mtime(path);
     time_t now = time(NULL);
-    int age = !strcmp(suffix, ".saved") || !strcmp(suffix, ".info")
-                  ? INBOX_RECEIPT_MAX_AGE
-                  : INBOX_PART_MAX_AGE;
+    int age = partial ? INBOX_PART_MAX_AGE :
+              !strcmp(suffix, ".saved") || !strcmp(suffix, ".info") ? INBOX_RECEIPT_MAX_AGE :
+              INBOX_PLAN_MAX_AGE;
+    if (partial) {
+        char plan[1024];
+        int length = snprintf(plan, sizeof plan, "%.*s.target", (int)strlen(path) - 5, path);
+        if (length > 0 && (size_t)length < sizeof plan && ph_path_exists(plan))
+            age = INBOX_PLAN_MAX_AGE;
+    }
     if (modified > 0 && now > modified && now - modified >= age && ph_remove(path) == 0)
         return;
     long long size = ph_file_size(path);
@@ -483,6 +490,11 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
             in->cb.item(in->cb.user, &in->item);
         return send_text(fd, "SAVED\n");
     }
+    /* Protect a file whose publication may already have started. */
+    time_t modified = ph_file_mtime(part), now = time(NULL);
+    if (modified > 0 && now > modified && now - modified >= INBOX_PART_MAX_AGE &&
+        !ph_path_exists(plan) && ph_remove(part) != 0)
+        return false;
     long long existing = ph_file_size(part);
     unsigned long long offset = existing < 0 ? 0 : (unsigned long long)existing;
     if (offset > size) {
@@ -816,6 +828,8 @@ static void serve(ph_inbox *in, int fd, const char *address)
 static void *inbox_main(void *arg)
 {
     ph_inbox *in = arg;
+    const char no_profile[65] = {0};
+    staging_has_space(in->dir, NULL, no_profile, 0);
 
     while (!atomic_load(&in->stop)) {
         struct pollfd p = {.fd = in->listen_fd, .events = POLLIN};

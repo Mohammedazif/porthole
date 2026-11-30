@@ -106,6 +106,7 @@ ph_origin_send_state ph_origin_take_send(ph_origin *origin, ph_origin_send *send
 
 /* True while a file is queued or still moving. name receives the file name. */
 bool ph_origin_push_busy(ph_origin *origin, char *name, size_t name_len);
+bool ph_origin_push_waiting(ph_origin *origin);
 
 /* How much of the file moving now has gone, 0 to 100; -1 when nothing is moving. */
 int ph_origin_push_percent(ph_origin *origin);

@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "core/mdns_name.h"
 #include "core/metrics.h"
+#include "files/apns.h"
 #include "files/clip.h"
 #include "files/digest.h"
 #include "files/picture_hash.h"
@@ -97,6 +98,9 @@ struct ph_origin {
     char token[16], reconnect_key[33], channel_ticket[65];
     char screen_key[65], share_key[65];
     ph_paired_phones phones;
+    ph_apns apns;
+    bool apns_enabled;
+    char notified_send[33];
     int push_fd;
     ph_origin_send push_queue[PH_PUSH_QUEUE]; /* files waiting, oldest first */
     char active_push_key[80];
@@ -502,6 +506,11 @@ static bool paired_client(const ph_origin *o)
     return o->have_client && o->client_generation == o->pairing_generation && o->reconnect_key[0];
 }
 
+static void push_address_file(const ph_paired_phone *phone, char name[70])
+{
+    snprintf(name, 70, "apns-%s", phone->id);
+}
+
 bool ph_origin_companion_connected(ph_origin *o)
 {
     if (!o)
@@ -676,6 +685,36 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     if (!strcmp(line, "INBOX? 4")) {
         *consumed = true;
         return send_all(fd, "INBOX 4\n", 8);
+    }
+    if (!strcmp(line, "APNS?")) {
+        pthread_mutex_lock(&o->lock);
+        bool enabled = o->apns_enabled && paired_client(o);
+        pthread_mutex_unlock(&o->lock);
+        *consumed = true;
+        return !enabled || send_all(fd, "APNS READY\n", 11);
+    }
+    if (!strncmp(line, "APNS ", 5)) {
+        const char *token = line + 5;
+        pthread_mutex_lock(&o->lock);
+        const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
+        if (phone && paired_client(o) && o->apns_enabled) {
+            char key[70];
+            push_address_file(phone, key);
+            if (!strcmp(token, "NONE")) {
+                char path[1100];
+                if (ph_config_path(key, path, sizeof path))
+                    ph_remove(path);
+            } else {
+                size_t topic_length = strlen(o->apns.topic);
+                if (!strncmp(token, o->apns.topic, topic_length) && token[topic_length] == ' ' &&
+                    ph_apns_token_valid(token + topic_length + 1) &&
+                    !ph_config_write_line(key, token + topic_length + 1))
+                    PH_LOGW("file notification: could not save the paired phone's address");
+            }
+        }
+        pthread_mutex_unlock(&o->lock);
+        *consumed = true;
+        return true;
     }
     if (!strcmp(line, "SHARE?") || !strcmp(line, "SCREEN? 2") || !strcmp(line, "SCREEN? 3") ||
         !strcmp(line, "SCREEN? 4")) {
@@ -858,6 +897,26 @@ static bool append_result(ph_origin *o, ph_origin_send_state state, const ph_ori
     return true;
 }
 
+/* Caller holds the lock. A queued send always belongs to the selected pairing. */
+static void refresh_queued_push(ph_origin *o)
+{
+    if (o->active_push_key[0])
+        return;
+    o->push_busy = o->push_count > 0;
+    snprintf(o->push_busy_name, sizeof o->push_busy_name, "%s",
+             o->push_busy ? o->push_queue[0].name : "");
+    o->push_size = 0;
+    o->push_done = 0;
+}
+
+static void cancel_queued_pushes(ph_origin *o)
+{
+    for (int i = 0; i < o->push_count; i++)
+        append_result(o, PH_SEND_CANCELED, &o->push_queue[i]);
+    o->push_count = 0;
+    refresh_queued_push(o);
+}
+
 static void push_result(ph_origin *o, ph_origin_send_state state, ph_origin_send *send)
 {
     pthread_mutex_lock(&o->lock);
@@ -865,7 +924,7 @@ static void push_result(ph_origin *o, ph_origin_send_state state, ph_origin_send
         send->confirmed = send->bytes;
     append_result(o, state, send);
     o->active_push_key[0] = 0;
-    o->push_busy = o->push_count > 0;
+    refresh_queued_push(o);
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -1010,12 +1069,13 @@ static bool send_push(ph_origin *o, int fd)
     FILE *file = NULL;
     long long size;
     int hdr_len;
-    bool ok = true, cancel = false, yield = false, ready, resumable, chunked;
+    bool ok = true, cancel = false, yield = false, resumable, chunked;
     double pace_start = 0, paced = 0;
     unsigned long long left;
 
     pthread_mutex_lock(&o->lock);
-    if (!o->push_count) {
+    if (!o->push_count || !o->files_ok || !o->have_client || o->channels_paused ||
+        o->client_generation != o->pairing_generation) {
         pthread_mutex_unlock(&o->lock);
         return true;
     }
@@ -1027,7 +1087,6 @@ static bool send_push(ph_origin *o, int fd)
     o->push_cancel = false;
     o->push_stopped_by_phone = false;
     snprintf(o->active_push_id, sizeof o->active_push_id, "%s", job.id);
-    ready = o->files_ok;
     resumable = o->resumable;
     chunked = o->chunked;
     snprintf(o->push_busy_name, sizeof o->push_busy_name, "%s", job.name);
@@ -1035,11 +1094,6 @@ static bool send_push(ph_origin *o, int fd)
     o->push_size = 0;
     o->push_done = 0;
     pthread_mutex_unlock(&o->lock);
-    if (!ready) {
-        PH_LOGW("send: the connected iPhone cannot receive a file yet");
-        push_result(o, PH_SEND_FAILED, &job);
-        return true;
-    }
     size = ph_file_size(job.path);
     if (size <= 0 || (unsigned long long)size > PH_PUSH_MAX) {
         push_result(o, PH_SEND_FAILED, &job);
@@ -1220,7 +1274,7 @@ static bool read_pending_commands(ph_origin *o, int fd)
 {
     for (int i = 0; i < 8; i++) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
-        char line[160];
+        char line[PH_APNS_TOKEN_MAX + 160];
         bool consumed = false;
         int pr = ph_tls_pending(fd) ? 1 : ph_poll(&p, 1, 0);
 
@@ -1599,11 +1653,10 @@ static void serve_client(ph_origin *o, int fd)
     }
 done:
     pthread_mutex_lock(&o->lock);
-    /* Files still waiting cannot go anywhere now: report each as not sent. */
-    for (int i = 0; i < o->push_count; i++)
-        append_result(o, PH_SEND_FAILED, &o->push_queue[i]);
-    o->push_count = 0;
-    o->push_busy = false;
+    if (!o->reconnect_key[0] || o->channels_paused)
+        cancel_queued_pushes(o);
+    else
+        refresh_queued_push(o);
     o->channel_ticket[0] = 0;
     o->have_client = false;
     o->control.connected = false;
@@ -1716,8 +1769,8 @@ static bool queue_file(ph_origin *o, const char *path, const ph_origin_send *pre
         }
     }
     pthread_mutex_lock(&o->lock);
-    /* Nothing to send to: say so now rather than show a send that never moves. */
-    if (!o->have_client || o->push_count == PH_PUSH_QUEUE)
+    if (o->channels_paused || (!o->have_client && !o->reconnect_key[0]) ||
+        o->push_count == PH_PUSH_QUEUE)
         goto reject;
     if (previous && valid_resume_key(previous->resume_key))
         memcpy(send.resume_key, previous->resume_key, sizeof send.resume_key);
@@ -1742,13 +1795,8 @@ static bool queue_file(ph_origin *o, const char *path, const ph_origin_send *pre
     if ((!send.id[0] && !new_send_id(send.id)) ||
         !append_result(o, PH_SEND_QUEUED, &send))
         goto reject;
-    if (!o->push_busy) {
-        snprintf(o->push_busy_name, sizeof o->push_busy_name, "%s", send.name);
-        o->push_size = send.bytes;
-        o->push_done = 0;
-    }
     o->push_queue[o->push_count++] = send;
-    o->push_busy = true;
+    refresh_queued_push(o);
     pthread_cond_signal(&o->cond);
     pthread_mutex_unlock(&o->lock);
     PH_LOGI("send: queued %s", path);
@@ -1801,13 +1849,29 @@ int ph_origin_push_percent(ph_origin *o)
     return percent;
 }
 
+bool ph_origin_push_waiting(ph_origin *o)
+{
+    if (!o)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool waiting = o->push_count > 0 && !o->active_push_key[0] && !o->files_ok;
+    pthread_mutex_unlock(&o->lock);
+    return waiting;
+}
+
 void ph_origin_cancel_push(ph_origin *o)
 {
     if (!o)
         return;
     pthread_mutex_lock(&o->lock);
-    /* Stops the file moving now; the ones waiting behind it still go. */
-    o->push_cancel = true;
+    if (o->active_push_key[0]) {
+        o->push_cancel = true;
+    } else if (o->push_count) {
+        append_result(o, PH_SEND_CANCELED, &o->push_queue[0]);
+        o->push_count--;
+        memmove(o->push_queue, o->push_queue + 1, sizeof o->push_queue[0] * (size_t)o->push_count);
+        refresh_queued_push(o);
+    }
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -1824,6 +1888,7 @@ bool ph_origin_cancel_queued(ph_origin *o, uint64_t history_id, const char *tran
             append_result(o, PH_SEND_CANCELED, job);
             memmove(job, job + 1, sizeof *job * (size_t)(o->push_count - i - 1));
             o->push_count--;
+            refresh_queued_push(o);
             found = true;
         }
     }
@@ -1880,6 +1945,7 @@ void ph_origin_forget(ph_origin *o)
     pthread_mutex_lock(&o->lock);
     o->disconnect_requested = o->have_client && o->reconnect_key[0];
     o->channels_paused = true;
+    cancel_queued_pushes(o);
     o->pairing_generation++;
     o->screen_live = false;
     clear_verification(o, false);
@@ -1902,14 +1968,39 @@ static bool stopping(ph_origin *o)
     return stop;
 }
 
+/* The local send worker makes the HTTPS request so it never blocks the UI or
+ * the iPhone's reconnect. No file metadata is sent through Apple. */
+static void notify_waiting_phone(ph_origin *o)
+{
+    char key[70] = "", token[PH_APNS_TOKEN_MAX + 1];
+    pthread_mutex_lock(&o->lock);
+    const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
+    if (phone && o->push_count && !o->have_client && !o->channels_paused &&
+        strcmp(o->notified_send, o->push_queue[0].id)) {
+        push_address_file(phone, key);
+        memcpy(o->notified_send, o->push_queue[0].id, sizeof o->notified_send);
+    }
+    pthread_mutex_unlock(&o->lock);
+    if (key[0] && ph_config_read_line(key, token, sizeof token) &&
+        ph_apns_notify(&o->apns, token, ph_tls_fingerprint()))
+        PH_LOGI("file notification: APNs accepted the alert");
+}
+
 static void *send_main(void *arg)
 {
     ph_origin *o = arg;
 
     while (!stopping(o)) {
-        struct pollfd p = {.fd = o->push_fd, .events = POLLIN};
-        if (ph_poll(&p, 1, 200) > 0 && (p.revents & POLLIN))
-            take_local_send(o);
+        if (o->push_fd >= 0) {
+            struct pollfd p = {.fd = o->push_fd, .events = POLLIN};
+            if (ph_poll(&p, 1, 200) > 0 && (p.revents & POLLIN))
+                take_local_send(o);
+        } else {
+            const struct timespec interval = {.tv_nsec = 200 * 1000 * 1000};
+            nanosleep(&interval, NULL);
+        }
+        if (o->apns_enabled)
+            notify_waiting_phone(o);
     }
     return NULL;
 }
@@ -1966,6 +2057,7 @@ ph_origin *ph_origin_start(char *hint, size_t hint_len, ph_origin_start_status *
     o->push_fd = -1;
     o->pairing_generation = 1;
     o->phone_audio = -1;
+    o->apns_enabled = ph_apns_load(&o->apns);
     atomic_init(&o->stop, false);
     ph_paired_phones_load(&o->phones);
     use_selected_phone(o);
@@ -1990,7 +2082,7 @@ ph_origin *ph_origin_start(char *hint, size_t hint_len, ph_origin_start_status *
     listen_send(o);
     pthread_mutex_init(&o->lock, NULL);
     pthread_cond_init(&o->cond, NULL);
-    if (o->push_fd >= 0)
+    if (o->push_fd >= 0 || o->apns_enabled)
         o->send_thread_started = pthread_create(&o->send_thread, NULL, send_main, o) == 0;
     if (pthread_create(&o->thread, NULL, origin_main, o) != 0) {
         if (o->send_thread_started) {
@@ -2044,7 +2136,6 @@ static void invalidate_session(ph_origin *o)
     o->verification_reset = false;
     o->clip_ready = false;
     o->note_got = o->note_sent = false;
-    o->push_count = 0;
     o->push_cancel = true;
     while (o->results) {
         struct transfer_result *entry = o->results;
@@ -2052,6 +2143,7 @@ static void invalidate_session(ph_origin *o)
         free(entry);
     }
     o->last_result = NULL;
+    cancel_queued_pushes(o);
     free(o->in_data);
     o->in_data = NULL;
     o->in_ready = false;

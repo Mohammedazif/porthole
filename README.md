@@ -102,6 +102,22 @@ On Linux, the package adds Porthole to the application menu and installs the Blu
 helper with its dependencies. Build on the target distribution when you need a package for
 a different Linux release.
 
+### Windows file-offer alerts
+
+Windows can send an Apple Push Notification service (APNs) alert to a paired iPhone when it has a queued file and the iPhone app is disconnected. Leave Porthole running on the PC. The alert opens Porthole so the queued files can transfer over the existing paired connection.
+
+Sign the iPhone app with an App ID that has Push Notifications enabled. On Windows, configure these user environment variables before starting Porthole:
+
+| Variable | Value |
+| --- | --- |
+| `PORTHOLE_APNS_KEY_FILE` | Local path to the Apple APNs signing key (`.p8`) |
+| `PORTHOLE_APNS_TEAM_ID` | Apple Developer Team ID |
+| `PORTHOLE_APNS_KEY_ID` | APNs key ID |
+| `PORTHOLE_APNS_TOPIC` | Exact bundle ID of the signed iPhone app |
+| `PORTHOLE_APNS_ENVIRONMENT` | `development` for the sandbox or `production`, matching the signing profile |
+
+Keep the key on the PC. Open the signed app once, allow file notifications, and connect to the PC to register the phone's push address. Open File history to view or cancel a queued send. Windows sends the alert directly to Apple over HTTPS. Filenames, paths, and file contents stay on the paired connection.
+
 ## Building
 
 Clone with submodules:

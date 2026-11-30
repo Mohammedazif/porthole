@@ -4363,7 +4363,7 @@ static void track_push(app *a)
             if (!previous->incoming &&
                 (previous->id == send.history_id || !strcmp(previous->transfer_id, send.id))) {
                 history_id = previous->id;
-                if (!entry.device[0])
+                if (previous->device[0])
                     memcpy(entry.device, previous->device, sizeof entry.device);
                 break;
             }
@@ -4388,7 +4388,10 @@ static void track_push(app *a)
     }
     if (!ph_origin_push_busy(a->origin, name, sizeof name))
         return;
-    snprintf(line, sizeof line, "Sending %s", name[0] ? name : "file");
+    if (ph_origin_push_waiting(a->origin))
+        snprintf(line, sizeof line, "Waiting for iPhone · Open Porthole");
+    else
+        snprintf(line, sizeof line, "Sending %s", name[0] ? name : "file");
     ph_window_set_transfer_percent(a->win, ph_origin_push_percent(a->origin));
     if (ph_window_set_active_transfer(a->win, line)) {
         ph_window_show_transfers(a->win);

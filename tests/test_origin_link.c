@@ -238,8 +238,10 @@ static void expect_result(ph_origin *o, int expected)
 static void test_resume_send(ph_origin *o, const char *path, const char *token)
 {
     char first[300], second[300], chunk[256];
-    int fd = reconnect_phone(token);
+    CHECK(!ph_origin_companion_connected(o));
     CHECK(ph_origin_put_file(o, path));
+    CHECK(ph_origin_push_waiting(o));
+    int fd = reconnect_phone(token);
     line(fd, first, sizeof first);
     CHECK(!strncmp(first, "PUSH2 ", 6));
     char id[33], response[100];
@@ -1180,7 +1182,7 @@ int main(int argc, char **argv)
     ph_origin_phone_name(o, device_name, sizeof device_name);
     CHECK(!strcmp(device_name, "Zoë’s iPhone"));
 
-    /* The phone leaving fails anything still queued instead of showing it forever. */
+    /* The pairing stays saved when the phone app closes. */
     uint64_t first_context = ph_origin_check_context(o);
     close_peer(phone);
     nap(400);

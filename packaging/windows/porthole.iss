@@ -48,7 +48,7 @@ Name: "{group}\Uninstall Porthole"; Filename: "{uninstallexe}"
 Name: "{commonstartup}\Porthole"; Filename: "{app}\porthole.exe"; WorkingDir: "{app}"; Tasks: startwithwindows
 
 [Tasks]
-Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"; Flags: unchecked
+Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"
 
 [Messages]
 WizardSelectTasks=Installation options

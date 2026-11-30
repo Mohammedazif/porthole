@@ -37,6 +37,7 @@ add_library(porthole_core STATIC
     files/clip.c
     files/digest.c
     files/paired_phones.c
+    files/apns.c
     files/history.c
     broadcast/screen.c
     files/inbox.c
@@ -60,7 +61,7 @@ if(WIN32)
     # Sockets, LAN address, and Windows 10 DNS-SD for the iPhone links in core.
     find_package(Threads REQUIRED)
     target_compile_definitions(porthole_core PUBLIC _WIN32_WINNT=0x0A00)
-    target_link_libraries(porthole_core PUBLIC Threads::Threads ws2_32 iphlpapi dnsapi shell32 ole32 uuid)
+    target_link_libraries(porthole_core PUBLIC Threads::Threads ws2_32 iphlpapi dnsapi shell32 ole32 uuid winhttp)
 endif()
 find_package(OpenSSL 1.1.1 REQUIRED)
 target_link_libraries(porthole_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)

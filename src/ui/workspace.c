@@ -73,7 +73,8 @@ struct ph_workspace {
     int hits_n, section, filter, scroll, theme, confirm;
     uint64_t confirm_id; /* the history record a question is about */
     int press_x, press_y; /* where the left button went down */
-    int scroll_limit;
+    int scroll_limit, detail_scroll, detail_scroll_limit;
+    SDL_Rect detail_scroll_box;
     uint64_t revision;
     size_t cursor, anchor;
     ph_session_state sessions;
@@ -995,93 +996,119 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
     int x = b.x + 18, width = b.w - 36;
     close_button(u, b.x + b.w - 38, b.y + 10, UI_CANCEL);
 
-    /* Preview pane: the file's own picture, whole; its type badge when Windows has none. */
-    SDL_Rect preview = {x, b.y + 46, width, SDL_clamp(b.h - 380, 96, 200)};
-    rounded(u, preview, 8, u->selected_bg);
-    file_picture p = picture_of(u, f, 480);
-    if (!draw_picture(u, preview, &p, false))
-        file_badge(u, (SDL_Rect){preview.x + (preview.w - 46) / 2, preview.y + (preview.h - 56) / 2, 46, 56},
-                   f->name);
-    else if (p.kind == PH_THUMB_VIDEO && p.duration > 0)
-        duration_badge(u, preview, p.duration, 10);
-    int y = preview.y + preview.h + 14;
+    ph_file_availability state = availability(u, f);
+    bool can_locate = state == PH_FILE_MISSING || state == PH_FILE_LOCATION_UNAVAILABLE;
+    bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
+    bool ongoing = queued || (f->state == PH_TRANSFER_ACTIVE &&
+                   (f->incoming ? u->live.incoming_file[0] : u->live.active_file[0]));
+    bool retry = !f->incoming && state == PH_FILE_PRESENT &&
+                 (f->state == PH_TRANSFER_CHANGED || f->state == PH_TRANSFER_FAILED ||
+                  f->state == PH_TRANSFER_PAUSED || f->state == PH_TRANSFER_CANCELED);
 
-    SDL_Rect heading_clip = {x, y, width, 42};
-    SDL_RenderSetClipRect(u->renderer, &heading_clip);
+    enum { BUTTON_HEIGHT = 34, BUTTON_GAP = 8 };
+    bool two_columns = width >= 280;
+    int rows = (can_locate || two_columns ? 1 : 2) + (two_columns || (!ongoing && !retry) ? 1 : 2);
+    int actions_top = b.y + b.h - 16 - rows * (BUTTON_HEIGHT + BUTTON_GAP) + BUTTON_GAP;
+    SDL_Rect body = {x, b.y + 43, width, SDL_max(0, actions_top - b.y - 55)};
+    u->detail_scroll_box = body;
+    SDL_RenderSetClipRect(u->renderer, &body);
+
+    file_picture p = picture_of(u, f, 480);
+    int y = body.y - u->detail_scroll;
+    if (p.texture && p.width > 0 && p.height > 0) {
+        int max_height = SDL_clamp(body.h - 136, 100, 252);
+        int frame_w = width;
+        int frame_h = SDL_max(1, width * p.height / p.width);
+        if (frame_h > max_height) {
+            frame_w = SDL_min(width, SDL_max(1, max_height * p.width / p.height));
+            frame_h = max_height;
+        }
+        SDL_Rect picture = {x + (width - frame_w) / 2, y, frame_w, frame_h};
+        draw_picture(u, picture, &p, false);
+        if (p.kind == PH_THUMB_VIDEO && p.duration > 0)
+            duration_badge(u, picture, p.duration, 10);
+        y += frame_h + 12;
+    } else {
+        file_badge(u, (SDL_Rect){x + (width - 46) / 2, y + 3, 46, 56}, f->name);
+        y += 70;
+    }
+
+    SDL_Rect heading = {x, y, width, 42}, clip = {0};
+    SDL_IntersectRect(&heading, &body, &clip);
+    SDL_RenderSetClipRect(u->renderer, &clip);
     int title_end = text(u, f->name, x, y, width, 15, true, u->ink);
-    SDL_RenderSetClipRect(u->renderer, NULL);
-    y = SDL_min(title_end, y + 42) + 4;
+    SDL_RenderSetClipRect(u->renderer, &body);
+    y = SDL_min(title_end, y + heading.h) + 4;
     char who[200];
     const char *phone = f->device[0] ? f->device : u->live.phone[0] ? u->live.phone : "iPhone";
-    snprintf(who, sizeof who, "%s %.150s", f->incoming ? "Received from" : "Sent to", phone);
+    if (queued)
+        snprintf(who, sizeof who, u->live.connected ? "Queued for %.150s" : "Waiting for %.150s · Open Porthole", phone);
+    else
+        snprintf(who, sizeof who, "%s %.150s", f->incoming ? "Received from" : "Sent to", phone);
     y = text(u, who, x, y, width, 12, false,
-             f->state == PH_TRANSFER_COMPLETE ? u->positive : u->muted) + 14;
+             f->state == PH_TRANSFER_COMPLETE ? u->positive : u->muted) + 12;
 
-    /* Details pane: what it is, how big, when, and where it is on this PC. */
     char kind[120], size[40], date[40];
     kind_text(&p, f->name, kind, sizeof kind);
     size_text(f->bytes, size);
     timestamp(f->time, date);
-    const char *labels[] = {"Kind", "Size", "When"};
-    const char *values[] = {kind, size, date};
-    for (int i = 0; i < 3; i++) {
-        text(u, labels[i], x, y, 84, 11, false, u->muted);
-        y = SDL_max(y + 16, text(u, values[i], x + 92, y, width - 92, 11, false, u->ink)) + 6;
+    const char *labels[] = {"Kind", "Size", "When", "On this PC"};
+    const char *values[] = {kind, size, date, f->path[0] ? f->path : "Location not recorded"};
+    for (size_t i = 0; i < SDL_arraysize(labels); i++) {
+        text(u, labels[i], x, y, 78, 11, false, u->muted);
+        y = SDL_max(y + 16, text(u, values[i], x + 86, y, width - 86, 11, false, u->ink)) + 5;
     }
-    text(u, "On this PC", x, y, 84, 11, false, u->muted);
-    SDL_Rect location_clip = {x + 92, y, width - 92, 32};
-    SDL_RenderSetClipRect(u->renderer, &location_clip);
-    int path_end = text(u, f->path[0] ? f->path : "Location not recorded", x + 92, y, width - 92, 11,
-                        false, u->ink);
-    SDL_RenderSetClipRect(u->renderer, NULL);
-    y = SDL_min(path_end, y + 32) + 16;
     if (f->incoming && f->state == PH_TRANSFER_PAUSED)
-        y = text(u, "Retry from your iPhone to resume this transfer.", x, y, width, 12, false,
-                 u->muted) +
-            18;
-    ph_file_availability state = availability(u, f);
-    bool can_locate = state == PH_FILE_MISSING || state == PH_FILE_LOCATION_UNAVAILABLE;
+        y = text(u, "Retry from your iPhone to resume this transfer.", x, y + 5, width, 12, false,
+                 u->muted);
     if (can_locate) {
-        y = text(u, state == PH_FILE_MISSING ? "File not found" : "Location unavailable", x, y,
-                 width, 13, true, u->ink) +
-            8;
-        y = text(u,
-                 state == PH_FILE_MISSING ? "The file may have been moved, renamed, or deleted."
-                                          : "Reconnect the drive or locate the file.",
-                 x, y, width, 12, false, u->muted) +
-            18;
+        y = text(u, state == PH_FILE_MISSING ? "File not found" : "Location unavailable", x, y + 6,
+                 width, 13, true, u->ink) + 5;
+        y = text(u, state == PH_FILE_MISSING ? "The file may have been moved, renamed, or deleted."
+                                             : "Reconnect the drive or locate the file.",
+                 x, y, width, 12, false, u->muted);
     }
+    u->detail_scroll_limit = SDL_max(0, y + u->detail_scroll - body.y - body.h);
+    u->detail_scroll = SDL_min(u->detail_scroll, u->detail_scroll_limit);
+    SDL_RenderSetClipRect(u->renderer, NULL);
+    if (u->detail_scroll_limit > 0 && body.h > 0) {
+        int handle = SDL_max(16, body.h * body.h / (u->detail_scroll_limit + body.h));
+        int offset = SDL_min(u->detail_scroll, u->detail_scroll_limit) * (body.h - handle) /
+                     u->detail_scroll_limit;
+        rounded(u, (SDL_Rect){x + width + 6, body.y + offset, 3, handle}, 1, u->border);
+    }
+
+    int first = two_columns ? (width - BUTTON_GAP) / 2 : width;
+    int second = two_columns ? width - BUTTON_GAP - first : width;
+    y = actions_top;
     if (can_locate) {
-        action_button(u, (SDL_Rect){x, y, SDL_min(width, 160), 34}, "Locate file…", PH_WORKSPACE_LOCATE,
+        action_button(u, (SDL_Rect){x, y, width, BUTTON_HEIGHT}, "Locate file…", PH_WORKSPACE_LOCATE,
                       f->id, false, true, true, PH_ICON_FOLDER);
     } else {
-        /* Open in the app Windows uses for it, or show it in File Explorer. */
-        int half = SDL_min((width - 8) / 2, 150);
-        action_button(u, (SDL_Rect){x, y, half, 34}, "Open", PH_WORKSPACE_OPEN_FILE, f->id, true,
-                      state == PH_FILE_PRESENT, true, PH_ICON_FILE);
-        action_button(u, (SDL_Rect){x + half + 8, y, half, 34}, "Show in folder", PH_WORKSPACE_REVEAL,
-                      f->id, false, state == PH_FILE_PRESENT, true, PH_ICON_FOLDER);
+        action_button(u, (SDL_Rect){x, y, first, BUTTON_HEIGHT}, "Open", PH_WORKSPACE_OPEN_FILE,
+                      f->id, true, state == PH_FILE_PRESENT, true, PH_ICON_FILE);
+        if (!two_columns)
+            y += BUTTON_HEIGHT + BUTTON_GAP;
+        action_button(u, (SDL_Rect){two_columns ? x + first + BUTTON_GAP : x, y, second, BUTTON_HEIGHT},
+                      "Show in folder", PH_WORKSPACE_REVEAL, f->id, false, state == PH_FILE_PRESENT,
+                      true, PH_ICON_FOLDER);
     }
-    if (f->state == PH_TRANSFER_ACTIVE && (f->incoming ? u->live.incoming_file[0] : u->live.active_file[0])) {
-        y += 48;
-        button(u, (SDL_Rect){x, y, width < 230 ? width : 180, 32},
-               f->incoming ? "Stop receiving" : "Cancel transfer",
-               f->incoming ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_CANCEL_SEND, f->id, false, true);
+    y += BUTTON_HEIGHT + BUTTON_GAP;
+    if (ongoing || retry) {
+        const char *label = ongoing ? (f->incoming ? "Stop receiving" : "Cancel transfer")
+                            : f->state == PH_TRANSFER_CHANGED ? "Restart transfer"
+                            : f->state == PH_TRANSFER_CANCELED ? "Send again" : "Retry transfer";
+        int action = queued ? PH_WORKSPACE_DEQUEUE
+                     : ongoing ? (f->incoming ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_CANCEL_SEND)
+                     : f->state == PH_TRANSFER_CHANGED ? PH_WORKSPACE_RESTART : PH_WORKSPACE_RETRY;
+        button(u, (SDL_Rect){x, y, first, BUTTON_HEIGHT}, label, action, f->id, retry,
+               ongoing || u->live.connected);
+        if (!two_columns)
+            y += BUTTON_HEIGHT + BUTTON_GAP;
     }
-    if (!f->incoming && state == PH_FILE_PRESENT &&
-        (f->state == PH_TRANSFER_CHANGED || f->state == PH_TRANSFER_FAILED ||
-         f->state == PH_TRANSFER_PAUSED || f->state == PH_TRANSFER_CANCELED)) {
-        y += 48;
-        /* A cancelled send kept nothing: Send again starts it over. */
-        bool fresh = f->state == PH_TRANSFER_CHANGED;
-        button(u, (SDL_Rect){x, y, width < 230 ? width : 180, 32},
-               f->state == PH_TRANSFER_CHANGED ? "Restart transfer"
-               : f->state == PH_TRANSFER_CANCELED ? "Send again" : "Retry transfer",
-               fresh ? PH_WORKSPACE_RESTART : PH_WORKSPACE_RETRY, f->id,
-               true, u->live.connected);
-    }
-    button(u, (SDL_Rect){x, y + 48, width < 230 ? width : 180, 32}, "Remove from history",
-           UI_CLIP_REMOVE, f->id, false, true);
+    bool beside = two_columns && (ongoing || retry);
+    button(u, (SDL_Rect){beside ? x + first + BUTTON_GAP : x, y, beside ? second : width, BUTTON_HEIGHT},
+           "Remove from history", UI_CLIP_REMOVE, f->id, false, true);
 }
 static void history_page(ph_workspace *u)
 {
@@ -1408,7 +1435,7 @@ static void files_panel(ph_workspace *u)
     int cell = (width - 12) / 3;
     char history_name[32];
     button(u, (SDL_Rect){x, y, cell, 30}, "Send files", PH_WORKSPACE_SEND_FILES, 0,
-           true, u->live.connected);
+           true, u->live.connected || u->live.paired);
     button(u, (SDL_Rect){x + cell + 6, y, cell, 30}, history_button_label(u, history_name),
            UI_HISTORY, 0, false, true);
     button(u, (SDL_Rect){x + 2 * (cell + 6), y, cell, 30}, "Open folder", PH_WORKSPACE_REVEAL, 0,
@@ -1771,11 +1798,14 @@ static void home(ph_workspace *u)
     paired_features(u, (SDL_Rect){x, y, width, 52});
     y += 74;
     if (!u->live.connected) {
-        y = text(u, "To send files from your iPhone, choose Porthole in Photos or Files under Share.",
+        y = text(u, "Files you choose will send when you open Porthole on your iPhone.",
                  x, y, width, 14, false, u->muted) + 18;
         char history_name[32];
-        button(u, (SDL_Rect){x, y, 130, 34}, history_button_label(u, history_name), UI_HISTORY, 0,
+        button(u, (SDL_Rect){x, y, 110, 34}, "Send files", PH_WORKSPACE_SEND_FILES, 0, true, true);
+        button(u, (SDL_Rect){x + 118, y, 130, 34}, history_button_label(u, history_name), UI_HISTORY, 0,
                false, true);
+        if (b.y + b.h - y >= 96)
+            transfer_progress(u, x, y + 51, width);
         return;
     }
     if (width < 450 || b.y + b.h - y < 335) {
@@ -2914,6 +2944,8 @@ static void draw_page(ph_workspace *u)
     ph_workspace_view view = u->view;
     u->hits_n = 0;
     u->scroll_limit = 0;
+    u->detail_scroll_limit = 0;
+    u->detail_scroll_box = (SDL_Rect){0};
     SDL_RenderSetClipRect(u->renderer, NULL);
     rect(u, b, view == PH_WORKSPACE_FILES ? u->surface : u->background);
     if (view == PH_WORKSPACE_HOME) {
@@ -3128,6 +3160,7 @@ static void activate(ph_workspace *u, ui_hit h)
     if (a == UI_SELECT) {
         ph_workspace_refresh_files(u);
         u->selected = h.id;
+        u->detail_scroll = 0;
         if (u->view == PH_WORKSPACE_HOME || u->view == PH_WORKSPACE_FILES)
             queue(u, PH_WORKSPACE_HISTORY_OPEN, 0);
         return;
@@ -3418,8 +3451,12 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
         int amount = SDL_clamp(event->wheel.y, -20, 20);
         if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
             amount = -amount;
-        if (!u->confirm)
-            u->scroll = SDL_clamp(u->scroll - amount * 42, 0, u->scroll_limit);
+        if (!u->confirm) {
+            if (SDL_PointInRect(&(SDL_Point){x, y}, &u->detail_scroll_box))
+                u->detail_scroll = SDL_clamp(u->detail_scroll - amount * 42, 0, u->detail_scroll_limit);
+            else
+                u->scroll = SDL_clamp(u->scroll - amount * 42, 0, u->scroll_limit);
+        }
         return true;
     }
     if (event->type == SDL_MOUSEMOTION) {
