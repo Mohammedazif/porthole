@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "core/upath.h"
 #include "files/places.h"
+#include "files/thumbs.h"
 #include "ui/brand_art.h"
 #include "ui/control_icons.h"
 #include "ui/display_scale.h"
@@ -67,6 +68,9 @@ struct ph_transfer_card {
     int op_milli;
     bool opacity_ok;
     bool dirty;
+    char thumbnail_path[1024];
+    SDL_Texture *thumbnail;
+    bool thumbnail_ready;
     bool inside;
     bool hot_open, hot_show, hot_close;
     bool received;
@@ -381,10 +385,40 @@ static int check_scale(const ph_transfer_card *c, Uint64 now)
     return 55 + (int)(elapsed * 45 / POP_MS);
 }
 
+static void load_thumbnail(ph_transfer_card *c)
+{
+    const char *path = c->received && !several(c) ? c->path : "";
+    if (strlen(path) >= sizeof c->thumbnail_path)
+        path = "";
+    if (strcmp(path, c->thumbnail_path)) {
+        if (c->thumbnail)
+            SDL_DestroyTexture(c->thumbnail);
+        c->thumbnail = NULL;
+        c->thumbnail_ready = false;
+        memcpy(c->thumbnail_path, path, strlen(path) + 1);
+    }
+    ph_thumb made;
+    if (!path[0] || c->thumbnail_ready || !ph_thumbs_take(path, 128, &made))
+        return;
+    c->thumbnail_ready = true;
+    if (made.rgba && made.width > 0 && made.height > 0) {
+        c->thumbnail = SDL_CreateTexture(c->renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                                         made.width, made.height);
+        if (c->thumbnail) {
+            SDL_UpdateTexture(c->thumbnail, NULL, made.rgba, made.width * 4);
+            SDL_SetTextureScaleMode(c->thumbnail, SDL_ScaleModeLinear);
+            SDL_SetTextureBlendMode(c->thumbnail, SDL_BLENDMODE_BLEND);
+            c->dirty = true;
+        }
+    }
+    free(made.rgba);
+}
+
 static void paint(ph_transfer_card *c, Uint64 now)
 {
     if (!c->renderer || c->phase == PHASE_HIDDEN)
         return;
+    load_thumbnail(c);
     c->dirty = false;
     c->painted_at = now;
     layout_buttons(c);
@@ -437,9 +471,17 @@ static void paint(ph_transfer_card *c, Uint64 now)
         ph_ui_round_rect(r, (SDL_Rect){file.x + 3, file.y - 2, file.w - 2, file.h - 1}, 9, hover);
     }
     ph_ui_round_rect(r, file, 9, tile);
-    ph_icon_draw(r, !c->received ? PH_ICON_RECEIVE
-                    : several(c) || !picture_name(c->name) ? PH_ICON_FILE : PH_ICON_SHOT,
-                 (SDL_Rect){file.x + 11, file.y + 11, 22, 22}, ink);
+    int iw, ih;
+    if (c->thumbnail && SDL_QueryTexture(c->thumbnail, NULL, NULL, &iw, &ih) == 0) {
+        int side = 36, longest = SDL_max(iw, ih);
+        int w = SDL_max(1, iw * side / longest), h = SDL_max(1, ih * side / longest);
+        SDL_RenderCopy(r, c->thumbnail, NULL, &(SDL_Rect){file.x + (file.w - w) / 2,
+                                                         file.y + (file.h - h) / 2, w, h});
+    } else {
+        ph_icon_draw(r, !c->received ? PH_ICON_RECEIVE
+                        : several(c) || !picture_name(c->name) ? PH_ICON_FILE : PH_ICON_SHOT,
+                     (SDL_Rect){file.x + 11, file.y + 11, 22, 22}, ink);
+    }
     if (c->received && several(c)) {
         char count[16];
         snprintf(count, sizeof count, "%d", c->item_count);
@@ -673,6 +715,8 @@ void ph_transfer_card_destroy(ph_transfer_card *c)
             SDL_DestroyTexture(c->logo);
         if (c->light_logo)
             SDL_DestroyTexture(c->light_logo);
+        if (c->thumbnail)
+            SDL_DestroyTexture(c->thumbnail);
         SDL_DestroyRenderer(c->renderer);
     }
     if (c->window)
@@ -938,6 +982,8 @@ void ph_transfer_card_tick(ph_transfer_card *c, Uint64 now)
         c->check_at = 0;
         c->dirty = true;
     }
+    if (!c->thumbnail_ready && now - c->painted_at >= 64)
+        load_thumbnail(c);
     if (c->dirty || (popping && now - c->painted_at >= 32))
         paint(c, now);
 }

@@ -27,7 +27,7 @@
 #include <X11/extensions/shape.h>
 #endif
 
-#define GHOST_LONG 112
+#define GHOST_LONG 144
 #define GHOST_MIN_W 168
 #define GHOST_SCALE 2
 
@@ -147,10 +147,13 @@ static void draw(ph_drag_ghost *g)
         SDL_GetRendererOutputSize(g->renderer, &ow, &oh) == 0 && ow > 0 && oh > 0)
         SDL_RenderSetScale(g->renderer, (float)ow / g->win_w, (float)oh / g->win_h);
     frame = (SDL_Rect){0, 0, g->win_w, g->win_h};
-    SDL_SetRenderDrawColor(g->renderer, 92, 92, 96, 255);
+    SDL_SetRenderDrawColor(g->renderer, 238, 238, 242, 255);
     SDL_RenderDrawRect(g->renderer, &frame);
     if (g->texture && g->img_w > 0 && g->img_h > 0) {
         dest = (SDL_Rect){(g->win_w - g->img_w) / 2, 10, g->img_w, g->img_h};
+        SDL_Rect border = {dest.x - 1, dest.y - 1, dest.w + 2, dest.h + 2};
+        SDL_SetRenderDrawColor(g->renderer, 189, 189, 196, 255);
+        SDL_RenderDrawRect(g->renderer, &border);
         SDL_RenderCopy(g->renderer, g->texture, NULL, &dest);
     }
     text_w = g->win_w - 20;
@@ -249,7 +252,7 @@ static bool crop_rgb(const AVFrame *frame, ph_rect rect, AVFrame *rgb, int *dw, 
     rgb->height = out_h;
     if (av_frame_get_buffer(rgb, 32) < 0)
         return false;
-    sws = sws_getContext(w, h, fmt, out_w, out_h, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
+    sws = sws_getContext(w, h, fmt, out_w, out_h, AV_PIX_FMT_RGBA, SWS_BICUBIC, NULL, NULL, NULL);
     if (!sws) {
         av_frame_unref(rgb);
         return false;
@@ -331,13 +334,14 @@ bool ph_drag_ghost_show(ph_drag_ghost *g, const struct AVFrame *frame, ph_rect r
         return false;
     }
     av_frame_free(&rgb);
+    SDL_SetTextureScaleMode(g->texture, SDL_ScaleModeLinear);
     g->img_w = dw;
     g->img_h = dh;
     float scale = ph_display_content_scale(g->window);
     if (scale != g->content_scale)
         g->win_w = 0;
     g->content_scale = scale;
-    snprintf(g->caption, sizeof g->caption, "Drag onto the desktop or a folder");
+    snprintf(g->caption, sizeof g->caption, "Drag to an app or folder");
     g->aimed = false;
     layout(g);
     SDL_GetGlobalMouseState(&g->mx, &g->my);

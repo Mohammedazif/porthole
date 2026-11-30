@@ -659,6 +659,20 @@ static bool over_porthole(int x, int y)
     return root && (root == owner || root == skip_window);
 }
 
+static bool desktop_window(HWND root)
+{
+    wchar_t kind[64] = L"";
+    GetClassNameW(root, kind, (int)SDL_arraysize(kind));
+    return !wcscmp(kind, L"Progman") || !wcscmp(kind, L"WorkerW");
+}
+
+bool ph_xdnd_over_desktop(int root_x, int root_y)
+{
+    POINT point = {root_x, root_y};
+    HWND under = WindowFromPoint(point);
+    return under && desktop_window(GetAncestor(under, GA_ROOT));
+}
+
 static void run_drag(void)
 {
     ran = true;
@@ -677,6 +691,9 @@ static void run_drag(void)
             ShowWindow(skip_window, SW_HIDE);
         HRESULT hr = SHDoDragDrop(owner, data, NULL, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
         dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+        POINT point;
+        if (dropped && GetCursorPos(&point) && over_porthole(point.x, point.y))
+            dropped = false;
         PH_LOGI("photo pull: dragged out of Porthole, %s", dropped ? "dropped into another app" : "not dropped");
         data->lpVtbl->Release(data);
     }
@@ -748,9 +765,8 @@ bool ph_xdnd_place(SDL_Window *window, int root_x, int root_y, char *buf, size_t
     HWND root = under ? GetAncestor(under, GA_ROOT) : NULL;
     if (!root || root == owner || root == skip_window)
         return false;
-    wchar_t title[256] = L"", kind[64] = L"";
-    GetClassNameW(root, kind, (int)(sizeof kind / sizeof kind[0]));
-    if (!wcscmp(kind, L"Progman") || !wcscmp(kind, L"WorkerW")) {
+    wchar_t title[256] = L"";
+    if (desktop_window(root)) {
         snprintf(buf, n, "Desktop");
         return true;
     }
@@ -871,6 +887,13 @@ void ph_xdnd_skip(SDL_Window *window)
 #endif
 
 #if !defined(_WIN32)
+bool ph_xdnd_over_desktop(int root_x, int root_y)
+{
+    (void)root_x;
+    (void)root_y;
+    return false;
+}
+
 bool ph_xdnd_copy_files(const char *paths)
 {
     (void)paths;

@@ -1428,7 +1428,7 @@ static void place_ghost(app *a, int gx, int gy)
         snprintf(line, sizeof line, "Place in %s", name);
         ph_drag_ghost_caption(a->ghost, line, true);
     } else {
-        ph_drag_ghost_caption(a->ghost, "Drag onto the desktop or a folder", false);
+        ph_drag_ghost_caption(a->ghost, "Drag to an app or folder", false);
     }
 }
 
@@ -1481,17 +1481,9 @@ static void snap_pull(app *a)
     PH_LOGD("photo pull: Ctrl+drag takes this picture");
 }
 
-static bool desktop_copy(const char *src, char *dest, size_t cap)
-{
-    char desktop[1024];
-
-    return ph_place_dir(PH_PLACE_DESKTOP, desktop, sizeof desktop) &&
-           ph_place_copy_unique(src, desktop, ph_path_base(src), dest, cap);
-}
-
-/* Copies each file, one per line, to the Desktop. Returns how many arrived there.
+/* Copies each file, one per line, to the fallback folder. Returns how many arrived there.
  * first receives the path of the first one that landed. */
-static int desktop_copy_all(char *paths, char *first, size_t first_cap)
+static int copy_pull_files(char *paths, const char *folder, char *first, size_t first_cap)
 {
     int copied = 0;
 
@@ -1503,11 +1495,11 @@ static int desktop_copy_all(char *paths, char *first, size_t first_cap)
         next = strchr(line, '\n');
         if (next)
             *next++ = 0;
-        if (desktop_copy(line, dest, sizeof dest)) {
+        if (ph_place_copy_unique(line, folder, ph_path_base(line), dest, sizeof dest)) {
             copied++;
             if (first && first_cap && !first[0])
                 snprintf(first, first_cap, "%s", dest);
-            PH_LOGI("photo pull: original on the Desktop (%s)", dest);
+            PH_LOGI("photo pull: original copied to %s", dest);
         } else {
             PH_LOGW("photo pull: original stayed at %s", line);
         }
@@ -1615,9 +1607,10 @@ static void end_pull(app *a)
 {
     bool placed = false;
     bool landed = false;
+    bool desktop = false;
     int note = a->pull_note;
     static char saved[sizeof ((app *)0)->pull_path];
-    char shown[1024];
+    char shown[1024], folder[1024], place[128] = "";
     const char *offer = NULL;
 
     shown[0] = 0;
@@ -1626,9 +1619,19 @@ static void end_pull(app *a)
         placed = ph_xdnd_drop();
     bool copied = false;
     if (saved[0] && note == 3 && !placed) {
-        landed = desktop_copy_all(saved, shown, sizeof shown) > 0;
-        /* Let go before the file was here (or inside Porthole): it's on the
-         * Desktop, and on the clipboard as a file to paste into any app. */
+        int gx = a->hold_gx, gy = a->hold_gy;
+        if (!a->pull_hold)
+            SDL_GetGlobalMouseState(&gx, &gy);
+        desktop = ph_xdnd_over_desktop(gx, gy);
+        bool have_folder = desktop ? ph_place_dir(PH_PLACE_DESKTOP, folder, sizeof folder)
+                                   : ph_place_save_dir(folder, sizeof folder);
+        if (have_folder) {
+            if (desktop)
+                snprintf(place, sizeof place, "Desktop");
+            else if (!ph_place_save_label(place, sizeof place))
+                snprintf(place, sizeof place, "your receive folder");
+            landed = copy_pull_files(saved, folder, shown, sizeof shown) > 0;
+        }
         copied = ph_xdnd_copy_files(landed ? shown : saved);
     }
     if (note == 3 && landed)
@@ -1646,17 +1649,24 @@ static void end_pull(app *a)
         if (!strchr(offer, '\n'))
             record_transfer(a, offer, true, PH_TRANSFER_COMPLETE);
         if (landed)
-            tray_notice(a, offer, 1, "the Desktop");
+            tray_notice(a, offer, 1, place);
         if (a->card) {
-            ph_transfer_card_place(a->card, landed ? "Desktop" : NULL);
-            ph_transfer_card_show(a->card, offer, 1, 1, landed, SDL_GetTicks64());
+            ph_transfer_card_place(a->card, landed ? place : NULL);
+            ph_transfer_card_show(a->card, offer, 1, 1, true, SDL_GetTicks64());
         }
     }
-    if (note == 3)
-        ph_window_set_detail(a->win, placed ? "Original file offered to the drop destination."
-                                     : landed && copied ? "Saved to the Desktop and copied. Press Ctrl+V to paste it anywhere."
-                                     : landed ? "Original file saved to Desktop."
-                                              : "Original available in File history. Could not save to Desktop.");
+    if (note == 3) {
+        char detail[256];
+        if (placed)
+            snprintf(detail, sizeof detail, "Original file handed to the drop target.");
+        else if (landed)
+            snprintf(detail, sizeof detail, "%sSaved in %s.%s",
+                     desktop ? "" : "No app accepted the drop. ", place,
+                     copied ? " Press Ctrl+V to paste the file into an app." : "");
+        else
+            snprintf(detail, sizeof detail, "Could not save in the receive folder. Open the original from File history.");
+        ph_window_set_detail(a->win, detail);
+    }
     else if (note == 4)
         ph_window_set_detail(a->win, "Not a photo or video from this iPhone's library");
     else if (note == 1)
@@ -1886,9 +1896,8 @@ static void finish_pull(app *a)
 {
     note_origin(a);
     if (a->pull.pulling && a->pull_note == 2) {
-        /* Dropped before the phone answered. The card goes at once, since most of these
-         * are the home screen or a page the phone will refuse; a file that does come
-         * lands where it was dropped. Escape gives up. */
+        /* Windows can't deliver an app drop after the button is up. Remember
+         * where it was released for the Desktop or receive-folder fallback. */
         a->pull_hold = true;
         a->pull_hold_at = SDL_GetTicks64();
         SDL_GetGlobalMouseState(&a->hold_gx, &a->hold_gy);

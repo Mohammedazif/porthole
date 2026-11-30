@@ -22,6 +22,8 @@ void ph_xdnd_syswm(const void *msg);
 /* Title of the other window under the cursor. False while the pointer is still
  * over this app, or when no window there accepts a dropped file. */
 bool ph_xdnd_place(SDL_Window *window, int root_x, int root_y, char *buf, size_t n);
+/* True over the Windows Desktop itself, for a file that arrived after release. */
+bool ph_xdnd_over_desktop(int root_x, int root_y);
 /* A window that follows the cursor and must not hide the drop target. */
 void ph_xdnd_skip(SDL_Window *window);
 /* Puts the files (one per line) on the clipboard as files, to paste into any
