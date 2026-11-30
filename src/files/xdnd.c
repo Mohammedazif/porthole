@@ -499,6 +499,7 @@ static char drag_paths[1 << 15];
 static bool pending, ran, dropped;
 static bool cancelled, released;
 static POINT release_point;
+static char release_folder[1024];
 static HWND owner, skip_window;
 static uint32_t *card;
 static int card_w, card_h;
@@ -823,6 +824,11 @@ static HRESULT STDMETHODCALLTYPE source_continue(IDropSource *iface, BOOL escape
     if (keys & MK_LBUTTON)
         return S_OK;
     released = GetCursorPos(&release_point) != 0;
+    /* Resolve an Explorer drop before it copies the staged file. Porthole
+     * publishes it there and can then show the actual destination. */
+    if (pending && released && ph_xdnd_folder_at(release_point.x, release_point.y,
+                                                release_folder, sizeof release_folder))
+        return DRAGDROP_S_CANCEL;
     return DRAGDROP_S_DROP;
 }
 
@@ -840,6 +846,7 @@ static void run_drag(void)
 {
     ran = true;
     cancelled = released = false;
+    release_folder[0] = 0;
     HRESULT init = OleInitialize(NULL);
     IDataObject *data = shell_data();
     if (!data) {
@@ -862,7 +869,8 @@ static void run_drag(void)
         dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
         if (dropped && released && over_porthole(release_point.x, release_point.y))
             dropped = false;
-        PH_LOGI("photo pull: dragged out of Porthole, %s", dropped ? "dropped into another app" : "not dropped");
+        if (!release_folder[0])
+            PH_LOGI("photo pull: dragged out of Porthole, %s", dropped ? "dropped into another app" : "not dropped");
         data->lpVtbl->Release(data);
     }
     if (SUCCEEDED(init))
@@ -910,8 +918,14 @@ ph_drop_result ph_xdnd_drop(int root_x, int root_y, char *folder, size_t capacit
             root_y = release_point.y;
         }
     }
-    if (result == PH_DROP_UNACCEPTED && folder)
-        ph_xdnd_folder_at(root_x, root_y, folder, capacity);
+    if (result == PH_DROP_UNACCEPTED && folder && capacity) {
+        if (pending && ran && release_folder[0]) {
+            if (strlen(release_folder) < capacity)
+                memcpy(folder, release_folder, strlen(release_folder) + 1);
+        } else {
+            ph_xdnd_folder_at(root_x, root_y, folder, capacity);
+        }
+    }
     pending = ran = dropped = false;
     drag_paths[0] = 0;
     return result;
@@ -973,6 +987,7 @@ bool ph_xdnd_drag_now(SDL_Window *window, const char *path)
         return false;
     snprintf(drag_paths, sizeof drag_paths, "%s", path);
     ph_xdnd_set_image(NULL, 0, 0); /* Windows shows the photo itself */
+    pending = false;
     dropped = false;
     run_drag();
     bool result = dropped;

@@ -37,6 +37,11 @@ bool ph_place_open(const char *path);
 /* Retain source, publish a complete copy under an unused name, and return its path. */
 bool ph_place_copy_unique(const char *source, const char *folder, const char *name,
                           char *out, size_t capacity);
+#ifdef _WIN32
+/* Moves a staged file to its final path. Across volumes, publish a complete
+ * copy on the destination volume before removing the staged source. */
+bool ph_place_move_file(const char *source, const char *folder, const char *target, bool replace);
+#endif
 
 /* One regular file the user copied (Ctrl+C in Explorer or a file manager). UTF-8. */
 bool ph_place_clipboard_file(char *out, size_t cap);

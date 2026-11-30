@@ -1481,9 +1481,81 @@ static void snap_pull(app *a)
     PH_LOGD("photo pull: Ctrl+drag takes this picture");
 }
 
-/* Copies each file, one per line, to the fallback folder. Returns how many arrived there.
- * first receives the path of the first one that landed. */
-static int copy_pull_files(char *paths, const char *folder, char *first, size_t first_cap)
+#ifdef _WIN32
+static void remove_pull_stage(app *a, const char *source, bool remove_file)
+{
+    if (!from_pull_dir(a, source))
+        return;
+    if (remove_file && ph_path_exists(source) && ph_remove(source) != 0)
+        PH_LOGW("photo pull: could not remove the staged original at %s", source);
+    size_t length = (size_t)(ph_path_base(source) - source) - 1;
+    char dir[1024];
+    if (length > strlen(a->pull_dir) && length < sizeof dir) {
+        memcpy(dir, source, length);
+        dir[length] = 0;
+        ph_rmdir(dir);
+    }
+}
+
+static bool save_pull_file(app *a, const char *source, const char *folder, char *target,
+                           size_t capacity, bool *cancelled)
+{
+    const char *name = ph_path_base(source);
+    int length = snprintf(target, capacity, "%s/%s", folder, name);
+    if (length < 0 || (size_t)length >= capacity)
+        return false;
+    if (!ph_path_exists(target)) {
+        if (ph_place_move_file(source, folder, target, false))
+            return true;
+        if (!ph_path_exists(target))
+            return false;
+    }
+
+    enum { CANCEL, KEEP_BOTH, REPLACE };
+    const SDL_MessageBoxButtonData buttons[] = {
+        {0, REPLACE, "Replace"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, KEEP_BOTH, "Keep both"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, CANCEL, "Cancel"},
+    };
+    char message[384];
+    snprintf(message, sizeof message,
+             "This folder already contains %.200s. Keep both to save the incoming file under a new name.", name);
+    const SDL_MessageBoxData dialog = {
+        .flags = SDL_MESSAGEBOX_WARNING, .window = SDL_GetWindowFromID(ph_window_id(a->win)),
+        .title = "File already exists", .message = message,
+        .numbuttons = (int)SDL_arraysize(buttons), .buttons = buttons,
+    };
+    int choice;
+    if (SDL_ShowMessageBox(&dialog, &choice) != 0)
+        return false;
+    if (choice == REPLACE)
+        return ph_place_move_file(source, folder, target, true);
+    if (choice == KEEP_BOTH) {
+        const char *extension = strrchr(name, '.');
+        if (!extension || extension == name)
+            extension = name + strlen(name);
+        for (unsigned suffix = 2; suffix < 1000; suffix++) {
+            length = snprintf(target, capacity, "%s/%.*s (%u)%s", folder, (int)(extension - name),
+                              name, suffix, extension);
+            if (length < 0 || (size_t)length >= capacity)
+                return false;
+            if (ph_path_exists(target))
+                continue;
+            if (ph_place_move_file(source, folder, target, false))
+                return true;
+            if (!ph_path_exists(target))
+                return false;
+        }
+        return false;
+    }
+    *cancelled = true;
+    return false;
+}
+#endif
+
+/* Publishes each file, one per line, and reports the first destination. */
+static int save_pull_files(app *a, char *paths, const char *folder, char *first, size_t first_cap,
+                           bool *cancelled)
 {
     int copied = 0;
 
@@ -1495,14 +1567,25 @@ static int copy_pull_files(char *paths, const char *folder, char *first, size_t 
         next = strchr(line, '\n');
         if (next)
             *next++ = 0;
-        if (ph_place_copy_unique(line, folder, ph_path_base(line), dest, sizeof dest)) {
+#ifdef _WIN32
+        bool saved = save_pull_file(a, line, folder, dest, sizeof dest, cancelled);
+        if (saved || *cancelled)
+            remove_pull_stage(a, line, *cancelled);
+#else
+        (void)a;
+        (void)cancelled;
+        bool saved = ph_place_copy_unique(line, folder, ph_path_base(line), dest, sizeof dest);
+#endif
+        if (saved) {
             copied++;
             if (first && first_cap && !first[0])
                 snprintf(first, first_cap, "%s", dest);
-            PH_LOGI("photo pull: original copied to %s", dest);
-        } else {
+            PH_LOGI("photo pull: original saved to %s", dest);
+        } else if (!*cancelled) {
             PH_LOGW("photo pull: original stayed at %s", line);
         }
+        if (*cancelled)
+            break;
     }
     return copied;
 }
@@ -1621,7 +1704,10 @@ static void end_pull(app *a)
     ph_drop_result drop = note == 3 || ph_xdnd_busy()
         ? ph_xdnd_drop(gx, gy, note == 3 && !a->pull_hold ? folder : NULL, sizeof folder)
         : PH_DROP_UNACCEPTED;
+    SDL_CaptureMouse(SDL_FALSE);
+    hide_ghost(a);
     bool copied = false;
+    bool cancelled_save = false;
     if (saved[0] && note == 3 && drop == PH_DROP_UNACCEPTED) {
 #ifndef _WIN32
         if (!ph_place_save_dir(folder, sizeof folder))
@@ -1630,16 +1716,19 @@ static void end_pull(app *a)
         if (folder[0]) {
             const char *name = ph_path_base(folder);
             snprintf(place, sizeof place, "%.*s", (int)sizeof place - 1, name[0] ? name : folder);
-            landed = copy_pull_files(saved, folder, shown, sizeof shown) > 0;
+            landed = save_pull_files(a, saved, folder, shown, sizeof shown, &cancelled_save) > 0;
         }
-        copied = ph_xdnd_copy_files(landed ? shown : saved);
+        if (!landed && !cancelled_save)
+            copied = ph_xdnd_copy_files(saved);
     }
-    if (note == 3 && saved[0] && drop != PH_DROP_CANCELLED)
+#ifdef _WIN32
+    if (note == 3 && saved[0] && drop == PH_DROP_CANCELLED)
+        remove_pull_stage(a, saved, true);
+#endif
+    if (note == 3 && saved[0] && drop != PH_DROP_CANCELLED && (landed || !cancelled_save))
         offer = landed ? shown : saved;
     ph_pull_release(&a->pull);
     drop_pull_snapshot(a);
-    hide_ghost(a);
-    SDL_CaptureMouse(SDL_FALSE);
     a->pull_note = 0;
     a->pull_hold = false;
     a->pull_folder[0] = 0;
@@ -1659,10 +1748,10 @@ static void end_pull(app *a)
         char detail[256];
         if (drop == PH_DROP_ACCEPTED)
             snprintf(detail, sizeof detail, "Original file handed to the drop target.");
-        else if (drop == PH_DROP_CANCELLED)
-            snprintf(detail, sizeof detail, "Photo drag canceled.");
         else if (landed)
             snprintf(detail, sizeof detail, "Saved in %s.", place);
+        else if (drop == PH_DROP_CANCELLED || cancelled_save)
+            snprintf(detail, sizeof detail, "Photo drag canceled.");
         else if (folder[0])
             snprintf(detail, sizeof detail, "Could not save in %s. Open the original from File history.", place);
         else

@@ -19,21 +19,15 @@
 /* The local port the running Porthole takes "SEND <path>" on (files/origin.c). */
 #define PH_PLACE_SEND_PORT 47734
 
-bool ph_place_copy_unique(const char *source, const char *folder, const char *name, char *out,
-                          size_t capacity)
+static bool stage_copy(const char *source, const char *folder, char *temporary, size_t capacity)
 {
-    if (!source || !folder || !name || !*name || !out || !capacity ||
-        strcmp(name, ph_path_base(name)) || !strcmp(name, ".") || !strcmp(name, ".."))
-        return false;
-    out[0] = 0;
     unsigned char nonce[8];
     if (RAND_bytes(nonce, sizeof nonce) != 1)
         return false;
-    char temporary[1100];
-    int len = snprintf(temporary, sizeof temporary,
+    int len = snprintf(temporary, capacity,
                        "%s/.porthole-%02x%02x%02x%02x%02x%02x%02x%02x.download", folder,
                        nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7]);
-    if (len < 0 || (size_t)len >= sizeof temporary)
+    if (len < 0 || (size_t)len >= capacity)
         return false;
     FILE *in = ph_fopen(source, "rb");
     if (!in)
@@ -52,8 +46,23 @@ bool ph_place_copy_unique(const char *source, const char *folder, const char *na
     fclose(in);
     if (fclose(file) != 0)
         ok = false;
-    for (unsigned suffix = 1; ok && suffix < 1000; suffix++) {
-        len = suffix == 1 ? snprintf(out, capacity, "%s/%s", folder, name)
+    if (!ok)
+        ph_remove(temporary);
+    return ok;
+}
+
+bool ph_place_copy_unique(const char *source, const char *folder, const char *name, char *out,
+                          size_t capacity)
+{
+    if (!source || !folder || !name || !*name || !out || !capacity ||
+        strcmp(name, ph_path_base(name)) || !strcmp(name, ".") || !strcmp(name, ".."))
+        return false;
+    out[0] = 0;
+    char temporary[1100];
+    if (!stage_copy(source, folder, temporary, sizeof temporary))
+        return false;
+    for (unsigned suffix = 1; suffix < 1000; suffix++) {
+        int len = suffix == 1 ? snprintf(out, capacity, "%s/%s", folder, name)
                           : snprintf(out, capacity, "%s/%u-%s", folder, suffix, name);
         if (len < 0 || (size_t)len >= capacity)
             break;
@@ -75,6 +84,30 @@ bool ph_place_copy_unique(const char *source, const char *folder, const char *na
 #include <shellapi.h>
 #include <knownfolders.h>
 #include <shobjidl.h>
+
+bool ph_place_move_file(const char *source, const char *folder, const char *target, bool replace)
+{
+    wchar_t *from = ph_wide(source), *to = ph_wide(target);
+    DWORD flags = replace ? MOVEFILE_REPLACE_EXISTING : 0;
+    bool moved = from && to && MoveFileExW(from, to, flags);
+    if (from && to && !moved && GetLastError() == ERROR_NOT_SAME_DEVICE) {
+        char staged[1100];
+        if (stage_copy(source, folder, staged, sizeof staged)) {
+            wchar_t *copy = ph_wide(staged);
+            moved = copy && MoveFileExW(copy, to, flags);
+            free(copy);
+            if (moved) {
+                if (ph_remove(source) != 0)
+                    PH_LOGW("photo pull: could not remove the staged original at %s", source);
+            } else {
+                ph_remove(staged);
+            }
+        }
+    }
+    free(from);
+    free(to);
+    return moved;
+}
 
 static bool known_folder(const KNOWNFOLDERID *id, char *out, size_t cap)
 {
