@@ -4317,8 +4317,9 @@ static void track_push(app *a);
 
 static bool queue_pc_file(app *a, const char *path)
 {
-    if (!a->origin || !ph_origin_put_file(a->origin, path)) {
-        ph_window_set_detail(a->win, "That file cannot be sent right now");
+    const char *reason = ph_origin_queue_file(a->origin, path);
+    if (reason) {
+        ph_window_set_detail(a->win, reason);
         return false;
     }
     track_push(a); /* Persist a queued row as soon as the user submits it. */

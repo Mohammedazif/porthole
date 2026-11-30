@@ -241,6 +241,8 @@ static void test_resume_send(ph_origin *o, const char *path, const char *token)
     CHECK(!ph_origin_companion_connected(o));
     CHECK(ph_origin_put_file(o, path));
     CHECK(ph_origin_push_waiting(o));
+    const char *duplicate = ph_origin_queue_file(o, path);
+    CHECK(duplicate && !strcmp(duplicate, "This file is already in the send queue."));
     int fd = reconnect_phone(token);
     line(fd, first, sizeof first);
     CHECK(!strncmp(first, "PUSH2 ", 6));
@@ -1014,7 +1016,12 @@ int main(int argc, char **argv)
     o = ph_origin_start(hint, sizeof hint, &status);
     CHECK(o && status == PH_ORIGIN_START_OK);
     CHECK(sscanf(hint, "%*s %15s", token) == 1 && strlen(token) == 8);
-    CHECK(!ph_origin_put_file(o, "/does/not/exist"));
+#ifdef _WIN32
+    const char *missing = ph_origin_queue_file(o, "C:\\does\\not\\exist");
+#else
+    const char *missing = ph_origin_queue_file(o, "/does/not/exist");
+#endif
+    CHECK(missing && strstr(missing, "access this file"));
 
     /* A wrong code is turned away; the right one is welcomed with OK and SYNC. */
     phone = dial(PH_PULL_PORT);

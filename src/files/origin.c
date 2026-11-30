@@ -1743,18 +1743,24 @@ bool ph_origin_resume_ready(ph_origin *o)
     return ready;
 }
 
-static bool queue_file(ph_origin *o, const char *path, const ph_origin_send *previous,
-                       bool restart)
+static const char *queue_file(ph_origin *o, const char *path, const ph_origin_send *previous,
+                              bool restart)
 {
     ph_origin_send send = {0};
-    if (!o || !path || !ph_path_absolute(path) || strlen(path) >= sizeof send.path)
-        return false;
+    if (!o)
+        return "Porthole’s connection service is unavailable.";
+    if (!path || !ph_path_absolute(path) || strlen(path) >= sizeof send.path)
+        return "Choose a file with a valid path.";
     long long size = ph_file_size(path);
-    if (size <= 0 || (unsigned long long)size > PH_PUSH_MAX)
-        return false;
+    if (size < 0)
+        return "Porthole couldn’t access this file.";
+    if (size == 0)
+        return "This file is empty.";
+    if ((unsigned long long)size > PH_PUSH_MAX)
+        return "This file exceeds the transfer size limit.";
     const char *name = previous && previous->name[0] ? previous->name : path;
     if (!safe_name(name, send.name, sizeof send.name))
-        return false;
+        return "Choose a file with a valid name.";
     memcpy(send.path, path, strlen(path) + 1);
     send.bytes = (uint64_t)size;
     if (previous) {
@@ -1768,20 +1774,35 @@ static bool queue_file(ph_origin *o, const char *path, const ph_origin_send *pre
                 memcpy(send.id, previous->id, sizeof send.id);
         }
     }
+    const char *reason = "Porthole couldn’t prepare this file.";
     pthread_mutex_lock(&o->lock);
-    if (o->channels_paused || (!o->have_client && !o->reconnect_key[0]) ||
-        o->push_count == PH_PUSH_QUEUE)
+    if (o->channels_paused) {
+        reason = "Reconnect your iPhone in Porthole, then try again.";
         goto reject;
+    }
+    if (!o->have_client && !o->reconnect_key[0]) {
+        reason = "Pair an iPhone before sending files.";
+        goto reject;
+    }
+    if (o->push_count == PH_PUSH_QUEUE) {
+        reason = "The send queue is full. Cancel a queued file or wait.";
+        goto reject;
+    }
     if (previous && valid_resume_key(previous->resume_key))
         memcpy(send.resume_key, previous->resume_key, sizeof send.resume_key);
     else if (!resume_key(o, path, send.resume_key))
         goto reject;
-    if (!strcmp(o->active_push_key, send.resume_key))
+    if (!strcmp(o->active_push_key, send.resume_key)) {
+        reason = "This file is already sending.";
         goto reject;
-    for (int i = 0; i < o->push_count; i++)
+    }
+    for (int i = 0; i < o->push_count; i++) {
         if (!strcmp(o->push_queue[i].resume_key, send.resume_key) ||
-            !strcmp(o->push_queue[i].path, path))
+            !strcmp(o->push_queue[i].path, path)) {
+            reason = "This file is already in the send queue.";
             goto reject;
+        }
+    }
     if (!restart && (!send.id[0] || !send.digest[0])) {
         char record[112], id[33], digest[65];
         if (ph_config_read_line(send.resume_key, record, sizeof record) &&
@@ -1800,26 +1821,34 @@ static bool queue_file(ph_origin *o, const char *path, const ph_origin_send *pre
     pthread_cond_signal(&o->cond);
     pthread_mutex_unlock(&o->lock);
     PH_LOGI("send: queued %s", path);
-    return true;
+    return NULL;
 
 reject:
     pthread_mutex_unlock(&o->lock);
-    return false;
+    return reason;
+}
+
+const char *ph_origin_queue_file(ph_origin *o, const char *path)
+{
+    const char *reason = queue_file(o, path, NULL, false);
+    if (reason)
+        PH_LOGW("send: %s", reason);
+    return reason;
 }
 
 bool ph_origin_put_file(ph_origin *o, const char *path)
 {
-    return queue_file(o, path, NULL, false);
+    return !ph_origin_queue_file(o, path);
 }
 
 bool ph_origin_restart_file(ph_origin *o, const char *path)
 {
-    return queue_file(o, path, NULL, true);
+    return !queue_file(o, path, NULL, true);
 }
 
 bool ph_origin_retry_file(ph_origin *o, const ph_origin_send *previous, bool restart)
 {
-    return previous && queue_file(o, previous->path, previous, restart);
+    return previous && !queue_file(o, previous->path, previous, restart);
 }
 
 bool ph_origin_push_busy(ph_origin *o, char *name, size_t name_len)

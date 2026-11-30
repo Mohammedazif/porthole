@@ -74,9 +74,10 @@ bool ph_origin_saved_phone_name(ph_origin *origin, const char *id, char *out, si
 bool ph_origin_receive_profile(ph_origin *origin, const char *ticket, char out[65]);
 void ph_origin_forget(ph_origin *origin);
 
-/* Queues a regular file for the connected phone. False when the path is unusable
- * or another send is already waiting. The phone must have said FILES. */
+/* Queues a regular file for the connected or saved iPhone. */
 bool ph_origin_put_file(ph_origin *origin, const char *path);
+/* NULL on success, or a message explaining why the file could not be queued. */
+const char *ph_origin_queue_file(ph_origin *origin, const char *path);
 bool ph_origin_restart_file(ph_origin *origin, const char *path);
 void ph_origin_cancel_push(ph_origin *origin);
 /* Takes a file that hasn't started yet out of the queue; false if it isn't there. */
