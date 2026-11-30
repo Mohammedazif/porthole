@@ -376,12 +376,16 @@ void ph_xdnd_motion(int root_x, int root_y)
     send_client(target, atom_position, (long)source, 0, packed, (long)x_time, (long)atom_action);
 }
 
-bool ph_xdnd_drop(void)
+ph_drop_result ph_xdnd_drop(int root_x, int root_y, char *folder, size_t capacity)
 {
+    (void)root_x;
+    (void)root_y;
+    (void)folder;
+    (void)capacity;
     bool placed = false;
 
     if (!active)
-        return false;
+        return PH_DROP_UNACCEPTED;
     if (target && accepted) {
         send_client(target, atom_drop, (long)source, 0, (long)x_time, 0, 0);
         placed = true;
@@ -395,7 +399,7 @@ bool ph_xdnd_drop(void)
         settling = false;
         target = 0;
     }
-    return placed;
+    return placed ? PH_DROP_ACCEPTED : PH_DROP_UNACCEPTED;
 }
 
 void ph_xdnd_cancel(void)
@@ -480,16 +484,21 @@ void ph_xdnd_syswm(const void *msg_ptr)
  * button still held; Windows then runs the drag until the button goes up. */
 #include <windows.h>
 #include <ole2.h>
+#include <exdisp.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wchar.h>
 #include <SDL_syswm.h>
+
+#include "files/places.h"
 
 static const GUID ph_bhid_data_object = {0xb8c0bd9f, 0xed24, 0x455c, {0x83, 0xe6, 0xd5, 0x39, 0x0c, 0x4f, 0xe8, 0xc4}};
 static const IID ph_iid_data_object = {0x0000010e, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
 static char drag_paths[1 << 15];
 static bool pending, ran, dropped;
+static bool cancelled, released;
+static POINT release_point;
 static HWND owner, skip_window;
 static uint32_t *card;
 static int card_w, card_h;
@@ -666,16 +675,171 @@ static bool desktop_window(HWND root)
     return !wcscmp(kind, L"Progman") || !wcscmp(kind, L"WorkerW");
 }
 
-bool ph_xdnd_over_desktop(int root_x, int root_y)
+static bool view_folder(IShellView *view, HWND hit, char *folder, size_t capacity)
 {
-    POINT point = {root_x, root_y};
-    HWND under = WindowFromPoint(point);
-    return under && desktop_window(GetAncestor(under, GA_ROOT));
+    HWND pane = NULL;
+    if (FAILED(view->lpVtbl->GetWindow(view, &pane)) || !pane || !IsWindowVisible(pane) ||
+        (pane != hit && !IsChild(pane, hit)))
+        return false;
+
+    IFolderView *files = NULL;
+    if (FAILED(view->lpVtbl->QueryInterface(view, &IID_IFolderView, (void **)&files)))
+        return false;
+    IPersistFolder2 *location = NULL;
+    HRESULT hr = files->lpVtbl->GetFolder(files, &IID_IPersistFolder2, (void **)&location);
+    files->lpVtbl->Release(files);
+    if (FAILED(hr))
+        return false;
+
+    PIDLIST_ABSOLUTE id = NULL;
+    hr = location->lpVtbl->GetCurFolder(location, &id);
+    location->lpVtbl->Release(location);
+    if (FAILED(hr))
+        return false;
+    wchar_t *path = NULL;
+    hr = SHGetNameFromIDList(id, SIGDN_FILESYSPATH, &path);
+    CoTaskMemFree(id);
+    if (FAILED(hr) || !path)
+        return false;
+    DWORD attributes = GetFileAttributesW(path);
+    bool found = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                 WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, folder,
+                                     (int)capacity, NULL, NULL) > 0;
+    CoTaskMemFree(path);
+    return found;
 }
+
+static bool explorer_folder(IDispatch *entry, HWND root, HWND hit, char *folder, size_t capacity)
+{
+    IWebBrowserApp *window = NULL;
+    if (FAILED(entry->lpVtbl->QueryInterface(entry, &IID_IWebBrowserApp, (void **)&window)))
+        return false;
+    SHANDLE_PTR handle = 0;
+    IServiceProvider *services = NULL;
+    if (SUCCEEDED(window->lpVtbl->get_HWND(window, &handle)) &&
+        GetAncestor((HWND)handle, GA_ROOT) == root)
+        window->lpVtbl->QueryInterface(window, &IID_IServiceProvider, (void **)&services);
+    window->lpVtbl->Release(window);
+    if (!services)
+        return false;
+
+    IShellBrowser *browser = NULL;
+    HRESULT hr = services->lpVtbl->QueryService(services, &SID_STopLevelBrowser,
+                                                &IID_IShellBrowser, (void **)&browser);
+    services->lpVtbl->Release(services);
+    if (FAILED(hr))
+        return false;
+    IShellView *view = NULL;
+    hr = browser->lpVtbl->QueryActiveShellView(browser, &view);
+    browser->lpVtbl->Release(browser);
+    if (FAILED(hr))
+        return false;
+    bool found = view_folder(view, hit, folder, capacity);
+    view->lpVtbl->Release(view);
+    return found;
+}
+
+bool ph_xdnd_folder_at(int root_x, int root_y, char *folder, size_t capacity)
+{
+    if (!folder || !capacity)
+        return false;
+    folder[0] = 0;
+    HWND hit = WindowFromPoint((POINT){root_x, root_y});
+    HWND root = hit ? GetAncestor(hit, GA_ROOT) : NULL;
+    if (!root || root == owner || root == skip_window)
+        return false;
+    if (desktop_window(root))
+        return ph_place_dir(PH_PLACE_DESKTOP, folder, capacity);
+
+    wchar_t kind[64] = L"";
+    GetClassNameW(root, kind, (int)SDL_arraysize(kind));
+    if (wcscmp(kind, L"CabinetWClass") && wcscmp(kind, L"ExploreWClass"))
+        return false;
+    HRESULT init = OleInitialize(NULL);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE)
+        return false;
+    IShellWindows *windows = NULL;
+    bool found = false;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_ALL, &IID_IShellWindows,
+                                   (void **)&windows))) {
+        long count = 0;
+        windows->lpVtbl->get_Count(windows, &count);
+        for (long i = 0; i < count && !found; i++) {
+            VARIANT index = {.vt = VT_I4};
+            V_I4(&index) = i;
+            IDispatch *entry = NULL;
+            if (windows->lpVtbl->Item(windows, index, &entry) == S_OK && entry) {
+                found = explorer_folder(entry, root, hit, folder, capacity);
+                entry->lpVtbl->Release(entry);
+            }
+        }
+        windows->lpVtbl->Release(windows);
+    }
+    if (SUCCEEDED(init))
+        OleUninitialize();
+    if (!found)
+        folder[0] = 0;
+    return found;
+}
+
+typedef struct drag_source {
+    IDropSource iface;
+    ULONG refs;
+} drag_source;
+
+static ULONG STDMETHODCALLTYPE source_addref(IDropSource *iface)
+{
+    return ++((drag_source *)iface)->refs;
+}
+
+static ULONG STDMETHODCALLTYPE source_release(IDropSource *iface)
+{
+    drag_source *source = (drag_source *)iface;
+    ULONG refs = --source->refs;
+    if (!refs)
+        free(source);
+    return refs;
+}
+
+static HRESULT STDMETHODCALLTYPE source_query(IDropSource *iface, REFIID iid, void **out)
+{
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IDropSource))
+        return E_NOINTERFACE;
+    *out = iface;
+    source_addref(iface);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE source_continue(IDropSource *iface, BOOL escape, DWORD keys)
+{
+    (void)iface;
+    if (escape) {
+        cancelled = true;
+        return DRAGDROP_S_CANCEL;
+    }
+    if (keys & MK_LBUTTON)
+        return S_OK;
+    released = GetCursorPos(&release_point) != 0;
+    return DRAGDROP_S_DROP;
+}
+
+static HRESULT STDMETHODCALLTYPE source_feedback(IDropSource *iface, DWORD effect)
+{
+    (void)iface;
+    (void)effect;
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+}
+
+static IDropSourceVtbl drag_source_vtbl = {source_query, source_addref, source_release,
+                                           source_continue, source_feedback};
 
 static void run_drag(void)
 {
     ran = true;
+    cancelled = released = false;
     HRESULT init = OleInitialize(NULL);
     IDataObject *data = shell_data();
     if (!data) {
@@ -689,10 +853,14 @@ static void run_drag(void)
          * preview would stay behind, frozen, while the drag runs. */
         if (skip_window)
             ShowWindow(skip_window, SW_HIDE);
-        HRESULT hr = SHDoDragDrop(owner, data, NULL, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+        drag_source *source = malloc(sizeof *source);
+        if (source)
+            *source = (drag_source){.iface = {.lpVtbl = &drag_source_vtbl}, .refs = 1};
+        HRESULT hr = SHDoDragDrop(owner, data, source ? &source->iface : NULL, DROPEFFECT_COPY, &effect);
+        if (source)
+            source_release(&source->iface);
         dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
-        POINT point;
-        if (dropped && GetCursorPos(&point) && over_porthole(point.x, point.y))
+        if (dropped && released && over_porthole(release_point.x, release_point.y))
             dropped = false;
         PH_LOGI("photo pull: dragged out of Porthole, %s", dropped ? "dropped into another app" : "not dropped");
         data->lpVtbl->Release(data);
@@ -729,9 +897,21 @@ void ph_xdnd_motion(int root_x, int root_y)
     run_drag();
 }
 
-bool ph_xdnd_drop(void)
+ph_drop_result ph_xdnd_drop(int root_x, int root_y, char *folder, size_t capacity)
 {
-    bool result = pending && ran && dropped;
+    ph_drop_result result = PH_DROP_UNACCEPTED;
+    if (pending && ran) {
+        if (dropped)
+            result = PH_DROP_ACCEPTED;
+        else if (cancelled)
+            result = PH_DROP_CANCELLED;
+        if (released) {
+            root_x = release_point.x;
+            root_y = release_point.y;
+        }
+    }
+    if (result == PH_DROP_UNACCEPTED && folder)
+        ph_xdnd_folder_at(root_x, root_y, folder, capacity);
     pending = ran = dropped = false;
     drag_paths[0] = 0;
     return result;
@@ -850,9 +1030,13 @@ void ph_xdnd_motion(int root_x, int root_y)
     (void)root_y;
 }
 
-bool ph_xdnd_drop(void)
+ph_drop_result ph_xdnd_drop(int root_x, int root_y, char *folder, size_t capacity)
 {
-    return false;
+    (void)root_x;
+    (void)root_y;
+    (void)folder;
+    (void)capacity;
+    return PH_DROP_UNACCEPTED;
 }
 
 void ph_xdnd_cancel(void)
@@ -887,10 +1071,12 @@ void ph_xdnd_skip(SDL_Window *window)
 #endif
 
 #if !defined(_WIN32)
-bool ph_xdnd_over_desktop(int root_x, int root_y)
+bool ph_xdnd_folder_at(int root_x, int root_y, char *folder, size_t capacity)
 {
     (void)root_x;
     (void)root_y;
+    if (folder && capacity)
+        folder[0] = 0;
     return false;
 }
 

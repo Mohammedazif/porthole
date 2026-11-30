@@ -196,9 +196,10 @@ reaches the phone. Porthole asks the phone app at the press, so the drag card on
 appears for a photo or video from the iPhone's library; on the home screen or an app
 page the window says so and nothing is dragged. Porthole takes the photo under the
 pointer when it can find its edges, and otherwise the whole picture, such as a
-screenshot or a photo that fills the screen. Hold the mouse button until the original is ready, then drop it
-onto an app or folder. An early release on the Windows Desktop saves there. An early release elsewhere
-saves in the configured receive folder. Escape gives up while Porthole is still finding the file. The drag uses the newest frame and
+screenshot or a photo that fills the screen. On Windows, release over an open File Explorer folder to save
+into that folder, including when the iPhone is still finding the original. A direct drop on the Desktop
+saves there. Hold the mouse button until the original is ready to drop it into another app. If Windows
+can't take the drop or identify a folder, open the original from File history. Escape cancels the drag. The drag uses the newest frame and
 sends the phone app the picture at 32 and 64 cells a side. The phone app (2.5 or
 later) takes copies of one picture as the largest file, decides close calls on
 sharper copies, and checks videos frame by frame around their closest moments. When

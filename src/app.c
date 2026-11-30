@@ -298,7 +298,7 @@ typedef struct app {
     int pull_note;
     bool pull_hold; /* button is up; wait for the phone before offering the file */
     Uint64 pull_hold_at;
-    int hold_gx, hold_gy; /* where a file drag was let go before the file came */
+    char pull_folder[1024]; /* folder at the moment of an early release */
     /* Connection check (session/check.h), main thread. */
     ph_check_probe check_probe;
     ph_check_snapshot check_last;
@@ -1605,44 +1605,44 @@ static bool tray_notice(app *a, const char *path, int count, const char *where)
 
 static void end_pull(app *a)
 {
-    bool placed = false;
     bool landed = false;
-    bool desktop = false;
     int note = a->pull_note;
+    int gx = 0, gy = 0;
     static char saved[sizeof ((app *)0)->pull_path];
-    char shown[1024], folder[1024], place[128] = "";
+    char shown[1024], folder[sizeof a->pull_folder] = "", place[128] = "";
     const char *offer = NULL;
 
     shown[0] = 0;
     snprintf(saved, sizeof saved, "%s", a->pull_path);
-    if (ph_xdnd_busy())
-        placed = ph_xdnd_drop();
+    if (a->pull_hold)
+        memcpy(folder, a->pull_folder, sizeof folder);
+    else if (note == 3)
+        SDL_GetGlobalMouseState(&gx, &gy);
+    ph_drop_result drop = note == 3 || ph_xdnd_busy()
+        ? ph_xdnd_drop(gx, gy, note == 3 && !a->pull_hold ? folder : NULL, sizeof folder)
+        : PH_DROP_UNACCEPTED;
     bool copied = false;
-    if (saved[0] && note == 3 && !placed) {
-        int gx = a->hold_gx, gy = a->hold_gy;
-        if (!a->pull_hold)
-            SDL_GetGlobalMouseState(&gx, &gy);
-        desktop = ph_xdnd_over_desktop(gx, gy);
-        bool have_folder = desktop ? ph_place_dir(PH_PLACE_DESKTOP, folder, sizeof folder)
-                                   : ph_place_save_dir(folder, sizeof folder);
-        if (have_folder) {
-            if (desktop)
-                snprintf(place, sizeof place, "Desktop");
-            else if (!ph_place_save_label(place, sizeof place))
-                snprintf(place, sizeof place, "your receive folder");
+    if (saved[0] && note == 3 && drop == PH_DROP_UNACCEPTED) {
+#ifndef _WIN32
+        if (!ph_place_save_dir(folder, sizeof folder))
+            folder[0] = 0;
+#endif
+        if (folder[0]) {
+            const char *name = ph_path_base(folder);
+            snprintf(place, sizeof place, "%.*s", (int)sizeof place - 1, name[0] ? name : folder);
             landed = copy_pull_files(saved, folder, shown, sizeof shown) > 0;
         }
         copied = ph_xdnd_copy_files(landed ? shown : saved);
     }
-    if (note == 3 && landed)
-        offer = shown;
-    else if (note == 3 && saved[0])
-        offer = saved;
+    if (note == 3 && saved[0] && drop != PH_DROP_CANCELLED)
+        offer = landed ? shown : saved;
     ph_pull_release(&a->pull);
     drop_pull_snapshot(a);
     hide_ghost(a);
+    SDL_CaptureMouse(SDL_FALSE);
     a->pull_note = 0;
     a->pull_hold = false;
+    a->pull_folder[0] = 0;
     a->pull_path[0] = 0;
     update_title(a);
     if (offer) {
@@ -1657,14 +1657,17 @@ static void end_pull(app *a)
     }
     if (note == 3) {
         char detail[256];
-        if (placed)
+        if (drop == PH_DROP_ACCEPTED)
             snprintf(detail, sizeof detail, "Original file handed to the drop target.");
+        else if (drop == PH_DROP_CANCELLED)
+            snprintf(detail, sizeof detail, "Photo drag canceled.");
         else if (landed)
-            snprintf(detail, sizeof detail, "%sSaved in %s.%s",
-                     desktop ? "" : "No app accepted the drop. ", place,
-                     copied ? " Press Ctrl+V to paste the file into an app." : "");
+            snprintf(detail, sizeof detail, "Saved in %s.", place);
+        else if (folder[0])
+            snprintf(detail, sizeof detail, "Could not save in %s. Open the original from File history.", place);
         else
-            snprintf(detail, sizeof detail, "Could not save in the receive folder. Open the original from File history.");
+            snprintf(detail, sizeof detail, "Original available in File history.%s",
+                     copied ? " Press Ctrl+V to paste it into an app." : "");
         ph_window_set_detail(a->win, detail);
     }
     else if (note == 4)
@@ -1688,10 +1691,6 @@ static void start_file_drag(app *a)
         return;
     }
     SDL_GetGlobalMouseState(&gx, &gy);
-    if (a->pull_hold) { /* it lands where it was dropped */
-        gx = a->hold_gx;
-        gy = a->hold_gy;
-    }
     if (ph_xdnd_begin(SDL_GetWindowFromID(ph_window_id(a->win)), a->pull_path)) {
         /* Porthole's card, now with the file's own name, is what Windows
          * drags from here to wherever it is let go. */
@@ -1732,9 +1731,10 @@ static void note_origin(app *a)
                                                      : "Found it. Drag it out of the window");
         if (!a->pull.pulling)
             return;
-        start_file_drag(a);
         if (a->pull_hold)
             end_pull(a);
+        else
+            start_file_drag(a);
     } else {
         a->pull_note = 4;
         hide_ghost(a);
@@ -1811,6 +1811,7 @@ static void ask_pull(app *a)
 
     a->pull_path[0] = 0;
     a->pull_hold = false;
+    a->pull_folder[0] = 0;
     a->pull_picture = (ph_rect){0};
     ph_origin_take(a->origin, NULL, 0); /* a late reply belongs to the previous press */
     bool on_grid = false;
@@ -1894,15 +1895,17 @@ static void follow_pull(app *a)
 
 static void finish_pull(app *a)
 {
-    note_origin(a);
     if (a->pull.pulling && a->pull_note == 2) {
-        /* Windows can't deliver an app drop after the button is up. Remember
-         * where it was released for the Desktop or receive-folder fallback. */
+        int gx, gy;
+        SDL_GetGlobalMouseState(&gx, &gy);
         a->pull_hold = true;
         a->pull_hold_at = SDL_GetTicks64();
-        SDL_GetGlobalMouseState(&a->hold_gx, &a->hold_gy);
+        /* Take the folder now, while Explorer still shows the drop target. */
+        ph_xdnd_folder_at(gx, gy, a->pull_folder, sizeof a->pull_folder);
         hide_ghost(a);
+        SDL_CaptureMouse(SDL_FALSE);
         ph_window_set_detail(a->win, "Checking with the iPhone... (Esc cancels)");
+        note_origin(a);
         return;
     }
     end_pull(a);

@@ -27,7 +27,7 @@
 #include <X11/extensions/shape.h>
 #endif
 
-#define GHOST_LONG 144
+#define GHOST_LONG 120
 #define GHOST_MIN_W 168
 #define GHOST_SCALE 2
 
