@@ -446,7 +446,7 @@ static void test_chunked_send(ph_origin *origin, int fd, const char *path)
 
 /* Cancelled on the iPhone partway: the PC says ENDPUSH between segments,
  * keeps the link, and records it as cancelled (not continued later). */
-static void test_chunked_stop(ph_origin *origin, int fd, const char *path)
+static void test_chunked_stop(ph_origin *origin, int fd, const char *path, bool stop_at_end)
 {
     char reply[256], transfer[33], command[128];
     CHECK(ph_origin_put_file(origin, path));
@@ -455,6 +455,7 @@ static void test_chunked_stop(ph_origin *origin, int fd, const char *path)
     snprintf(command, sizeof command, "OFFSET %s 0\n", transfer);
     say(fd, command);
     bool stopped = false, ended = false;
+    unsigned received = 0;
     while (!ended) {
         line(fd, reply, sizeof reply);
         if (!strncmp(reply, "ENDPUSH ", 8)) {
@@ -464,13 +465,14 @@ static void test_chunked_stop(ph_origin *origin, int fd, const char *path)
         }
         int length;
         CHECK(sscanf(reply, "CHUNK %d", &length) == 1 && length > 0 && length <= 65536);
+        received += (unsigned)length;
         char chunk[4096];
         while (length > 0) {
             int got = (int)read_peer(fd, chunk, length < (int)sizeof chunk ? length : (int)sizeof chunk, 0);
             CHECK(got > 0);
             length -= got;
         }
-        if (!stopped) {
+        if (!stopped && (!stop_at_end || received == 300000)) {
             snprintf(command, sizeof command, "STOP %s\n", transfer);
             say(fd, command);
             stopped = true;
@@ -1229,7 +1231,8 @@ int main(int argc, char **argv)
     CHECK(!strcmp(capability, "IV READY"));
     test_screen_channel(o);
     test_chunked_send(o, phone, path_a);
-    test_chunked_stop(o, phone, path_a);
+    test_chunked_stop(o, phone, path_a, false);
+    test_chunked_stop(o, phone, path_a, true);
     char path_big[1200];
     snprintf(path_big, sizeof path_big, "%s/big.mov", dir);
     write_file(path_big, 8000000); /* long enough that a drag arrives mid-file */

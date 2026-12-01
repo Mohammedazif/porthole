@@ -1034,6 +1034,10 @@ static bool push_response(ph_origin *o, int fd, const char *ticket, char *line, 
         bool consumed = false;
         if (!accept_clip_line(o, fd, line, &consumed))
             return false;
+        /* STOP replaces the receipt for this transfer, including after the
+         * last chunk. The phone is waiting for our cancellation reply. */
+        if (ticket[0] && !strncmp(line, "STOP ", 5) && !strcmp(line + 5, ticket))
+            return false;
         if (!consumed)
             return true;
     }
@@ -1044,6 +1048,24 @@ static void finish_ticket(const char *key)
     char path[1100];
     if (*key && ph_config_path(key, path, sizeof path))
         ph_remove(path);
+}
+
+static bool push_stopped_by_phone(ph_origin *o)
+{
+    pthread_mutex_lock(&o->lock);
+    bool stopped = o->push_stopped_by_phone;
+    pthread_mutex_unlock(&o->lock);
+    return stopped;
+}
+
+static bool end_chunked_push(ph_origin *o, int fd, ph_origin_send *job, bool by_phone)
+{
+    char ended[64];
+    int length = snprintf(ended, sizeof ended, "ENDPUSH %s\n", job->id);
+    PH_LOGI("send: %s cancelled%s", job->name, by_phone ? " on the iPhone" : "");
+    finish_ticket(job->resume_key);
+    push_result(o, PH_SEND_CANCELED, job);
+    return send_all(fd, ended, (size_t)length);
 }
 
 /* While the screen is shared, a file to the iPhone goes no faster than this,
@@ -1141,6 +1163,8 @@ static bool send_push(ph_origin *o, int fd)
         unsigned long long offset;
         if (!push_response(o, fd, ticket, answer, sizeof answer, (unsigned long long)size)) {
             fclose(file);
+            if (chunked && push_stopped_by_phone(o))
+                return end_chunked_push(o, fd, &job, true);
             push_result(o, PH_SEND_FAILED, &job);
             return false;
         }
@@ -1224,19 +1248,11 @@ static bool send_push(ph_origin *o, int fd)
         pthread_mutex_unlock(&o->lock);
         return send_all(fd, paused, (size_t)length);
     }
-    pthread_mutex_lock(&o->lock);
-    bool phone_stopped = o->push_stopped_by_phone;
-    pthread_mutex_unlock(&o->lock);
     if (cancel && chunked) {
         /* Cancelled here or on the iPhone: say so between segments, and the
          * link stays up. The iPhone deletes what arrived, and the ticket goes,
          * so nothing continues it later. Only a failure can be continued. */
-        char ended[64];
-        int length = snprintf(ended, sizeof ended, "ENDPUSH %s\n", ticket);
-        PH_LOGI("send: %s cancelled%s", job.name, phone_stopped ? " on the iPhone" : "");
-        finish_ticket(job.resume_key);
-        push_result(o, PH_SEND_CANCELED, &job);
-        return send_all(fd, ended, (size_t)length);
+        return end_chunked_push(o, fd, &job, push_stopped_by_phone(o));
     }
     if (cancel) {
         finish_ticket(job.resume_key);
@@ -1255,11 +1271,10 @@ static bool send_push(ph_origin *o, int fd)
         push_result(o, PH_SEND_STORED, &job);
         return true;
     }
-    pthread_mutex_lock(&o->lock);
-    phone_stopped = o->push_stopped_by_phone;
-    pthread_mutex_unlock(&o->lock);
-    if (phone_stopped) {
+    if (push_stopped_by_phone(o)) {
         /* Cancelled on the iPhone just as the last bytes went. */
+        if (chunked)
+            return end_chunked_push(o, fd, &job, true);
         PH_LOGI("send: %s cancelled on the iPhone", job.name);
         finish_ticket(job.resume_key);
         push_result(o, PH_SEND_CANCELED, &job);
