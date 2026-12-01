@@ -76,6 +76,7 @@
 
 #define BLE_RETRY_MS 5000
 #define BLE_RECONNECT_MS 250
+#define BLE_RECONNECT_WINDOW_MS 2500
 
 static volatile sig_atomic_t stop_requested;
 
@@ -89,9 +90,18 @@ static void request_stop(int sig)
 static LRESULT CALLBACK windows_shutdown(HWND window, UINT message, WPARAM wp, LPARAM lp,
                                          UINT_PTR id, DWORD_PTR context)
 {
-    (void)context;
     /* Restart Manager asks first, then confirms shutdown. Its fallback is WM_CLOSE. */
     switch (message) {
+    case WM_SYSCOMMAND:
+        if ((wp & 0xfff0) == SC_CLOSE) {
+            SDL_Window *main_window = (SDL_Window *)context;
+            SDL_Event close = {.window = {.type = SDL_WINDOWEVENT,
+                                         .windowID = SDL_GetWindowID(main_window),
+                                         .event = SDL_WINDOWEVENT_CLOSE}};
+            SDL_PushEvent(&close);
+            return 0;
+        }
+        break;
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
@@ -114,7 +124,7 @@ static void watch_windows_shutdown(SDL_Window *window)
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WINDOWS ||
-        !SetWindowSubclass(info.info.win.window, windows_shutdown, 1, 0))
+        !SetWindowSubclass(info.info.win.window, windows_shutdown, 1, (DWORD_PTR)window))
         PH_LOGW("could not attach the Windows shutdown handler");
 }
 #endif
@@ -158,7 +168,7 @@ typedef struct app {
     ph_hid_link *link;
     bool link_stopping;
     bool link_policy_stopped;
-    bool link_was_ready;
+    Uint64 ble_reconnect_until;
     Uint32 ev_base;
     atomic_bool frame_pending; /* coalesces "new frame" events */
     double portrait_aspect;    /* phone screen width/height when upright; 0 until seen */
@@ -967,11 +977,12 @@ static void handle_ble_status(app *a, const char *line)
     /* "connected" is followed by "subscribed" once reports flow; keep "on" if already on. */
     if (state && !(!strcmp(line, "connected") && !strcmp(a->ble_status, "on")))
         snprintf(a->ble_status, sizeof a->ble_status, "%s", state);
-#ifdef _WIN32
-    if (!strcmp(a->ble_status, "on"))
-        a->link_was_ready = true;
-#endif
     if (was_on && strcmp(a->ble_status, "on")) {
+#ifdef _WIN32
+        /* Windows can briefly report the adapter unavailable after a session closes. */
+        if (!a->link_policy_stopped)
+            a->ble_reconnect_until = SDL_GetTicks64() + BLE_RECONNECT_WINDOW_MS;
+#endif
         /* The next HID pipe starts with neutral reports. Discard pointer
          * positions, held buttons and gestures from the previous connection. */
         ph_abs_init(&a->abs, a->abs.output);
@@ -1011,9 +1022,9 @@ static void handle_ble_status(app *a, const char *line)
         a->link_stopping = false;
         ph_pointer_transport_reset(&a->pointer, SDL_GetTicks64());
         ph_scroll_transport_reset(&a->wheel);
+        Uint64 now = SDL_GetTicks64();
         a->ble_retry_at = a->link_policy_stopped ? 0
-                         : SDL_GetTicks64() + (a->link_was_ready ? BLE_RECONNECT_MS : BLE_RETRY_MS);
-        a->link_was_ready = false;
+                         : now + (now < a->ble_reconnect_until ? BLE_RECONNECT_MS : BLE_RETRY_MS);
         a->link_policy_stopped = false;
     }
     update_title(a);
@@ -3580,6 +3591,7 @@ static void tick_control_connection(app *a)
 {
     if (!controls_wanted(a)) {
         a->ble_retry_at = 0;
+        a->ble_reconnect_until = 0;
         if (a->link && !a->link_stopping) {
             release_everything(a);
             ph_input_set_enabled(&a->input, false);
@@ -3937,6 +3949,14 @@ static void copy_diagnostics(app *a)
                                         : "Unable to copy diagnostics to the clipboard.");
 }
 
+static bool close_main_window(app *a)
+{
+    if (!a->tray || !ph_workspace_tray(ph_window_workspace(a->win)))
+        return false;
+    SDL_HideWindow(SDL_GetWindowFromID(ph_window_id(a->win)));
+    return true;
+}
+
 /* Returns false when the app should quit. */
 static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *seq)
 {
@@ -3961,6 +3981,8 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
     case SDL_WINDOWEVENT:
         if (e->window.windowID != win_id)
             break;
+        if (e->window.event == SDL_WINDOWEVENT_CLOSE)
+            return close_main_window(a);
         ph_window_chrome_event(a->win, e);
         if (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             ph_window_keep_aspect(a->win);
@@ -4413,6 +4435,8 @@ static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *rec
         if (queue_pc_file_for_phone(a, path, id))
             queued++;
     }
+    if (queued)
+        PH_LOGI("Explorer: queued %zu of %zu selected files", queued, total);
     if (!queued)
         return PH_EXPLORER_SEND_REJECTED;
     return queued == total ? PH_EXPLORER_SEND_ACCEPTED : PH_EXPLORER_SEND_PARTIAL;
@@ -4787,10 +4811,7 @@ static void apply_window_action(app *a, bool *running)
     } else if (action == PH_WORKSPACE_SEND_FILES) {
         ph_place_pick_files(queue_selected_file, a);
     } else if (action == PH_WORKSPACE_HIDE) {
-        if (a->tray && ph_workspace_tray(ph_window_workspace(a->win)))
-            SDL_HideWindow(native);
-        else
-            *running = false;
+        *running = close_main_window(a) && *running;
     } else if (action == PH_WORKSPACE_VOLUME_UP || action == PH_WORKSPACE_VOLUME_DOWN) {
         if (a->audio)
             ph_audio_adjust_volume_db(a->audio, action == PH_WORKSPACE_VOLUME_UP ? 3.0f : -3.0f);

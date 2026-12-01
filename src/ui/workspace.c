@@ -2365,14 +2365,6 @@ static int general_settings(ph_workspace *u, int x, int y, int width, bool inlin
                    UI_SIGN_IN, u->launch_at_sign_in || u->launch_managed)
     };
     rows[1].enabled = !u->launch_managed;
-    if (width >= 1040) {
-        int gap = 24, application_width = 360;
-        int appearance_width = width - application_width - gap;
-        int left = appearance_settings(u, x, y, appearance_width, inline_settings);
-        int right = setting_group(u, x + appearance_width + gap, y, application_width,
-                                  "APPLICATION", rows, SDL_arraysize(rows));
-        return SDL_max(left, right);
-    }
     y = appearance_settings(u, x, y, width, inline_settings);
     return setting_group(u, x, y, width, "APPLICATION", rows, SDL_arraysize(rows));
 }
@@ -2798,7 +2790,7 @@ static void settings(ph_workspace *u)
     int pad = narrow ? 16 : inline_settings ? 23 : 44;
     int section = SDL_clamp(u->section, 0, PH_SETTINGS_COUNT - 1);
     int available = b.w - nav - 2 * pad;
-    int width = SDL_min(available, section == 0 && !inline_settings ? 1140 : 860);
+    int width = SDL_min(available, 860);
     int x = b.x + nav + pad + (available - width) / 2;
     int top = b.y + 47, bottom = b.y + b.h - (inline_settings ? 34 : 0);
     rect(u, (SDL_Rect){b.x, b.y, b.w, 47}, u->surface);

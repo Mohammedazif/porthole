@@ -624,7 +624,6 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     click_role(w, "Light");
     CHECK(!ph_workspace_dark(workspace));
     close_workspace_view(w);
-    check_titlebar_wordmark(native, false);
     screenshot(w, dir, "connect");
     const int sizes[][2] = {{1024, 680}, {460, 740}};
     const char *sizes_names[] = {"connect-1024", "connect-compact"};
@@ -738,7 +737,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     ph_setup_open(&setup, true);
     ph_window_set_setup(w, &setup);
     screenshot(w, dir, "setup-from-settings");
-    CHECK(ph_window_setup_click(w, 1255, PH_WINDOW_BAR_PX + 24) == PH_SETUP_ACTION_CLOSE);
+    CHECK(ph_window_setup_click(w, 1255, 24) == PH_SETUP_ACTION_CLOSE);
     ph_setup_close(&setup);
     ph_window_set_setup(w, &setup);
     CHECK(ph_window_help_visible(w) && ph_workspace_current_section(workspace) == 2);
@@ -802,7 +801,6 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     }
     click_role(w, "Dark");
     CHECK(ph_workspace_dark(workspace));
-    check_titlebar_wordmark(native, true);
     capture_settings_pages(w, dir, "dark-");
     SDL_SetWindowSize(native, 460, 480);
     ph_window_redraw(w);
@@ -1042,10 +1040,20 @@ int main(int argc, char **argv)
     ph_window_set_pc_name(w, "Porthole Windows");
     ph_window_set_share_available(w, true);
     ph_window_redraw(w);
-    check_caption_hover_reset(w, native);
-    if (!native_review && !test_accessibility)
+    if (!native_review && !test_accessibility) {
+        check_caption_hover_reset(w, native);
         check_titlebar_wordmark(native, false);
+    }
 #ifdef _WIN32
+    if (native_review || test_accessibility) {
+        SDL_SysWMinfo info;
+        SDL_VERSION(&info.version);
+        CHECK(SDL_GetWindowWMInfo(native, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
+        LONG_PTR style = GetWindowLongPtrW(info.info.win.window, GWL_STYLE);
+        const LONG_PTR caption = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        CHECK((style & caption) == caption);
+        CHECK(!strcmp(SDL_GetWindowTitle(native), PORTHOLE_NAME));
+    }
     if (native_review) {
         windows_visual_review(w, native, dir);
         ph_thumbs_stop(); /* as the app does: no picture is made while the process exits */

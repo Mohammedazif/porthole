@@ -135,6 +135,7 @@ bool ph_explorer_publish(const ph_session_state *sessions)
             return false;
         swprintf(icon, ARRAYSIZE(icon), L"\"%ls\",0", exe);
         bool ok = set_text(menu, L"MUIVerb", L"Porthole") && set_text(menu, L"Icon", icon) &&
+                  set_text(menu, PH_EXPLORER_SUBMENU, PH_EXPLORER_VERB L"\\" PH_EXPLORER_SUBMENU) &&
                   set_text(menu, PH_EXPLORER_APP_PATH, exe) &&
                   create_key(menu, PH_EXPLORER_RECIPIENTS, &verbs);
         if (ok) {

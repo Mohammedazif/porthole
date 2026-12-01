@@ -4,8 +4,10 @@
 #include <windows.h>
 
 /* The app publishes only device names and opaque pairing IDs for the shell. */
-#define PH_EXPLORER_KEY L"Software\\Classes\\*\\shell\\Porthole"
-#define PH_EXPLORER_RECIPIENTS L"ExtendedSubCommandsKey\\shell"
+#define PH_EXPLORER_VERB L"*\\shell\\Porthole"
+#define PH_EXPLORER_KEY L"Software\\Classes\\" PH_EXPLORER_VERB
+#define PH_EXPLORER_SUBMENU L"ExtendedSubCommandsKey"
+#define PH_EXPLORER_RECIPIENTS PH_EXPLORER_SUBMENU L"\\shell"
 #define PH_EXPLORER_RECIPIENT_ID L"PortholeRecipient"
 #define PH_EXPLORER_APP_PATH L"PortholeAppPath"
 #define PH_EXPLORER_SWITCH L"--explorer-send"

@@ -664,7 +664,14 @@ bool ph_place_open(const char *path)
     for (wchar_t *c = wide; *c; c++)
         if (*c == L'/')
             *c = L'\\';
-    bool ok = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) > 32;
+    SHELLEXECUTEINFOW open = {.cbSize = sizeof open, .fMask = SEE_MASK_FLAG_NO_UI,
+                              .lpVerb = L"open", .lpFile = wide, .nShow = SW_SHOWNORMAL};
+    bool ok = ShellExecuteExW(&open);
+    if (!ok && (GetLastError() == ERROR_NO_ASSOCIATION || (INT_PTR)open.hInstApp == SE_ERR_NOASSOC)) {
+        OPENASINFO choose = {.pcszFile = wide, .oaifInFlags = OAIF_EXEC};
+        HRESULT result = SHOpenWithDialog(NULL, &choose);
+        ok = SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
     free(wide);
     return ok;
 #else
