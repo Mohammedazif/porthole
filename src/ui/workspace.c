@@ -70,6 +70,15 @@ struct ph_workspace {
     ph_workspace_live live;
     ui_hit hits[PH_WORKSPACE_MAX_CONTROLS];
     ui_hit pressed, focused;
+    struct {
+        SDL_Rect box;
+        char text[320];
+    } tooltips[64];
+    int tooltips_n;
+    char hovered_tip[320];
+    SDL_Point tip_anchor;
+    Uint64 tip_since;
+    bool tip_visible;
     int hits_n, section, filter, scroll, theme, confirm;
     uint64_t confirm_id; /* the history record a question is about */
     int press_x, press_y; /* where the left button went down */
@@ -149,6 +158,23 @@ static int text(ph_workspace *u, const char *s, int x, int y, int width, int siz
     return ph_text_draw(u->renderer, s, x, y, width,
                         PH_TEXT(size, bold ? PH_FONT_MEDIUM : PH_FONT_REGULAR), c);
 }
+
+static void tooltip(ph_workspace *u, SDL_Rect box, const char *label)
+{
+    if (u->tooltips_n >= (int)SDL_arraysize(u->tooltips) ||
+        !SDL_IntersectRect(&box, &u->rect, &box))
+        return;
+    if (SDL_RenderIsClipEnabled(u->renderer)) {
+        SDL_Rect clip;
+        SDL_RenderGetClipRect(u->renderer, &clip);
+        if (!SDL_IntersectRect(&box, &clip, &box))
+            return;
+    }
+    int i = u->tooltips_n++;
+    u->tooltips[i].box = box;
+    snprintf(u->tooltips[i].text, sizeof u->tooltips[i].text, "%s", label);
+}
+
 static void fitted_text(ph_workspace *u, const char *s, int x, int y, int width, int font,
                         SDL_Color c)
 {
@@ -171,8 +197,10 @@ static void fitted_text(ph_workspace *u, const char *s, int x, int y, int width,
         truncated = true;
         buf[n] = 0;
     }
-    if (truncated)
+    if (truncated) {
         strcat(buf, "…");
+        tooltip(u, (SDL_Rect){x, y, width, ph_text_line_height(font)}, s);
+    }
     ph_text_draw(u->renderer, buf, x, y, width, font, c);
 }
 static void fitted_label(ph_workspace *u, const char *s, int x, int y, int width, int size,
@@ -703,9 +731,8 @@ static bool file_matches(const ph_workspace *u, const ph_file_entry *f, time_t c
            (contains(f->name, u->search) || contains(f->path, u->search));
 }
 
-static int history_row_count(const ph_workspace *u, int limit)
+static int history_row_count(const ph_workspace *u, int limit, time_t cutoff)
 {
-    time_t cutoff = history_cutoff(u);
     int count = 0;
     for (size_t i = 0; i < ph_history_file_count(u->history) && count < limit; i++)
         if (file_matches(u, ph_history_file(u->history, i), cutoff))
@@ -1123,7 +1150,7 @@ static void history_page(ph_workspace *u)
                  (SDL_Rect){date.x + date.w - 22, date.y + 11, 14, 14}, u->muted);
     int detail = u->selected && u->rect.w >= 850 ? 360 : 0;
     int remaining = b.h - 184;
-    int matches = history_row_count(u, SDL_max(1, remaining / 66));
+    int matches = history_row_count(u, SDL_max(1, remaining / 66), history_cutoff(u));
     int list_height = SDL_min(remaining, matches ? 64 + matches * 66 : 157);
     SDL_Rect list = {b.x, b.y + 160, b.w - detail - (detail ? 20 : 0), list_height};
     if (!u->selected || detail) {
@@ -1199,37 +1226,22 @@ static void draw_clipboard_thumbnail(ph_workspace *u, const ph_clip_entry *item,
             SDL_QueryTexture(u->previews[slot].texture, NULL, NULL,
                              &u->previews[slot].width, &u->previews[slot].height);
     }
-    rounded(u, box, 7, u->selected_bg);
-    SDL_Texture *texture = u->previews[slot].texture;
-    int width = u->previews[slot].width, height = u->previews[slot].height;
-    if (texture && width > 0 && height > 0) {
-        int side = SDL_min(box.w, box.h) - 6;
-        int longest = SDL_max(width, height);
-        width = SDL_max(1, width * side / longest);
-        height = SDL_max(1, height * side / longest);
-        SDL_Rect dest = {box.x + (box.w - width) / 2, box.y + (box.h - height) / 2,
-                         width, height};
-        SDL_RenderCopy(u->renderer, texture, NULL, &dest);
-    } else {
+    file_picture preview = {.texture = u->previews[slot].texture,
+                            .width = u->previews[slot].width, .height = u->previews[slot].height};
+    rounded(u, box, 6, u->border);
+    if (!draw_picture(u, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2}, &preview, true)) {
+        rounded(u, box, 6, u->selected_bg);
         ph_icon_draw(u->renderer, PH_ICON_FILE,
                      (SDL_Rect){box.x + (box.w - 21) / 2, box.y + (box.h - 21) / 2, 21, 21},
                      u->muted);
     }
 }
 
-/* A photo gets a picture big enough to see; text keeps its short row. */
-#define CLIP_PHOTO_SIDE 132
-
-static int clip_row_height(const ph_clip_entry *item, bool stacked)
-{
-    int base = stacked ? 94 : 66;
-    return item->kind == 'P' ? SDL_max(base, CLIP_PHOTO_SIDE + 24) + (stacked ? 34 : 0) : base;
-}
-
 static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *item,
                           bool stacked, bool send)
 {
-    enum { COPY_W = 65, SEND_W = 106, DELETE_W = 55, GAP = 8 };
+    enum { COPY_W = 64, DELETE_W = 55, GAP = 8 };
+    int send_width = SDL_clamp(row.w - COPY_W - DELETE_W - 2 * GAP - 10, 60, 106);
     bool checked = clip_checked(u, item->id);
     if (checked)
         rounded(u, row, 6, u->selected_bg);
@@ -1241,20 +1253,16 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
     else
         rounded(u, (SDL_Rect){check.x + 1, check.y + 1, 14, 14}, 3, u->surface);
 
-    SDL_Rect tile = {row.x + 28, row.y + 12, 40, 40};
+    SDL_Rect tile = {row.x + 28, row.y + 10, 44, 44};
     if (item->kind == 'P') {
-        /* Big enough to see; click to open it full size, or drag it to any
-         * folder or app to save it there. */
-        tile = (SDL_Rect){row.x + 28, row.y + 12, CLIP_PHOTO_SIDE, CLIP_PHOTO_SIDE};
         draw_clipboard_thumbnail(u, item, tile);
-        hit(u, tile, UI_CLIP_PHOTO, item->id, "Open the photo, or drag it to a folder or app");
     } else {
         rounded(u, tile, 7, u->selected_bg);
         ph_icon_draw(u->renderer, PH_ICON_CLIPBOARD,
-                     (SDL_Rect){tile.x + 10, tile.y + 10, 20, 20}, u->muted);
+                     (SDL_Rect){tile.x + 12, tile.y + 12, 20, 20}, u->muted);
     }
     int right = row.x + row.w - 4;
-    int actions = right - COPY_W - SEND_W - DELETE_W - 2 * GAP;
+    int actions = right - COPY_W - send_width - DELETE_W - 2 * GAP;
     int label_x = tile.x + tile.w + 12;
     int label_right = stacked ? right : actions - 12;
     int label_width = label_right - label_x;
@@ -1269,13 +1277,18 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
     fitted_label(u, details, label_x, row.y + 35, label_width, 11, false, u->muted);
     hit(u, (SDL_Rect){row.x, row.y, label_right - row.x, 58}, UI_CLIP_CHECK, item->id,
         checked ? "Deselect clipboard item" : "Select clipboard item");
+    if (item->kind == 'P')
+        hit(u, tile, UI_CLIP_PHOTO, item->id, "Open the photo, or drag it to a folder or app");
 
-    int y = row.y + (stacked ? (item->kind == 'P' ? CLIP_PHOTO_SIDE + 20 : 57) : 18);
+    int y = row.y + (stacked ? 57 : 18);
     if (stacked)
         actions = row.x + 3;
     action_button(u, (SDL_Rect){actions, y, COPY_W, 28}, "Copy", PH_WORKSPACE_CLIP_COPY,
                   item->id, false, true, true, PH_ICON_COPY);
-    button(u, (SDL_Rect){actions + COPY_W + GAP, y, SEND_W, 28}, "Send to iPhone",
+    SDL_Rect send_box = {actions + COPY_W + GAP, y, send_width, 28};
+    if (send_width < 102)
+        tooltip(u, send_box, "Send to iPhone");
+    button(u, send_box, send_width < 102 ? "Send" : "Send to iPhone",
            PH_WORKSPACE_CLIP_SEND, item->id, false, send);
     button(u, (SDL_Rect){right - DELETE_W, y, DELETE_W, 28}, "Delete", UI_CLIP_REMOVE,
            item->id, false, true);
@@ -1288,7 +1301,8 @@ static void clipboard_page(ph_workspace *u)
     bool panel = u->live.mirroring && !u->live.modal;
     SDL_Rect b = history_header(u, "Clipboard history", subtitle, panel);
     bool ready = clipboard_ready(u);
-    int status_y = b.y + (panel ? 67 : 112);
+    bool compact = b.w < 480 || b.h < 460;
+    int status_y = b.y + (panel ? 67 : compact ? 94 : 112);
     status_dot(u, b.x, status_y + 6, ready);
     fitted_label(u, clipboard_status(u, false), b.x + 13, status_y, b.w - 13, 12, false,
                  ready ? u->positive : u->muted);
@@ -1306,13 +1320,10 @@ static void clipboard_page(ph_workspace *u)
     bool stacked = b.w < 550;
     bool split_toolbar = total && b.w < 468;
     int toolbar_height = split_toolbar ? 78 : 44;
-    int offset = panel ? 98 : 160;
+    int offset = panel ? 98 : compact ? 125 : 148;
     int available = SDL_max(0, b.h - offset - 18);
-    int content = 0;
-    for (size_t i = 0; i < total; i++)
-        content += clip_row_height(ph_history_clip(u->history, i), stacked);
-    if (!total)
-        content = 93;
+    int row_height = stacked ? 94 : 66;
+    int content = total ? (int)total * row_height : 93;
     SDL_Rect list = {b.x, b.y + offset, b.w, SDL_min(available, 20 + toolbar_height + content)};
     if (list.h <= toolbar_height + 10)
         return;
@@ -1324,7 +1335,7 @@ static void clipboard_page(ph_workspace *u)
         snprintf(count, sizeof count, "%zu of %zu selected", kept, total);
     else
         snprintf(count, sizeof count, "%zu %s", total, total == 1 ? "item" : "items");
-    int select_width = 87;
+    int select_width = rows.w < 212 ? 79 : 87;
     int count_width = ph_text_width(count, PH_TEXT(12, PH_FONT_MEDIUM));
     text(u, count, rows.x, y + 8, count_width + 2, 12, true, u->ink);
     button(u, (SDL_Rect){right - 92, y, 92, 30}, "Clear history", UI_CLEAR, 0, false, total > 0);
@@ -1333,8 +1344,9 @@ static void clipboard_page(ph_workspace *u)
         int select_y = split_toolbar ? y + 34 : y;
         button(u, (SDL_Rect){select_x, select_y, select_width, 30},
                kept == total ? "Deselect all" : "Select all", UI_CLIP_CHECK, 0, false, true);
-        button(u, (SDL_Rect){right - (split_toolbar ? 115 : 213), select_y, 115, 30},
-               "Delete selected", UI_CLIP_DELETE, 0, false, kept > 0);
+        int delete_width = rows.w < 212 ? 96 : 115;
+        SDL_Rect remove = {right - (split_toolbar ? delete_width : 213), select_y, delete_width, 30};
+        button(u, remove, "Delete selected", UI_CLIP_DELETE, 0, false, kept > 0);
     }
     line(u, rows.x, y + toolbar_height - 10, rows.w);
     rows.y += toolbar_height;
@@ -1348,7 +1360,6 @@ static void clipboard_page(ph_workspace *u)
     SDL_RenderSetClipRect(u->renderer, &rows);
     int row_y = rows.y - u->scroll;
     for (size_t i = 0; i < total; i++) {
-        int row_height = clip_row_height(ph_history_clip(u->history, i), stacked);
         if (row_y + row_height <= rows.y) {
             row_y += row_height;
             continue;
@@ -1420,7 +1431,7 @@ static const char *history_button_label(const ph_workspace *u, char label[32])
     return label;
 }
 
-static void files_panel(ph_workspace *u)
+static int files_panel(ph_workspace *u, bool show_history)
 {
     SDL_Rect b = u->rect;
     int inset = b.h < 220 ? 4 : 12;
@@ -1442,9 +1453,13 @@ static void files_panel(ph_workspace *u)
            false, true);
     y += 44;
     width = b.w - 24;
+    if (u->view == PH_WORKSPACE_HOME && !u->live.connected)
+        y = text(u, "Files will send when you open Porthole on your iPhone.",
+                 x, y, width, 12, false, u->muted) + 12;
     y = transfer_progress(u, x, y, width);
-    if (b.y + b.h > y + 90)
+    if (show_history && b.y + b.h > y + 90)
         draw_file_rows(u, (SDL_Rect){x, y, width, b.y + b.h - y - 12}, false);
+    return y + 12;
 }
 
 static void pairing_actions(ph_workspace *u, int x, int y, int width)
@@ -1582,8 +1597,6 @@ static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious
         line(u, u->rect.x, footer - 4, u->rect.w);
     action_button(u, (SDL_Rect){x, footer, 158, 34}, "Certificate fingerprint", UI_FINGERPRINT,
                   0, false, true, false, -1);
-    action_button(u, (SDL_Rect){x + width - 272, footer, 148, 34}, "Connection options",
-                  UI_SECTION + PH_SETTINGS_DEVICES, 0, false, true, false, PH_ICON_SLIDERS);
     action_button(u, (SDL_Rect){x + width - 110, footer, 110, 34}, "Settings",
                   PH_WORKSPACE_SETTINGS_OPEN, 0, false, true, !spacious,
                   spacious ? -1 : PH_ICON_GEAR);
@@ -1593,7 +1606,6 @@ static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious
 static void paired_features(ph_workspace *u, SDL_Rect box)
 {
     const char *names[] = {"Screen sharing", "Mouse and keyboard", "Clipboard sync"};
-    const char *compact_names[] = {"Screen", "Controls", "Clipboard"};
     const char *states[] = {u->live.mirroring ? "Active"
                               : !u->live.connected ? "Disconnected"
                               : u->live.share_checked && !u->live.share_available ? "Unavailable"
@@ -1603,28 +1615,36 @@ static void paired_features(ph_workspace *u, SDL_Rect box)
     const bool active[] = {u->live.mirroring, u->live.controls && !u->live.paused,
                            clipboard_ready(u)};
     const ph_control_icon icons[] = {PH_ICON_PHONE, PH_ICON_MOUSE, PH_ICON_CLIPBOARD};
+    bool stacked = box.w < 520;
     card(u, box);
     for (int i = 0; i < 3; i++) {
-        int x = box.x + i * box.w / 3, w = box.x + (i + 1) * box.w / 3 - x;
-        int right = x + w - (box.w < 450 ? 9 : 18);
-        const char *label = box.w < 450 ? compact_names[i] : names[i];
+        SDL_Rect row = stacked ? (SDL_Rect){box.x, box.y + i * box.h / 3, box.w, box.h / 3}
+                               : (SDL_Rect){box.x + i * box.w / 3, box.y,
+                                            (i + 1) * box.w / 3 - i * box.w / 3, box.h};
+        int right = row.x + row.w - (stacked ? 12 : 15);
+        const char *label = names[i];
         int label_width = ph_text_width(label, PH_TEXT(12, PH_FONT_MEDIUM));
         int state_width = ph_text_width(states[i], PH_TEXT(11, PH_FONT_REGULAR));
-        bool inline_state = label_width + state_width + 87 < w;
-        int left = x + (box.w < 450 ? 10 : 16), title_y = box.y + (inline_state ? 16 : 8);
-        if (i)
-            rect(u, (SDL_Rect){x, box.y + 1, 1, box.h - 2}, u->border);
+        bool inline_state = stacked || label_width + state_width + 81 < row.w;
+        int left = row.x + (stacked ? 12 : 14);
+        int title_y = row.y + (inline_state ? (row.h - 18) / 2 : 8);
+        if (i) {
+            if (stacked)
+                line(u, row.x + 1, row.y, row.w - 2);
+            else
+                rect(u, (SDL_Rect){row.x, row.y + 1, 1, row.h - 2}, u->border);
+        }
         ph_icon_draw(u->renderer, icons[i], (SDL_Rect){left, title_y - 1, 17, 17}, u->muted);
-        fitted_label(u, label, left + 23, title_y, right - left - 23, 12, true, u->ink);
-        int state_x = inline_state ? right - 19 - state_width : left + 23;
-        int state_y = box.y + (inline_state ? 17 : 30);
-        status_dot(u, state_x - 10, state_y + 5, active[i]);
-        fitted_label(u, states[i], state_x, state_y, right - state_x, 11, false,
+        int state_x = inline_state ? right - 17 - state_width : left + 23;
+        int label_right = inline_state ? state_x - 16 : right - 12;
+        fitted_label(u, label, left + 23, title_y, label_right - left - 23, 12, true, u->ink);
+        int state_y = inline_state ? title_y + 1 : row.y + 30;
+        status_dot(u, state_x - 9, state_y + 5, active[i]);
+        fitted_label(u, states[i], state_x, state_y, right - state_x - 12, 11, false,
                      active[i] ? u->positive : u->muted);
-        if (box.w >= 450)
-            ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
-                         (SDL_Rect){right - 8, box.y + 19, 11, 11}, u->muted);
-        hit(u, (SDL_Rect){x, box.y, w, box.h},
+        ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
+                     (SDL_Rect){right - 8, row.y + (row.h - 11) / 2, 11, 11}, u->muted);
+        hit(u, row,
             i == 2 ? PH_WORKSPACE_CLIPBOARD_OPEN : UI_SECTION + (i == 0 ? 1 : 2), 0, names[i]);
     }
 }
@@ -1682,7 +1702,8 @@ static const char *pairing_recovery(const ph_workspace *u)
 static void home(ph_workspace *u)
 {
     SDL_Rect b = u->rect;
-    int pad = b.w < 600 ? 20 : 44, x = b.x + pad, width = b.w - 2 * pad, y = b.y + 30;
+    int pad = b.w < 400 ? 16 : b.w < 600 ? 20 : 44;
+    int x = b.x + pad, width = b.w - 2 * pad, y = b.y + (b.h < 500 && u->live.paired ? 17 : 30);
     if (!u->live.paired && !u->live.address[0] && u->live.share_checked) {
         y = text(u, "Connect your iPhone", x, y, width, 30, true, u->ink) + 18;
         int paragraph = SDL_min(width - 32, 525);
@@ -1778,10 +1799,22 @@ static void home(ph_workspace *u)
         u->scroll_limit = SDL_max(0, end + 16 + u->scroll - b.y - b.h);
         return;
     }
+    width = SDL_min(width, 1200);
+    x = b.x + (b.w - width) / 2;
+    bool compact = width < 520;
+    const int settings_width = 110;
+    bool stacked_header = width < 350;
+    int head_height = stacked_header ? 106 : 78;
+    int feature_height = compact ? 117 : 52;
+    int transfer_room = b.y + b.h - y - head_height - feature_height - 18;
+    bool compact_transfers = compact || transfer_room < 335;
+    bool scroll_home = compact_transfers && transfer_room < (u->live.connected ? 195 : 235);
+    if (scroll_home)
+        y -= u->scroll;
     card(u, (SDL_Rect){x, y, 48, 58});
     ph_icon_draw(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 8, y + 13, 32, 32}, u->ink);
     fitted_label(u, u->live.phone[0] ? u->live.phone : "iPhone", x + 66, y,
-                 width - (width < 550 ? 76 : 348), 28, true, u->ink);
+                 width - 76 - (stacked_header ? 0 : settings_width), 28, true, u->ink);
     status_dot(u, x + 66, y + 44, u->live.connected);
     const char *status = u->live.connected ? "Connected"
                          : u->live.waiting_for_phone ? "Waiting for iPhone" : "Disconnected";
@@ -1789,34 +1822,24 @@ static void home(ph_workspace *u)
          u->live.connected ? u->positive : u->muted);
     if (u->live.connected)
         text(u, "Wi-Fi", x + 154, y + 38, 55, 12, false, u->muted);
-    int button_y = y + (width < 550 ? 65 : 10);
-    action_button(u, (SDL_Rect){x + width - 272, button_y, 148, 34}, "Connection options",
-                  UI_SECTION + PH_SETTINGS_DEVICES, 0, false, true, false, PH_ICON_SLIDERS);
-    action_button(u, (SDL_Rect){x + width - 110, button_y, 110, 34}, "Settings",
+    SDL_Rect settings = {stacked_header ? x : x + width - settings_width,
+                         y + (stacked_header ? 62 : 10), settings_width, 34};
+    action_button(u, settings, "Settings",
                   PH_WORKSPACE_SETTINGS_OPEN, 0, false, true, true, PH_ICON_GEAR);
-    y += width < 550 ? 115 : 78;
-    paired_features(u, (SDL_Rect){x, y, width, 52});
-    y += 74;
-    if (!u->live.connected) {
-        y = text(u, "Files you choose will send when you open Porthole on your iPhone.",
-                 x, y, width, 14, false, u->muted) + 18;
-        char history_name[32];
-        button(u, (SDL_Rect){x, y, 110, 34}, "Send files", PH_WORKSPACE_SEND_FILES, 0, true, true);
-        button(u, (SDL_Rect){x + 118, y, 130, 34}, history_button_label(u, history_name), UI_HISTORY, 0,
-               false, true);
-        if (b.y + b.h - y >= 96)
-            transfer_progress(u, x, y + 51, width);
-        return;
-    }
-    if (width < 450 || b.y + b.h - y < 335) {
+    y += head_height;
+    paired_features(u, (SDL_Rect){x, y, width, feature_height});
+    y += feature_height + 18;
+    if (compact_transfers) {
         SDL_Rect region = u->rect;
-        u->rect = (SDL_Rect){x, y, width, b.y + b.h - y};
-        files_panel(u);
+        u->rect = (SDL_Rect){x, y, width, SDL_max(110, b.y + b.h - y)};
+        int end = files_panel(u, !scroll_home);
         u->rect = region;
+        if (scroll_home)
+            u->scroll_limit = SDL_max(0, end + u->scroll - b.y - b.h);
         return;
     }
     int available = b.y + b.h - y - 22;
-    int rows = (int)SDL_min(ph_history_file_count(u->history), 4);
+    int rows = history_row_count(u, SDL_max(1, available / 66), 0);
     int needed = 58 + 113 + 44 + SDL_max(rows, 1) * 66 + 55;
     if (u->live.active_file[0])
         needed += 38;
@@ -1845,7 +1868,9 @@ static void home(ph_workspace *u)
                  (SDL_Rect){x + 39, y + (drop_height - 34) / 2, 34, 34}, u->ink);
     text(u, "Send to iPhone", x + 90, y + drop_height / 2 - 22, width - 244,
          15, true, u->ink);
-    text(u, "Drop files here or browse for files.", x + 90, y + drop_height / 2 + 2,
+    const char *send_hint = u->live.connected ? "Drop files here or browse for files."
+                                            : "Files will send when you open Porthole on your iPhone.";
+    text(u, send_hint, x + 90, y + drop_height / 2 + 2,
          width - 244, 11, false, u->muted);
     button(u, (SDL_Rect){x + width - 133, y + (drop_height - 36) / 2, 96, 36}, "Send files",
            PH_WORKSPACE_SEND_FILES, 0, true, true);
@@ -2326,7 +2351,6 @@ static int device_row(ph_workspace *u, int x, int y, int width, int index)
 }
 static int general_settings(ph_workspace *u, int x, int y, int width, bool inline_settings)
 {
-    y = appearance_settings(u, x, y, width, inline_settings);
     setting_row rows[] = {
         toggle_row("Keep Porthole available in the system tray",
 #ifdef _WIN32
@@ -2341,6 +2365,15 @@ static int general_settings(ph_workspace *u, int x, int y, int width, bool inlin
                    UI_SIGN_IN, u->launch_at_sign_in || u->launch_managed)
     };
     rows[1].enabled = !u->launch_managed;
+    if (width >= 1040) {
+        int gap = 24, application_width = 360;
+        int appearance_width = width - application_width - gap;
+        int left = appearance_settings(u, x, y, appearance_width, inline_settings);
+        int right = setting_group(u, x + appearance_width + gap, y, application_width,
+                                  "APPLICATION", rows, SDL_arraysize(rows));
+        return SDL_max(left, right);
+    }
+    y = appearance_settings(u, x, y, width, inline_settings);
     return setting_group(u, x, y, width, "APPLICATION", rows, SDL_arraysize(rows));
 }
 
@@ -2763,8 +2796,10 @@ static void settings(ph_workspace *u)
     bool narrow = b.w < (inline_settings ? 510 : 600) || b.h < (inline_settings ? 320 : 286);
     int nav = narrow ? 0 : inline_settings ? 180 : 224;
     int pad = narrow ? 16 : inline_settings ? 23 : 44;
-    int width = SDL_min(b.w - nav - 2 * pad, 860);
-    int x = b.x + nav + pad;
+    int section = SDL_clamp(u->section, 0, PH_SETTINGS_COUNT - 1);
+    int available = b.w - nav - 2 * pad;
+    int width = SDL_min(available, section == 0 && !inline_settings ? 1140 : 860);
+    int x = b.x + nav + pad + (available - width) / 2;
     int top = b.y + 47, bottom = b.y + b.h - (inline_settings ? 34 : 0);
     rect(u, (SDL_Rect){b.x, b.y, b.w, 47}, u->surface);
     line(u, b.x, top - 1, b.w);
@@ -2794,7 +2829,6 @@ static void settings(ph_workspace *u)
                                    "Guides for connecting, sharing, and controlling your iPhone.",
                                    "What works now, and the next step for anything that doesn’t",
                                    NULL, "Version and license"};
-        int section = SDL_clamp(u->section, 0, PH_SETTINGS_COUNT - 1);
         y = settings_heading(u, x, y, width, inline_settings, titles[section], subtitles[section]);
         switch (section) {
         case 0: y = general_settings(u, x, y, width, inline_settings); break;
@@ -2943,14 +2977,14 @@ static void draw_page(ph_workspace *u)
     SDL_Rect b = u->rect;
     ph_workspace_view view = u->view;
     u->hits_n = 0;
+    u->tooltips_n = 0;
     u->scroll_limit = 0;
     u->detail_scroll_limit = 0;
     u->detail_scroll_box = (SDL_Rect){0};
     SDL_RenderSetClipRect(u->renderer, NULL);
     rect(u, b, view == PH_WORKSPACE_FILES ? u->surface : u->background);
     if (view == PH_WORKSPACE_HOME) {
-        if (!u->live.paired)
-            SDL_RenderSetClipRect(u->renderer, &b);
+        SDL_RenderSetClipRect(u->renderer, &b);
         home(u);
         SDL_RenderSetClipRect(u->renderer, NULL);
     } else if (view == PH_WORKSPACE_SETTINGS)
@@ -2958,7 +2992,7 @@ static void draw_page(ph_workspace *u)
     else if (view == PH_WORKSPACE_HISTORY)
         history_page(u);
     else if (view == PH_WORKSPACE_FILES)
-        files_panel(u);
+        files_panel(u, true);
     else
         clipboard_page(u);
 }
@@ -2969,6 +3003,8 @@ void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_w
     if (!u || b.w < 1 || b.h < 1)
         return;
     if (view != u->view) {
+        u->tip_visible = false;
+        u->hovered_tip[0] = 0;
         u->revision++;
         u->scroll = 0;
         u->date_menu = false;
@@ -3008,6 +3044,42 @@ void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_w
         if (box.w > 2 && box.h > 2)
             SDL_RenderDrawRect(u->renderer, &(SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2});
     }
+    if (u->tip_visible && !u->confirm && b.w >= 60) {
+        int font = PH_TEXT(12, PH_FONT_REGULAR);
+        int width = SDL_min(b.w - 16, SDL_min(380, ph_text_width(u->hovered_tip, font) + 20));
+        int height = ph_text_height(u->hovered_tip, width - 20, font) + 14;
+        int x = SDL_clamp(u->tip_anchor.x, b.x + 8, b.x + b.w - width - 8);
+        int y = u->tip_anchor.y + 18;
+        if (y + height > b.y + b.h - 6)
+            y = u->tip_anchor.y - height - 8;
+        y = SDL_max(y, b.y + 6);
+        SDL_Rect box = {x, y, width, height};
+        SDL_RenderSetClipRect(u->renderer, &b);
+        card(u, box);
+        ph_text_draw(u->renderer, u->hovered_tip, x + 10, y + 7, width - 20, font, u->ink);
+        SDL_RenderSetClipRect(u->renderer, NULL);
+    }
+}
+
+bool ph_workspace_hover(ph_workspace *u, int x, int y, Uint64 now)
+{
+    if (!u)
+        return false;
+    const char *label = "";
+    SDL_Point point = {x, y};
+    for (int i = u->tooltips_n - 1; !u->confirm && i >= 0; i--)
+        if (SDL_PointInRect(&point, &u->tooltips[i].box)) {
+            label = u->tooltips[i].text;
+            break;
+        }
+    bool visible = u->tip_visible;
+    if (strcmp(u->hovered_tip, label)) {
+        snprintf(u->hovered_tip, sizeof u->hovered_tip, "%s", label);
+        u->tip_anchor = point;
+        u->tip_since = now;
+    }
+    u->tip_visible = label[0] && now - u->tip_since >= 550;
+    return u->tip_visible != visible;
 }
 
 static void edit_start(ph_workspace *u, const char *value, bool replace)

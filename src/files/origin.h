@@ -22,7 +22,13 @@ typedef enum ph_origin_result {
     PH_ORIGIN_FILE,
     PH_ORIGIN_MISS,
     PH_ORIGIN_PHOTO_ACCESS_REQUIRED,
-    PH_ORIGIN_PHOTO_LIBRARY_PREPARING
+    PH_ORIGIN_PHOTO_LIBRARY_PREPARING,
+    PH_ORIGIN_VIDEO_LIBRARY_PREPARING,
+    PH_ORIGIN_VIDEO_PREVIEW_UNAVAILABLE,
+    PH_ORIGIN_PHOTO_MATCH_TIMEOUT,
+    PH_ORIGIN_PHOTO_LIBRARY_UPDATED,
+    PH_ORIGIN_ORIGINAL_UNAVAILABLE,
+    PH_ORIGIN_TRANSFER_FAILED
 } ph_origin_result;
 
 typedef enum ph_origin_start_status {
@@ -42,6 +48,14 @@ bool ph_origin_renew(ph_origin *origin, char *hint, size_t hint_len);
 bool ph_origin_refresh_address(ph_origin *origin, char *hint, size_t hint_len);
 bool ph_origin_add_phone(ph_origin *origin, char *hint, size_t hint_len);
 bool ph_origin_choose_phone(ph_origin *origin, const char *id);
+typedef enum ph_origin_phone_choice {
+    PH_ORIGIN_PHONE_UNAVAILABLE,
+    PH_ORIGIN_PHONE_SELECTED,
+    PH_ORIGIN_PHONE_CHANGED,
+    PH_ORIGIN_PHONE_BUSY
+} ph_origin_phone_choice;
+/* An Explorer send can select another saved phone only while the current one is idle. */
+ph_origin_phone_choice ph_origin_choose_phone_for_send(ph_origin *origin, const char *id, bool idle);
 bool ph_origin_rename_phone(ph_origin *origin, const char *id, const char *name);
 bool ph_origin_remove_saved_phone(ph_origin *origin, const char *id);
 bool ph_origin_selected_id(ph_origin *origin, char id[65]);
@@ -80,6 +94,7 @@ void ph_origin_forget(ph_origin *origin);
 bool ph_origin_put_file(ph_origin *origin, const char *path);
 /* NULL on success, or a message explaining why the file could not be queued. */
 const char *ph_origin_queue_file(ph_origin *origin, const char *path);
+const char *ph_origin_queue_file_for_phone(ph_origin *origin, const char *path, const char *id);
 bool ph_origin_restart_file(ph_origin *origin, const char *path);
 void ph_origin_cancel_push(ph_origin *origin);
 /* Takes a file that hasn't started yet out of the queue; false if it isn't there. */

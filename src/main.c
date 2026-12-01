@@ -16,6 +16,9 @@
 #else
 #define FEATURE_AIRPLAY "no"
 #endif
+#if defined(_WIN32) && defined(PORTHOLE_HAVE_AIRPLAY)
+#include "files/explorer_share.h"
+#endif
 
 static void print_usage(FILE *out, const char *argv0)
 {
@@ -104,6 +107,11 @@ static void keep_log_file(void)
 
 int main(int argc, char **argv)
 {
+#if defined(_WIN32) && defined(PORTHOLE_HAVE_AIRPLAY)
+    int explorer_exit_code;
+    if (ph_explorer_command_line(&explorer_exit_code))
+        return explorer_exit_code;
+#endif
 #ifdef _WIN32
     keep_log_file();
 #endif

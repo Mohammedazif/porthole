@@ -923,7 +923,21 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     snprintf(wrong_grant, sizeof wrong_grant, "%s", grant_second);
     wrong_grant[0] = wrong_grant[0] == 'a' ? 'b' : 'a';
     CHECK(!ph_origin_inbox_phone(origin, wrong_grant, owner) && !owner[0]);
-    CHECK(ph_origin_choose_phone(origin, next_id));
+    char explorer_file[1100];
+    snprintf(explorer_file, sizeof explorer_file, "%s/explorer.txt", dir);
+    write_file(explorer_file, 32);
+    CHECK(ph_origin_queue_file_for_phone(origin, explorer_file, next_id));
+    CHECK(!ph_origin_push_waiting(origin));
+    CHECK(!ph_origin_queue_file_for_phone(origin, explorer_file, first_id));
+    CHECK(ph_origin_choose_phone_for_send(origin, next_id, true) == PH_ORIGIN_PHONE_BUSY);
+    CHECK(ph_origin_selected_id(origin, owner) && !strcmp(owner, first_id));
+    CHECK(ph_origin_push_waiting(origin));
+    ph_origin_cancel_push(origin);
+    CHECK(ph_origin_take_send(origin, NULL) == PH_SEND_QUEUED);
+    CHECK(ph_origin_take_send(origin, NULL) == PH_SEND_CANCELED);
+    CHECK(ph_remove(explorer_file) == 0);
+    CHECK(ph_origin_choose_phone_for_send(origin, next_id, false) == PH_ORIGIN_PHONE_BUSY);
+    CHECK(ph_origin_choose_phone_for_send(origin, next_id, true) == PH_ORIGIN_PHONE_CHANGED);
     fd = reconnect_phone(second_key);
     close_peer(fd);
     CHECK(ph_origin_choose_phone(origin, first_id));
@@ -938,6 +952,7 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     CHECK(!strcmp(response, "REVOKED"));
     close_peer(fd);
     CHECK(!ph_origin_inbox_phone(origin, grant_second, owner));
+    CHECK(ph_origin_choose_phone_for_send(origin, next_id, true) == PH_ORIGIN_PHONE_UNAVAILABLE);
     fd = open_channel(PH_INBOX_PORT, grant_second);
     CHECK(read_peer(fd, response, 1, 0) <= 0);
     close_peer(fd);
@@ -1228,6 +1243,30 @@ int main(int argc, char **argv)
     CHECK(!strcmp(original, "RECEIVED 6c37299b-1234-43b0-acde-000000000001"));
     CHECK(ph_origin_take(o, original, sizeof original) == PH_ORIGIN_FILE &&
           ph_file_size(original) == 5);
+    const struct {
+        const char *reply;
+        ph_origin_result result;
+    } misses[] = {
+        {"MISS photo-library-preparing\n", PH_ORIGIN_PHOTO_LIBRARY_PREPARING},
+        {"MISS video-library-preparing\n", PH_ORIGIN_VIDEO_LIBRARY_PREPARING},
+        {"MISS video-unavailable\n", PH_ORIGIN_VIDEO_PREVIEW_UNAVAILABLE},
+        {"MISS photo-match-timeout\n", PH_ORIGIN_PHOTO_MATCH_TIMEOUT},
+        {"MISS photo-library-updated\n", PH_ORIGIN_PHOTO_LIBRARY_UPDATED},
+        {"MISS no-match\n", PH_ORIGIN_MISS},
+        {"MISS 65\n", PH_ORIGIN_MISS},
+    };
+    for (size_t n = 0; n < sizeof misses / sizeof misses[0]; n++) {
+        CHECK(ph_origin_ask(o, 0x1234, 1.0, NULL, NULL, NULL, dir));
+        line(phone, original, sizeof original);
+        CHECK(!strncmp(original, "PULL ", 5));
+        say(phone, misses[n].reply);
+        ph_origin_result result = PH_ORIGIN_PENDING;
+        for (int tries = 0; tries < 100 && result == PH_ORIGIN_PENDING; tries++) {
+            nap(20);
+            result = ph_origin_take(o, original, sizeof original);
+        }
+        CHECK(result == misses[n].result);
+    }
     CHECK(ph_origin_ask(o, 0x1234, 1.0, NULL, NULL, NULL, dir));
     line(phone, original, sizeof original);
     CHECK(!strncmp(original, "PULL ", 5));

@@ -882,8 +882,6 @@ static void push_progress(ph_origin *o, long long size, unsigned long long left)
 /* The network worker and Explorer can finish more than one queue before the UI polls. */
 static bool append_result(ph_origin *o, ph_origin_send_state state, const ph_origin_send *send)
 {
-    if (o->client_generation != o->pairing_generation)
-        return false;
     struct transfer_result *entry = calloc(1, sizeof *entry);
     if (!entry)
         return false;
@@ -922,7 +920,8 @@ static void push_result(ph_origin *o, ph_origin_send_state state, ph_origin_send
     pthread_mutex_lock(&o->lock);
     if (state == PH_SEND_STORED)
         send->confirmed = send->bytes;
-    append_result(o, state, send);
+    if (o->client_generation == o->pairing_generation)
+        append_result(o, state, send);
     o->active_push_key[0] = 0;
     refresh_queued_push(o);
     pthread_mutex_unlock(&o->lock);
@@ -1118,7 +1117,8 @@ static bool send_push(ph_origin *o, int fd)
         return work.connected;
     }
     pthread_mutex_lock(&o->lock);
-    append_result(o, PH_SEND_ACTIVE, &job);
+    if (o->client_generation == o->pairing_generation)
+        append_result(o, PH_SEND_ACTIVE, &job);
     pthread_mutex_unlock(&o->lock);
     const char *ticket = resumable ? job.id : "";
     hdr_len = resumable
@@ -1214,7 +1214,7 @@ static bool send_push(ph_origin *o, int fd)
         PH_LOGI("send: %s paused for a drag at %llu of %lld bytes; it continues right after", job.name,
                 (unsigned long long)job.confirmed, size);
         pthread_mutex_lock(&o->lock);
-        if (o->push_count < PH_PUSH_QUEUE) {
+        if (o->client_generation == o->pairing_generation && o->push_count < PH_PUSH_QUEUE) {
             memmove(o->push_queue + 1, o->push_queue, sizeof o->push_queue[0] * (size_t)o->push_count);
             o->push_queue[0] = job;
             o->push_count++;
@@ -1571,16 +1571,16 @@ static void serve_client(ph_origin *o, int fd)
         ask_line[used++] = '\n';
         sent_at = now_ms();
         if (!send_all(fd, ask_line, used)) {
-            PH_LOGW("photo pull: iPhone did not send the file");
+            PH_LOGW("photo pull: could not send the request to the iPhone");
             pthread_mutex_lock(&o->lock);
-            o->ready = PH_ORIGIN_MISS;
+            o->ready = PH_ORIGIN_TRANSFER_FAILED;
             o->ready_id = id;
             pthread_mutex_unlock(&o->lock);
             break;
         }
         if (!pull_reply(o, id, fd, line, sizeof line)) {
             pthread_mutex_lock(&o->lock);
-            o->ready = PH_ORIGIN_MISS;
+            o->ready = PH_ORIGIN_TRANSFER_FAILED;
             o->ready_id = id;
             pthread_mutex_unlock(&o->lock);
             break;
@@ -1596,6 +1596,18 @@ static void serve_client(ph_origin *o, int fd)
                 o->ready = PH_ORIGIN_PHOTO_ACCESS_REQUIRED;
             else if (!strcmp(line, "MISS photo-library-preparing"))
                 o->ready = PH_ORIGIN_PHOTO_LIBRARY_PREPARING;
+            else if (!strcmp(line, "MISS video-library-preparing"))
+                o->ready = PH_ORIGIN_VIDEO_LIBRARY_PREPARING;
+            else if (!strcmp(line, "MISS video-unavailable"))
+                o->ready = PH_ORIGIN_VIDEO_PREVIEW_UNAVAILABLE;
+            else if (!strcmp(line, "MISS photo-match-timeout"))
+                o->ready = PH_ORIGIN_PHOTO_MATCH_TIMEOUT;
+            else if (!strcmp(line, "MISS photo-library-updated"))
+                o->ready = PH_ORIGIN_PHOTO_LIBRARY_UPDATED;
+            else if (!strcmp(line, "MISS unavailable") || !strcmp(line, "MISS selected-item-unavailable"))
+                o->ready = PH_ORIGIN_ORIGINAL_UNAVAILABLE;
+            else if (!strcmp(line, "MISS storage-unavailable"))
+                o->ready = PH_ORIGIN_TRANSFER_FAILED;
             else
                 o->ready = PH_ORIGIN_MISS;
             o->ready_id = id;
@@ -1626,7 +1638,7 @@ static void serve_client(ph_origin *o, int fd)
                 }
                 PH_LOGW("photo pull: the iPhone's file did not arrive");
                 pthread_mutex_lock(&o->lock);
-                o->ready = PH_ORIGIN_MISS;
+                o->ready = PH_ORIGIN_TRANSFER_FAILED;
                 o->ready_id = id;
                 bool canceled = o->canceled_pull == id;
                 pthread_mutex_unlock(&o->lock);
@@ -1689,7 +1701,7 @@ done:
     o->in_len = 0;
     if (o->ask) {
         o->ask = false;
-        o->ready = PH_ORIGIN_MISS;
+        o->ready = PH_ORIGIN_TRANSFER_FAILED;
         o->ready_id = o->ask_id;
     }
     pthread_mutex_unlock(&o->lock);
@@ -1749,7 +1761,7 @@ bool ph_origin_resume_ready(ph_origin *o)
 }
 
 static const char *queue_file(ph_origin *o, const char *path, const ph_origin_send *previous,
-                              bool restart)
+                              bool restart, const char *phone_id)
 {
     ph_origin_send send = {0};
     if (!o)
@@ -1781,6 +1793,13 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
     }
     const char *reason = "Couldn’t prepare this file.";
     pthread_mutex_lock(&o->lock);
+    if (phone_id) {
+        const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
+        if (!selected || strcmp(selected->id, phone_id)) {
+            reason = "The selected iPhone is no longer available.";
+            goto reject;
+        }
+    }
     if (o->channels_paused) {
         reason = "Reconnect your iPhone, then try again.";
         goto reject;
@@ -1835,7 +1854,12 @@ reject:
 
 const char *ph_origin_queue_file(ph_origin *o, const char *path)
 {
-    const char *reason = queue_file(o, path, NULL, false);
+    return ph_origin_queue_file_for_phone(o, path, NULL);
+}
+
+const char *ph_origin_queue_file_for_phone(ph_origin *o, const char *path, const char *id)
+{
+    const char *reason = queue_file(o, path, NULL, false, id);
     if (reason)
         PH_LOGW("send: %s", reason);
     return reason;
@@ -1848,12 +1872,12 @@ bool ph_origin_put_file(ph_origin *o, const char *path)
 
 bool ph_origin_restart_file(ph_origin *o, const char *path)
 {
-    return !queue_file(o, path, NULL, true);
+    return !queue_file(o, path, NULL, true, NULL);
 }
 
 bool ph_origin_retry_file(ph_origin *o, const ph_origin_send *previous, bool restart)
 {
-    return previous && !queue_file(o, previous->path, previous, restart);
+    return previous && !queue_file(o, previous->path, previous, restart, NULL);
 }
 
 bool ph_origin_push_busy(ph_origin *o, char *name, size_t name_len)
@@ -2171,13 +2195,15 @@ static void invalidate_session(ph_origin *o)
     o->clip_ready = false;
     o->note_got = o->note_sent = false;
     o->push_cancel = true;
+    /* There is no current send history to update after changing pairings. */
+    o->push_count = 0;
+    refresh_queued_push(o);
     while (o->results) {
         struct transfer_result *entry = o->results;
         o->results = entry->next;
         free(entry);
     }
     o->last_result = NULL;
-    cancel_queued_pushes(o);
     free(o->in_data);
     o->in_data = NULL;
     o->in_ready = false;
@@ -2245,25 +2271,41 @@ bool ph_origin_add_phone(ph_origin *o, char *hint, size_t hint_len)
     return open_pairing_code(o, false, hint, hint_len);
 }
 
-bool ph_origin_choose_phone(ph_origin *o, const char *id)
+static ph_origin_phone_choice choose_phone(ph_origin *o, const char *id, bool for_send, bool idle)
 {
     if (!o || !id)
-        return false;
+        return PH_ORIGIN_PHONE_UNAVAILABLE;
     pthread_mutex_lock(&o->lock);
     ph_paired_phones next = o->phones;
     next.selected = ph_paired_phones_find(&next, id);
-    bool ok = next.selected >= 0;
-    if (ok && next.selected != o->phones.selected) {
-        ok = ph_paired_phones_save(&next);
-        if (ok) {
-            invalidate_session(o);
-            o->phones = next;
-            use_selected_phone(o);
-            o->code_open = false;
-        }
+    ph_origin_phone_choice result;
+    if (next.selected < 0) {
+        result = PH_ORIGIN_PHONE_UNAVAILABLE;
+    } else if (next.selected == o->phones.selected) {
+        result = PH_ORIGIN_PHONE_SELECTED;
+    } else if (for_send && (!idle || o->push_busy || o->screen_live || o->results)) {
+        result = PH_ORIGIN_PHONE_BUSY;
+    } else if (ph_paired_phones_save(&next)) {
+        invalidate_session(o);
+        o->phones = next;
+        use_selected_phone(o);
+        o->code_open = false;
+        result = PH_ORIGIN_PHONE_CHANGED;
+    } else {
+        result = PH_ORIGIN_PHONE_UNAVAILABLE;
     }
     pthread_mutex_unlock(&o->lock);
-    return ok;
+    return result;
+}
+
+bool ph_origin_choose_phone(ph_origin *o, const char *id)
+{
+    return choose_phone(o, id, false, true) != PH_ORIGIN_PHONE_UNAVAILABLE;
+}
+
+ph_origin_phone_choice ph_origin_choose_phone_for_send(ph_origin *o, const char *id, bool idle)
+{
+    return choose_phone(o, id, true, idle);
 }
 
 bool ph_origin_rename_phone(ph_origin *o, const char *id, const char *name)

@@ -23,6 +23,7 @@ if ! git -C "$repo_root" diff --quiet || ! git -C "$repo_root" diff --cached --q
 fi
 mkdir -p "$package_dir/licenses" "$source_dir"
 cp "$binary" "$package_dir/porthole.exe"
+cp "$(dirname -- "$binary")/porthole-explorer.dll" "$package_dir/"
 cp "$repo_root/LICENSE" "$package_dir/LICENSE"
 cp "$repo_root/third_party/UxPlay/LICENSE" "$package_dir/licenses/UxPlay-LICENSE"
 cp "$repo_root/src/ui/fonts/LICENSE" "$package_dir/licenses/Geist-OFL-LICENSE"
@@ -62,7 +63,7 @@ bundle_imports() {
         done < <(objdump -p "${queue[$index]}" | awk '/DLL Name:/ {print $3}')
     done
 }
-bundle_imports "$package_dir" "$package_dir/porthole.exe"
+bundle_imports "$package_dir" "$package_dir/porthole.exe" "$package_dir/porthole-explorer.dll"
 
 # Screen snip's Copy text: Tesseract with the English model, run beside porthole.exe
 # as ocr/tesseract.exe. Record where each file came from.

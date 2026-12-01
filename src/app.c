@@ -45,6 +45,7 @@
 #ifdef _WIN32
 #include <SDL_syswm.h>
 #include <commctrl.h>
+#include "files/explorer_share.h"
 /* windows.h (via upath.h) defines these as old segment keywords. */
 #undef near
 #undef far
@@ -74,6 +75,7 @@
 #include "video/scrollbar.h"
 
 #define BLE_RETRY_MS 5000
+#define BLE_RECONNECT_MS 250
 
 static volatile sig_atomic_t stop_requested;
 
@@ -156,6 +158,7 @@ typedef struct app {
     ph_hid_link *link;
     bool link_stopping;
     bool link_policy_stopped;
+    bool link_was_ready;
     Uint32 ev_base;
     atomic_bool frame_pending; /* coalesces "new frame" events */
     double portrait_aspect;    /* phone screen width/height when upright; 0 until seen */
@@ -851,12 +854,12 @@ static void cancel_control_intent(app *a, Uint64 now)
 
 static bool start_control_gesture(app *a, ph_gesture_kind kind,
                                   double x1, double y1, double x2, double y2,
-                                  uint32_t duration)
+                                  uint32_t duration, bool shortcut)
 {
     if (a->polish && ph_polish_precise(a->polish))
         return false; /* This scheduler owns the Bluetooth pointer, not the touch backend. */
     if (!a->input.enabled || !a->phone_name[0] || a->presentation_mode || a->setup.visible
-        || ph_window_help_visible(a->win) || a->input.buttons
+        || (!shortcut && ph_window_help_visible(a->win)) || a->input.buttons
         || a->pointer.buttons || a->pointer.requested_buttons
         || ph_gesture_active(&a->gesture))
         return false;
@@ -964,7 +967,17 @@ static void handle_ble_status(app *a, const char *line)
     /* "connected" is followed by "subscribed" once reports flow; keep "on" if already on. */
     if (state && !(!strcmp(line, "connected") && !strcmp(a->ble_status, "on")))
         snprintf(a->ble_status, sizeof a->ble_status, "%s", state);
+#ifdef _WIN32
+    if (!strcmp(a->ble_status, "on"))
+        a->link_was_ready = true;
+#endif
     if (was_on && strcmp(a->ble_status, "on")) {
+        /* The next HID pipe starts with neutral reports. Discard pointer
+         * positions, held buttons and gestures from the previous connection. */
+        ph_abs_init(&a->abs, a->abs.output);
+        a->mouse_abs_down = 0;
+        a->abs_panel = 0;
+        SDL_CaptureMouse(SDL_FALSE);
         /* The same bonded phone usually comes straight back; keep its
          * verification for a while instead of asking for the iPhone app. */
         if (a->ble_peer_id[0] && ph_origin_broadcast_control_policy(a->origin).verified) {
@@ -998,7 +1011,9 @@ static void handle_ble_status(app *a, const char *line)
         a->link_stopping = false;
         ph_pointer_transport_reset(&a->pointer, SDL_GetTicks64());
         ph_scroll_transport_reset(&a->wheel);
-        a->ble_retry_at = a->link_policy_stopped ? 0 : SDL_GetTicks64() + BLE_RETRY_MS;
+        a->ble_retry_at = a->link_policy_stopped ? 0
+                         : SDL_GetTicks64() + (a->link_was_ready ? BLE_RECONNECT_MS : BLE_RETRY_MS);
+        a->link_was_ready = false;
         a->link_policy_stopped = false;
     }
     update_title(a);
@@ -1825,11 +1840,36 @@ static void note_origin(app *a)
     } else {
         a->pull_note = 4;
         hide_ghost(a);
-        const char *detail = result == PH_ORIGIN_PHOTO_ACCESS_REQUIRED
-            ? "Open Porthole on your iPhone and allow Photo access, then drag again."
-            : result == PH_ORIGIN_PHOTO_LIBRARY_PREPARING
-            ? "The iPhone is preparing its photo library. Try dragging again shortly."
-            : "Not a photo or video from this iPhone's library";
+        const char *detail;
+        switch (result) {
+        case PH_ORIGIN_PHOTO_ACCESS_REQUIRED:
+            detail = "Allow Photo access in Porthole on your iPhone, then try again.";
+            break;
+        case PH_ORIGIN_PHOTO_LIBRARY_PREPARING:
+            detail = "The iPhone is preparing its photo library for drag and drop. Try again shortly.";
+            break;
+        case PH_ORIGIN_VIDEO_LIBRARY_PREPARING:
+            detail = "The iPhone is still preparing videos for drag and drop. Try again shortly.";
+            break;
+        case PH_ORIGIN_VIDEO_PREVIEW_UNAVAILABLE:
+            detail = "Some video previews aren’t available for matching. Send the item from Photos or Files.";
+            break;
+        case PH_ORIGIN_PHOTO_MATCH_TIMEOUT:
+            detail = "Finding the original took too long. Send it from Photos or Files.";
+            break;
+        case PH_ORIGIN_PHOTO_LIBRARY_UPDATED:
+            detail = "The iPhone’s photo library changed during the search. Try dragging again.";
+            break;
+        case PH_ORIGIN_ORIGINAL_UNAVAILABLE:
+            detail = "The iPhone couldn’t open the original. Try sharing it from Photos or Files.";
+            break;
+        case PH_ORIGIN_TRANSFER_FAILED:
+            detail = "The original couldn’t be transferred. Try dragging it again.";
+            break;
+        default:
+            detail = "Couldn’t match this item in the iPhone’s photo library. Send it from Photos or Files.";
+            break;
+        }
         ph_window_set_detail(a->win, detail);
         if (a->pull_hold)
             end_pull(a);
@@ -1938,7 +1978,7 @@ static void ask_pull(app *a)
         return;
     }
     a->pull_note = 2;
-    ph_window_set_detail(a->win, "Asking the iPhone for this photo");
+    ph_window_set_detail(a->win, "Finding the original on your iPhone…");
 }
 
 /* The Ctrl press became a drag. The card follows the pointer while the phone is still
@@ -2213,7 +2253,7 @@ static void scroll(app *a, const SDL_MouseWheelEvent *event)
                 return;
             bool next = (event->direction == SDL_MOUSEWHEEL_FLIPPED ? -wheel_y : wheel_y) < 0;
             start_control_gesture(a, PH_GESTURE_SWIPE, .5, next ? .8 : .2,
-                                   .5, next ? .2 : .8, 300);
+                                   .5, next ? .2 : .8, 300, false);
             return;
         }
         if (ph_gesture_active(&a->gesture) || a->input.buttons
@@ -2635,7 +2675,7 @@ static void handle_key(app *a, const SDL_KeyboardEvent *e)
             a->gesture_keys[sc] = true;
             if (!e->repeat) {
                 mark_input(a, e->timestamp);
-                if (!start_control_gesture(a, kind, x1, y1, x2, y2, duration))
+                if (!start_control_gesture(a, kind, x1, y1, x2, y2, duration, true))
                     PH_LOGD("gesture skipped: controls or pointer busy");
             }
             return;
@@ -3921,11 +3961,13 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
     case SDL_WINDOWEVENT:
         if (e->window.windowID != win_id)
             break;
+        ph_window_chrome_event(a->win, e);
         if (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             ph_window_keep_aspect(a->win);
         if (e->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)
             ph_window_display_changed(a->win);
         else if (e->window.event == SDL_WINDOWEVENT_SHOWN ||
+                 e->window.event == SDL_WINDOWEVENT_MAXIMIZED ||
                  e->window.event == SDL_WINDOWEVENT_RESTORED) {
             sync_window_state(a);
             ph_window_redraw(a->win);
@@ -4318,9 +4360,9 @@ static bool clipboard_file(char *out, size_t cap)
 
 static void track_push(app *a);
 
-static bool queue_pc_file(app *a, const char *path)
+static bool queue_pc_file_for_phone(app *a, const char *path, const char *phone_id)
 {
-    const char *reason = ph_origin_queue_file(a->origin, path);
+    const char *reason = ph_origin_queue_file_for_phone(a->origin, path, phone_id);
     if (reason) {
         ph_window_set_detail(a->win, reason);
         return false;
@@ -4328,6 +4370,54 @@ static bool queue_pc_file(app *a, const char *path)
     track_push(a); /* Persist a queued row as soon as the user submits it. */
     return true;
 }
+
+static bool queue_pc_file(app *a, const char *path)
+{
+    return queue_pc_file_for_phone(a, path, NULL);
+}
+
+#ifdef _WIN32
+static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *recipient,
+                                                  const wchar_t *files, size_t count)
+{
+    app *a = user;
+    char id[65];
+    if (stop_requested || !ph_narrow(recipient, id, sizeof id))
+        return PH_EXPLORER_SEND_REJECTED;
+    sync_pairing_history(a);
+    track_push(a);
+    bool idle = !atomic_load(&a->screen_on) && !atomic_load(&a->airplay_on) &&
+                !a->pull.armed && !a->pull.pulling && !ph_inbox_receiving(a->inbox);
+    ph_origin_phone_choice choice = ph_origin_choose_phone_for_send(a->origin, id, idle);
+    if (choice == PH_ORIGIN_PHONE_BUSY)
+        return PH_EXPLORER_SEND_BUSY;
+    if (choice == PH_ORIGIN_PHONE_UNAVAILABLE)
+        return PH_EXPLORER_SEND_UNKNOWN_PHONE;
+    if (choice == PH_ORIGIN_PHONE_CHANGED) {
+        char name[129];
+        release_everything(a);
+        sync_pairing_history(a);
+        ph_window_set_code_open(a->win, false);
+        ph_origin_phone_name(a->origin, name, sizeof name);
+        ph_window_set_phone_name(a->win, name);
+    }
+
+    size_t queued = 0, total = 0;
+    for (size_t offset = 0; offset < count; offset += wcslen(files + offset) + 1) {
+        char path[4096];
+        total++;
+        if (!files[offset] || !ph_narrow(files + offset, path, sizeof path)) {
+            ph_window_set_detail(a->win, "Choose a file with a valid path.");
+            continue;
+        }
+        if (queue_pc_file_for_phone(a, path, id))
+            queued++;
+    }
+    if (!queued)
+        return PH_EXPLORER_SEND_REJECTED;
+    return queued == total ? PH_EXPLORER_SEND_ACCEPTED : PH_EXPLORER_SEND_PARTIAL;
+}
+#endif
 
 static bool queue_selected_file(void *user, const char *path)
 {
@@ -4566,6 +4656,19 @@ static void apply_window_action(app *a, bool *running)
     ph_workspace_action action = ph_window_take_workspace_action(a->win, &id);
     if (action == PH_WORKSPACE_NONE)
         return;
+    if (action == PH_WORKSPACE_PHONE_SHORTCUT) {
+        SDL_Scancode key = (SDL_Scancode)id;
+        SDL_KeyboardEvent shortcut = {
+            .type = SDL_KEYDOWN, .state = SDL_PRESSED, .timestamp = SDL_GetTicks(),
+            .keysym = {.scancode = key, .sym = SDL_GetKeyFromScancode(key),
+                       .mod = key == SDL_SCANCODE_F4 || key == SDL_SCANCODE_F7 ? KMOD_NONE : KMOD_LALT}
+        };
+        handle_key(a, &shortcut);
+        shortcut.type = SDL_KEYUP;
+        shortcut.state = SDL_RELEASED;
+        handle_key(a, &shortcut);
+        return;
+    }
     char path[1024];
     SDL_Window *native = SDL_GetWindowFromID(ph_window_id(a->win));
     ph_workspace *ui = ph_window_workspace(a->win);
@@ -5058,6 +5161,15 @@ int ph_app_run(const ph_app_options *opt)
     tick_control_connection(&a);
     update_title(&a);
     sync_window_state(&a);
+#ifdef _WIN32
+    SDL_SysWMinfo explorer_window;
+    SDL_VERSION(&explorer_window.version);
+    bool explorer_enabled = SDL_GetWindowWMInfo(SDL_GetWindowFromID(ph_window_id(a.win)), &explorer_window) &&
+                            explorer_window.subsystem == SDL_SYSWM_WINDOWS &&
+                            ph_explorer_watch(explorer_window.info.win.window, send_from_explorer, &a);
+    if (!explorer_enabled)
+        PH_LOGW("could not attach the Explorer send handler");
+#endif
     ph_window_show(a.win);
     if (opt->usb && pthread_create(&a.usb_thread, NULL, usb_thread_main, &a) == 0)
         a.usb_started = true;
@@ -5121,6 +5233,10 @@ int ph_app_run(const ph_app_options *opt)
                 snprintf(a.request_id, sizeof a.request_id, "%s", state.request_id);
                 ph_window_redraw(a.win);
             }
+#ifdef _WIN32
+            if (explorer_enabled)
+                ph_explorer_publish(&state);
+#endif
             a.session_poll = SDL_GetTicks64();
         }
         ph_window_tick(a.win);

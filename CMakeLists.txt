@@ -23,6 +23,10 @@ option(PORTHOLE_WITH_AIRPLAY "Build the Wi-Fi receiver on UxPlay's AirPlay core"
 option(PORTHOLE_BUILD_TESTS "Build unit tests" ON)
 option(PORTHOLE_WARNINGS_AS_ERRORS "Treat warnings in Porthole's own code as errors" OFF)
 
+if(WIN32 AND PORTHOLE_WITH_AIRPLAY)
+    enable_language(CXX)
+endif()
+
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 include(CompilerWarnings)
 

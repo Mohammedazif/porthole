@@ -33,6 +33,7 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_RELEASE,
     PH_WORKSPACE_POINTER,
     PH_WORKSPACE_TOOLBAR,
+    PH_WORKSPACE_PHONE_SHORTCUT, /* item: the sidebar button's SDL scancode */
     PH_WORKSPACE_SOUND,
     PH_WORKSPACE_VOLUME_UP,
     PH_WORKSPACE_VOLUME_DOWN,
@@ -117,6 +118,7 @@ void ph_workspace_destroy(ph_workspace *ui);
 void ph_workspace_set_history(ph_workspace *ui, ph_history *history);
 void ph_workspace_draw(ph_workspace *ui, SDL_Renderer *renderer, SDL_Rect rect,
                        ph_workspace_view view, const ph_workspace_live *live);
+bool ph_workspace_hover(ph_workspace *ui, int x, int y, Uint64 now);
 /* Handles only the rendered local region; never injects phone input. */
 bool ph_workspace_event(ph_workspace *ui, const SDL_Event *event, float content_scale);
 bool ph_workspace_owns_keyboard(const ph_workspace *ui);

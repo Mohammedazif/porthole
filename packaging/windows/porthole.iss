@@ -5,6 +5,10 @@
 #ifndef PortholeVersion
 #define PortholeVersion "0.1.0"
 #endif
+#define ExplorerPackageFile "Porthole.Explorer.msix"
+#if FileExists(AddBackslash(BuildDir) + ExplorerPackageFile)
+#define InstallExplorerPackage
+#endif
 
 [Setup]
 AppId={{8F4C1A2E-6B7D-4E19-9C30-5A1D7E2B64F8}
@@ -41,6 +45,10 @@ Source: "{#BuildDir}\ble-winrt\*"; DestDir: "{app}\ble-winrt"; Flags: ignorevers
 Source: "{#BuildDir}\ocr\*"; DestDir: "{app}\ocr"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef InstallExplorerPackage
+Source: "{#BuildDir}\{#ExplorerPackageFile}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\explorer-assets\*.png"; DestDir: "{app}\explorer-assets"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{group}\Porthole"; Filename: "{app}\porthole.exe"; WorkingDir: "{app}"
@@ -59,6 +67,7 @@ FinishedLabel=Porthole is ready to pair with your iPhone.
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Porthole"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\*\shell\Porthole"; Flags: dontcreatekey uninsdeletekey
 
 [InstallDelete]
 Type: files; Name: "{commonstartup}\Porthole.lnk"; Tasks: not startwithwindows
@@ -67,6 +76,7 @@ Type: files; Name: "{commonstartup}\Porthole.lnk"; Tasks: not startwithwindows
 Filename: "{app}\porthole.exe"; WorkingDir: "{app}"; Description: "Open Porthole"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [UninstallRun]
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -Command ""Get-AppxPackage -Name 'Porthole.Explorer' -AllUsers | Remove-AppxPackage -AllUsers"""; Flags: runhidden; MinVersion: 10.0.22000; RunOnceId: "removeExplorerPackage"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Porthole Installed TCP"" program=""{app}\porthole.exe"""; Flags: runhidden; RunOnceId: "removeTcpFirewall"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Porthole Installed UDP"" program=""{app}\porthole.exe"""; Flags: runhidden; RunOnceId: "removeUdpFirewall"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Porthole Installed mDNS"" program=""{sys}\svchost.exe"" service=Dnscache"; Flags: runhidden; RunOnceId: "removeMdnsFirewall"
@@ -82,6 +92,31 @@ var
   StartupSwitch, LaunchSwitch: TBitmapButton;
   SwitchOn, SwitchOff: TPngImage;
   ApplyStartupDefault: Boolean;
+
+#ifdef InstallExplorerPackage
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  InstallPath, Command: String;
+  Version: TWindowsVersion;
+  ExitCode: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  GetWindowsVersionEx(Version);
+  if (Version.Major < 10) or ((Version.Major = 10) and (Version.Build < 22000)) then
+    Exit;
+  InstallPath := ExpandConstant('{app}');
+  StringChangeEx(InstallPath, '''', '''''', True);
+  Command := '-NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; ' +
+    'Get-AppxPackage -Name ''Porthole.Explorer'' | Remove-AppxPackage; ' +
+    'Add-AppxPackage -Path ''' + InstallPath + '\{#ExplorerPackageFile}'' -ExternalLocation ''' + InstallPath + '''"';
+  if not ExecAsOriginalUser(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command,
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Log('Could not launch Windows Explorer package registration.')
+  else if ExitCode <> 0 then
+    Log(Format('Windows Explorer package registration returned %d.', [ExitCode]));
+end;
+#endif
 
 function HasTaskOverride: Boolean;
 var

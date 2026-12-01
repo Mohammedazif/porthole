@@ -19,7 +19,7 @@ bool ph_clipboard_png_size(const void *data, size_t len, uint32_t *width, uint32
 
 SDL_Texture *ph_clipboard_thumbnail(SDL_Renderer *renderer, const void *data, size_t len)
 {
-    enum { MAX_PIXELS = 32 * 1024 * 1024, MAX_SIDE = 16384, THUMB_SIDE = 144 };
+    enum { MAX_PIXELS = 32 * 1024 * 1024, MAX_SIDE = 16384, THUMB_SIDE = 96 };
     uint32_t width, height;
     if (len > PH_CLIP_IMAGE_MAX || !ph_clipboard_png_size(data, len, &width, &height) ||
         width > MAX_SIDE || height > MAX_SIDE || (uint64_t)width * height > MAX_PIXELS)
