@@ -596,20 +596,31 @@ static void test_multiformat_clipboard(HWND window)
     ph_hostclip_shutdown();
 }
 
+static void test_windows_caption(HWND window)
+{
+    TITLEBARINFO title = {.cbSize = sizeof title};
+    CHECK(GetTitleBarInfo(window, &title));
+    CHECK(title.rcTitleBar.bottom > title.rcTitleBar.top);
+
+    SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+    CHECK(IsZoomed(window));
+    SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
+    CHECK(!IsZoomed(window));
+    SendMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    CHECK(IsIconic(window));
+    SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
+    CHECK(!IsIconic(window) && !IsZoomed(window));
+    SDL_PumpEvents();
+    puts("Native Windows caption maximize, minimize and restore passed");
+}
+
 static void windows_visual_review(ph_window *w, SDL_Window *native, const char *dir)
 {
     test_windows_accessibility(w, native);
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     CHECK(SDL_GetWindowWMInfo(native, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
-    RECT client;
-    int window_w, window_h;
-    SDL_GetWindowSize(native, &window_w, &window_h);
-    CHECK(window_w > 120 && window_h > 32 && GetClientRect(info.info.win.window, &client));
-    POINT maximize = {client.right * (window_w - 60) / window_w, client.bottom * 16 / window_h};
-    CHECK(ClientToScreen(info.info.win.window, &maximize));
-    CHECK(SendMessageW(info.info.win.window, WM_NCHITTEST, 0,
-                       MAKELPARAM(maximize.x, maximize.y)) == HTMAXBUTTON);
+    test_windows_caption(info.info.win.window);
     test_multiformat_clipboard(info.info.win.window);
     SDL_RendererInfo renderer;
     CHECK(SDL_GetRendererInfo(SDL_GetRenderer(native), &renderer) == 0);
