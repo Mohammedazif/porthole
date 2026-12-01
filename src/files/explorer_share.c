@@ -221,7 +221,17 @@ static const wchar_t *choose_and_submit(int count, wchar_t **files)
         .pButtons = buttons,
     };
     int choice = 0;
-    if (FAILED(TaskDialogIndirect(&dialog, &choice, NULL, NULL)))
+    /* Task dialogs are exported by Common Controls v6. Resolve that version
+     * only here so callers with an older activation context can still start. */
+    HMODULE controls = LoadLibraryExW(L"comctl32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!controls)
+        return L"Open Porthole to choose an iPhone.";
+    typedef HRESULT (WINAPI *task_dialog_fn)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    FARPROC address = GetProcAddress(controls, "TaskDialogIndirect");
+    task_dialog_fn show_dialog = (task_dialog_fn)(void (WINAPI *)(void))address;
+    HRESULT result = show_dialog ? show_dialog(&dialog, &choice, NULL, NULL) : E_NOTIMPL;
+    FreeLibrary(controls);
+    if (FAILED(result))
         return L"Open Porthole to choose an iPhone.";
     if (choice < first_recipient || (unsigned)(choice - first_recipient) >= available)
         return NULL;
