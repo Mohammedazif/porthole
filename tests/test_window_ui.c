@@ -321,6 +321,23 @@ static void click_workspace(ph_window *window, ph_workspace_action action)
     click_at(window, x, y);
 }
 
+#ifdef _WIN32
+static void click_role(ph_window *w, const char *name)
+{
+    ph_workspace *workspace = ph_window_workspace(w);
+    for (int i = 0; i < ph_workspace_accessible_count(workspace); i++) {
+        ph_workspace_control control;
+        if (!ph_workspace_accessible_control(workspace, i, &control) || strcmp(control.name, name))
+            continue;
+        click_at(w, control.bounds.x + control.bounds.w / 2,
+                 control.bounds.y + control.bounds.h / 2);
+        return;
+    }
+    fprintf(stderr, "Missing Windows UI control: %s\n", name);
+    exit(1);
+}
+#endif
+
 static void click_shortcut(ph_window *w, int x, int y, SDL_Scancode expected);
 
 static const unsigned char clipboard_image[] = {
@@ -429,12 +446,20 @@ static void capture_settings_pages(ph_window *w, const char *dir, const char *pr
 {
     const char *names[] = {"appearance", "screen-and-audio", "controls", "transfers",
                           "notifications", "help", "connection-check", "devices", "about"};
+#ifdef _WIN32
+    const char *labels[] = {"General", "Screen and audio", "Controls", "Transfers", "Notifications",
+                           "Help and shortcuts", "Connection check", "Devices", "About"};
+#endif
     SDL_Window *native = SDL_GetWindowFromID(ph_window_id(w));
     ph_workspace *workspace = ph_window_workspace(w);
     SDL_SetWindowSize(native, 1280, 800);
     for (int i = 0; i < (int)SDL_arraysize(names); i++) {
         ph_window_redraw(w);
+#ifdef _WIN32
+        click_role(w, labels[i]);
+#else
         click_at(w, 65, section_y(i));
+#endif
         CHECK(ph_workspace_current_section(workspace) == i);
         char name[64];
         snprintf(name, sizeof name, "%s%s", prefix, names[i]);
@@ -455,9 +480,17 @@ static void capture_settings(ph_window *w, const char *dir)
     CHECK(!ph_window_help_visible(w));
     ph_window_toggle_help(w);
     CHECK(ph_workspace_current_section(workspace) == 5);
+#ifdef _WIN32
+    click_role(w, "Connect your iPhone");
+#else
     click_at(w, 350, 335);
+#endif
     screenshot(w, dir, "help-guide-open");
+#ifdef _WIN32
+    click_role(w, "Keyboard shortcuts");
+#else
     click_at(w, 350, 263);
+#endif
     screenshot(w, dir, "keyboard-shortcuts");
     ph_window_toggle_help(w);
     CHECK(!ph_window_help_visible(w));
@@ -540,21 +573,6 @@ static void test_windows_accessibility(ph_window *w, SDL_Window *window)
     }
     CHECK(copied_address);
     IAccessible_Release(root);
-}
-
-static void click_role(ph_window *w, const char *name)
-{
-    ph_workspace *workspace = ph_window_workspace(w);
-    for (int i = 0; i < ph_workspace_accessible_count(workspace); i++) {
-        ph_workspace_control control;
-        if (!ph_workspace_accessible_control(workspace, i, &control) || strcmp(control.name, name))
-            continue;
-        click_at(w, control.bounds.x + control.bounds.w / 2,
-                 control.bounds.y + control.bounds.h / 2);
-        return;
-    }
-    fprintf(stderr, "Missing Windows UI control: %s\n", name);
-    exit(1);
 }
 
 static void close_workspace_view(ph_window *w)
@@ -748,7 +766,9 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     ph_setup_open(&setup, true);
     ph_window_set_setup(w, &setup);
     screenshot(w, dir, "setup-from-settings");
-    CHECK(ph_window_setup_click(w, 1255, 24) == PH_SETUP_ACTION_CLOSE);
+    int client_width;
+    SDL_GetWindowSize(native, &client_width, NULL);
+    CHECK(ph_window_setup_click(w, client_width - 24, 24) == PH_SETUP_ACTION_CLOSE);
     ph_setup_close(&setup);
     ph_window_set_setup(w, &setup);
     CHECK(ph_window_help_visible(w) && ph_workspace_current_section(workspace) == 2);
