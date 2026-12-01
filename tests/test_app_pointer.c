@@ -427,6 +427,17 @@ void ph_window_set_status(ph_window *w, bool mirror, bool ready, const char *det
 
 void ph_window_toggle_help(ph_window *w) { (void)w; help_toggles++; }
 bool ph_window_help_visible(const ph_window *w) { (void)w; return false; }
+bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint16 modifiers)
+{
+    (void)w;
+    (void)key;
+    (void)modifiers;
+    return false;
+}
+#ifdef _WIN32
+bool ph_window_open_send_target(ph_window *w, size_t files) { (void)w; (void)files; return false; }
+bool ph_window_send_target_open(const ph_window *w) { (void)w; return false; }
+#endif
 void ph_window_set_setup(ph_window *w, const ph_setup *setup)
 {
     (void)w;

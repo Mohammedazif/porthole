@@ -10,7 +10,9 @@
 #include <libavutil/pixfmt.h>
 #ifdef _WIN32
 #include <SDL_syswm.h>
+#include <commctrl.h>
 #include <dwmapi.h>
+#include <windowsx.h>
 #endif
 
 #include "core/log.h"
@@ -49,6 +51,7 @@ struct ph_window {
     ph_accessibility *accessibility;
     HWND hwnd;
     BOOL (WINAPI *is_arranged)(HWND);
+    bool native_buttons;
 #endif
     ph_workspace_action workspace_action;
     ph_workspace_view page;
@@ -143,15 +146,17 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center);
 static void place_waiting(ph_window *w);
 static ph_window_insets frame_insets(SDL_Window *window);
 static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void *data);
-static int client_bar_height(const ph_window *w);
 #ifdef _WIN32
 static void accessible_action(void *context);
+static bool install_native_caption(ph_window *w);
+static LRESULT CALLBACK native_caption_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                             UINT_PTR id, DWORD_PTR context);
 #endif
 
 static bool native_caption(const ph_window *w)
 {
 #ifdef _WIN32
-    return w->hwnd != NULL;
+    return w->native_buttons && !(SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN);
 #else
     (void)w;
     return false;
@@ -160,7 +165,12 @@ static bool native_caption(const ph_window *w)
 
 static int caption_reserve(const ph_window *w)
 {
-    return native_caption(w) ? 0 : 120;
+#ifdef _WIN32
+    if (w->native_buttons && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))
+        return 0;
+#endif
+    /* DWM's three buttons take up to 138 points, plus the resize border. */
+    return native_caption(w) ? 152 : 120;
 }
 
 enum {
@@ -1304,11 +1314,9 @@ static void layout_size(const ph_window *w, int *width, int *height)
     *height = ph_display_units(wh, 1.0f / w->content_scale);
 }
 
-static int bar_output_px(int height, int layout_h, int out_h)
+static int bar_output_px(int layout_h, int out_h)
 {
-    if (!height)
-        return 0;
-    int bar = height * out_h / SDL_max(1, layout_h);
+    int bar = PH_WINDOW_BAR_PX * out_h / SDL_max(1, layout_h);
     if (bar < 1)
         bar = 1;
     if (out_h > 4 && bar > out_h - 4)
@@ -1334,12 +1342,6 @@ static bool mirror_chrome(const ph_window *w)
 {
     return w->has_picture && !w->help_visible && !w->setup.visible && !w->diagnostics_visible &&
            !w->pairing_visible;
-}
-
-static int client_bar_height(const ph_window *w)
-{
-    return native_caption(w) && w->workspace && !mirror_chrome(w) && !w->snip_open
-               ? 0 : PH_WINDOW_BAR_PX;
 }
 
 static int side_panels_w(const ph_window *w)
@@ -1382,6 +1384,10 @@ static const ph_control_icon action_icons[RAIL_ACTIONS] = {
     PH_ICON_HOME, PH_ICON_APPS, PH_ICON_SLIDERS, PH_ICON_BELL, PH_ICON_SHOT, PH_ICON_SNIP,
     PH_ICON_VOLUP, PH_ICON_VOLDOWN, PH_ICON_FEED
 };
+static const SDL_Scancode action_shortcuts[RAIL_ACTIONS] = {
+    SDL_SCANCODE_H, SDL_SCANCODE_S, SDL_SCANCODE_C, SDL_SCANCODE_N,
+    SDL_SCANCODE_P, SDL_SCANCODE_F7, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_F4
+};
 static SDL_Rect action_box(const ph_window *w, int win_w, int index)
 {
     static const int group_gap[RAIL_ACTIONS] = {0, 0, 0, 0, 1, 1, 2, 2, 3};
@@ -1413,11 +1419,13 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
     SDL_Rect buttons[3];
     SDL_Point point = {x, y};
     if (x < 0 || x >= win_w || y < 0 || y >= win_h) return CHROME_NONE;
-    int top = client_bar_height(w);
+    int top = PH_WINDOW_BAR_PX;
     if (y < top) {
+        if (native_caption(w) && x >= win_w - caption_reserve(w))
+            return CHROME_PANEL;
         if (!native_caption(w)) {
             chrome_buttons(win_w, buttons);
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; caption_reserve(w) && i < 3; i++)
                 if (SDL_PointInRect(&point, &buttons[i])) return CHROME_MIN + i;
         }
         if (mirror_chrome(w)) {
@@ -1436,7 +1444,7 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
             for (int i = 0; i < 3; i++)
                 if (SDL_PointInRect(&point, &buttons[i])) return CHROME_SETUP + i;
         }
-        return native_caption(w) ? CHROME_PANEL : CHROME_DRAG;
+        return CHROME_DRAG;
     }
     if (w->diagnostics_visible &&
         SDL_PointInRect(&point, &(SDL_Rect){win_w - 58, top + 20, 28, 28}))
@@ -1784,11 +1792,11 @@ static void draw_bar(ph_window *w, int width, int height)
     SDL_Rect mark = {12, (PH_WINDOW_BAR_PX - 18) / 2, 18, 18};
     SDL_Texture *logo = dark ? w->mark_on_dark : w->mark;
     SDL_Texture *wordmark = dark ? w->lockup_on_dark : w->lockup;
-    bool show_lockup = !system_caption && wordmark &&
+    bool show_lockup = wordmark &&
                        (!live || live_settings_box(w, width).x >= lockup.x + lockup.w + 112);
     if (show_lockup) {
         SDL_RenderCopy(w->renderer, wordmark, NULL, &lockup);
-    } else if (!system_caption) {
+    } else {
         if (logo)
             SDL_RenderCopy(w->renderer, logo, NULL, &mark);
         if (!live)
@@ -1800,7 +1808,7 @@ static void draw_bar(ph_window *w, int width, int height)
         SDL_Rect transfers = transfers_toggle_box(w, width);
         SDL_Rect gear = live_settings_box(w, width);
         const char *who = w->phone_label[0] ? w->phone_label : "Connected";
-        int name_x = system_caption ? 30 : show_lockup ? lockup.x + lockup.w + 17 : 52;
+        int name_x = show_lockup ? lockup.x + lockup.w + 17 : 52;
         int name_font = PH_TEXT(13, PH_FONT_MEDIUM);
         int name_y = (PH_WINDOW_BAR_PX - ph_text_line_height(name_font)) / 2;
         int stop_x = gear.x - 32;
@@ -1846,8 +1854,9 @@ static void draw_bar(ph_window *w, int width, int height)
             rounded(w->renderer, (SDL_Rect){transfers.x + transfers.w - 8, transfers.y + 3, 6, 6}, 3,
                     ui.connected);
         }
-        if (!system_caption)
-            rounded(w->renderer, (SDL_Rect){width - 120 - 5, 9, 1, PH_WINDOW_BAR_PX - 18}, 0, ui.divider);
+        if (caption_reserve(w))
+            rounded(w->renderer, (SDL_Rect){width - caption_reserve(w) - 5, 9, 1, PH_WINDOW_BAR_PX - 18},
+                    0, ui.divider);
     } else if (!w->workspace) {
         SDL_Rect buttons[3];
         toolbar_buttons(width, buttons);
@@ -1855,7 +1864,7 @@ static void draw_bar(ph_window *w, int width, int height)
             rounded(w->renderer, buttons[1], 0, ui.hover);
         draw_text(w->renderer, "?", buttons[1].x + 12, 6, 20, 1, ui.muted);
     }
-    if (!system_caption) {
+    if (!system_caption && caption_reserve(w)) {
         SDL_Rect buttons[3];
         chrome_buttons(width, buttons);
         bool maximized = (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MAXIMIZED) != 0;
@@ -1916,7 +1925,8 @@ static bool system_placed(const ph_window *w)
         (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))
         return true;
 #ifdef _WIN32
-    return w->hwnd && w->is_arranged && w->is_arranged(w->hwnd);
+    return w->hwnd && (IsZoomed(w->hwnd) || IsIconic(w->hwnd) ||
+                       (w->is_arranged && w->is_arranged(w->hwnd)));
 #else
     return false;
 #endif
@@ -1989,15 +1999,12 @@ ph_window *ph_window_create(const char *title)
     w->sound_mode = 1;
     w->picked_sound_mode = -1;
     w->transfer_percent = -1;
-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN;
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS;
 #ifdef _WIN32
     const char *driver = SDL_GetCurrentVideoDriver();
-    bool system_caption = driver && strcmp(driver, "windows") == 0;
-    if (system_caption)
+    if (driver && strcmp(driver, "windows") == 0)
         title = PORTHOLE_NAME;
-    else
 #endif
-        flags |= SDL_WINDOW_BORDERLESS;
     w->window = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WAITING_W,
                                  WAITING_H, flags);
     snprintf(w->title, sizeof w->title, "%s", title ? title : "Porthole");
@@ -2038,6 +2045,7 @@ ph_window *ph_window_create(const char *title)
             FARPROC arranged = GetProcAddress(user32, "IsWindowArranged");
             w->is_arranged = (BOOL (WINAPI *)(HWND))(void (WINAPI *)(void))arranged;
         }
+        w->native_buttons = install_native_caption(w);
     }
 #endif
     load_save_place(w);
@@ -2058,7 +2066,7 @@ ph_window *ph_window_create(const char *title)
         }
     }
     place_waiting(w);
-    if (!native_caption(w) && SDL_SetWindowHitTest(w->window, hit_edges, w) != 0)
+    if (SDL_SetWindowHitTest(w->window, hit_edges, w) != 0)
         PH_LOGW("window edges cannot resize: %s", SDL_GetError());
     ph_window_redraw(w);
     return w;
@@ -2082,8 +2090,11 @@ void ph_window_show(ph_window *w)
 void ph_window_set_title(ph_window *w, const char *title)
 {
     snprintf(w->title, sizeof w->title, "%s", title ? title : "");
-    if (!native_caption(w))
-        SDL_SetWindowTitle(w->window, w->title);
+#ifdef _WIN32
+    if (w->hwnd)
+        return;
+#endif
+    SDL_SetWindowTitle(w->window, w->title);
 }
 
 void ph_window_set_status(ph_window *w, bool mirroring, bool control_ready, const char *detail)
@@ -2301,7 +2312,7 @@ bool ph_window_connect_target(ph_window *w, ph_window_target target, int *x, int
     if (!w || !x || !y || w->has_picture)
         return false;
     layout_size(w, &width, &height);
-    g = connect_layout(width, height, client_bar_height(w));
+    g = connect_layout(width, height, PH_WINDOW_BAR_PX);
     switch (target) {
     case PH_TARGET_COPY: box = g.copy; break;
     case PH_TARGET_NEW_CODE: box = g.fresh; break;
@@ -2394,6 +2405,22 @@ void ph_window_open_settings(ph_window *w)
     if (!w || (w->settings_visible && w->page == PH_WORKSPACE_HOME))
         return;
     open_view(w, PH_WORKSPACE_HOME, true, ph_workspace_current_section(w->workspace));
+}
+
+bool ph_window_open_send_target(ph_window *w, size_t files)
+{
+    if (!w || !w->workspace || !files || w->setup.visible || w->snip_open ||
+        w->help_visible || w->diagnostics_visible)
+        return false;
+    ph_workspace_set_send_count(w->workspace, files);
+    open_view(w, PH_WORKSPACE_SEND_TARGET, mirror_chrome(w) || w->settings_visible,
+              ph_workspace_current_section(w->workspace));
+    return true;
+}
+
+bool ph_window_send_target_open(const ph_window *w)
+{
+    return w && w->page == PH_WORKSPACE_SEND_TARGET;
 }
 
 void ph_window_set_transfer_percent(ph_window *w, int percent)
@@ -2580,6 +2607,18 @@ bool ph_window_help_visible(const ph_window *w)
             w->page != PH_WORKSPACE_HOME);
 }
 
+bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint16 modifiers)
+{
+    if (!w || !w->settings_visible || !mirror_chrome(w) || w->snip_open || ph_window_send_target_open(w) ||
+        ph_workspace_owns_keyboard(w->workspace))
+        return false;
+    Uint16 held = modifiers & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI);
+    for (int i = 0; i < RAIL_ACTIONS; i++)
+        if (key == action_shortcuts[i])
+            return held == (key == SDL_SCANCODE_F4 || key == SDL_SCANCODE_F7 ? KMOD_NONE : KMOD_LALT);
+    return false;
+}
+
 void ph_window_set_setup(ph_window *w, const ph_setup *setup)
 {
     if (memcmp(&w->setup, setup, sizeof *setup) == 0)
@@ -2603,7 +2642,7 @@ ph_setup_action ph_window_setup_click(const ph_window *w, int x, int y)
     SDL_Point point = {ph_display_point(x, w->content_scale),
                        ph_display_point(y, w->content_scale)};
     SDL_Rect buttons[3];
-    setup_buttons(width, height, client_bar_height(w), buttons);
+    setup_buttons(width, height, PH_WINDOW_BAR_PX, buttons);
     if (SDL_PointInRect(&point, &buttons[0]))
         return PH_SETUP_ACTION_CLOSE;
     if (SDL_PointInRect(&point, &buttons[1]))
@@ -2779,7 +2818,7 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center)
     usable_bounds(w->window, &usable);
     insets = frame_insets(w->window);
     const float scale = w->content_scale;
-    const int bar = ph_display_units(client_bar_height(w), scale);
+    const int bar = ph_display_units(PH_WINDOW_BAR_PX, scale);
     {
         int limit_h = usable.h - bar;
         if (limit_h < 1)
@@ -2791,8 +2830,21 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center)
         ph_chrome_fit_client(ph_display_units(pic_w, scale), ph_display_units(pic_h, scale),
                              usable.w - panels, limit_h, &insets, &client_w, &client_h);
         client_w += panels;
+        /* A pane may already be open when mirroring starts or the phone turns.
+         * Track the space this fit allocated so closing the pane gives it back. */
+        w->rail_expansion = w->rail_open ? SDL_min(panels, ph_display_units(RAIL_W, scale)) : 0;
+        int pane_space = panels - w->rail_expansion;
+        w->transfers_expansion = w->transfers_open ? SDL_min(pane_space, ph_display_units(TRANSFERS_W, scale)) : 0;
+        w->settings_expansion = w->settings_visible ? pane_space - w->transfers_expansion : 0;
+        w->settings_height_expansion = 0;
     }
     client_h += bar;
+    if (w->settings_visible && mirror_chrome(w)) {
+        int settings_h = SDL_min(ph_display_units(SETTINGS_MIN_H, scale),
+                                 usable.h - insets.top - insets.bottom);
+        w->settings_height_expansion = SDL_max(0, settings_h - client_h);
+        client_h += w->settings_height_expansion;
+    }
     set_minimum_size(w, usable);
     int min_w, min_h;
     SDL_GetWindowMinimumSize(w->window, &min_w, &min_h);
@@ -2833,12 +2885,11 @@ void ph_window_keep_aspect(ph_window *w)
     bool width_moved;
 
     if (!w || !w->has_picture || w->pairing_visible || !w->texture ||
-        w->screen.w < 2 || w->screen.h < 2)
+        w->screen.w < 2 || w->screen.h < 2 || system_placed(w))
         return;
     SDL_GetWindowSize(w->window, &ww, &wh);
     /* Settings that made the window taller than the picture keeps that height. */
-    if (!ph_workspace_keep_aspect(w->workspace) || w->settings_height_expansion ||
-        system_placed(w)) {
+    if (!ph_workspace_keep_aspect(w->workspace) || w->settings_height_expansion) {
         w->sized_w = ww;
         w->sized_h = wh;
         return;
@@ -2846,7 +2897,7 @@ void ph_window_keep_aspect(ph_window *w)
     if (ww == w->sized_w && wh == w->sized_h)
         return;
     panels = ph_display_units(side_panels_w(w), w->content_scale);
-    int bar = ph_display_units(client_bar_height(w), w->content_scale);
+    int bar = ph_display_units(PH_WINDOW_BAR_PX, w->content_scale);
     width_moved = w->sized_w && abs(ww - w->sized_w) > abs(wh - w->sized_h);
     if (width_moved) {
         content_w = ww - panels;
@@ -3840,8 +3891,8 @@ void ph_window_redraw(ph_window *w)
         return;
     layout_size(w, &width, &height);
     if (width < 1 || height < 1) return;
-    int bar = client_bar_height(w);
-    top = bar_output_px(bar, height, out_h);
+    int bar = PH_WINDOW_BAR_PX;
+    top = bar_output_px(height, out_h);
     if (((w->has_picture && w->texture) || (w->snip_open && w->snip_texture)) && !w->pairing_visible) {
         int pic_out_w = (int)(picture_column_w(w, width) * ((float)out_w / (float)width) + 0.5f);
         if (pic_out_w > 0) {
@@ -3901,8 +3952,7 @@ void ph_window_redraw(ph_window *w)
         draw_text(w->renderer, w->notice, toast.x + 12, toast.y + 8, tw - 24,
                   PH_TEXT(12, PH_FONT_MEDIUM), color_on_ink);
     }
-    if (bar)
-        draw_bar(w, width, height);
+    draw_bar(w, width, height);
     SDL_RenderSetScale(w->renderer, 1, 1);
 #ifdef _WIN32
     ph_accessibility_update(w->accessibility, w->workspace_drawn ? w->workspace : NULL);
@@ -3943,7 +3993,7 @@ static bool picture_point(const ph_window *w, int x, int y, double *vx, double *
     if (!w->has_picture || w->setup.visible ||
         (ph_window_help_visible(w) && !(allow_settings_preview && settings_preview(w))))
         return false;
-    int bar = client_bar_height(w);
+    int bar = PH_WINDOW_BAR_PX;
     if (point_y < bar)
         return false;
     layout_size(w, &win_w, &win_h);
@@ -3997,7 +4047,13 @@ static void dispatch_workspace_action(ph_window *w)
                   w->settings_visible || mirror_chrome(w), ph_workspace_current_section(w->workspace));
         break;
     case PH_WORKSPACE_CLOSE:
+        if (ph_window_send_target_open(w))
+            w->workspace_action = PH_WORKSPACE_CANCEL_DEVICE_SEND;
         close_view(w);
+        break;
+    case PH_WORKSPACE_SEND_TO_DEVICE:
+        close_view(w);
+        w->workspace_action = PH_WORKSPACE_SEND_TO_DEVICE;
         break;
     case PH_WORKSPACE_STATS:
         ph_window_toggle_statistics(w);
@@ -4064,6 +4120,85 @@ static void dispatch_workspace_action(ph_window *w)
 }
 
 #ifdef _WIN32
+#define CAPTION_STYLE (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+
+static HRESULT extend_caption(HWND window, bool visible, UINT dpi)
+{
+    MARGINS frame = {.cyTopHeight = visible ? MulDiv(PH_WINDOW_BAR_PX, (int)dpi, 96) : 0};
+    return DwmExtendFrameIntoClientArea(window, &frame);
+}
+
+static bool install_native_caption(ph_window *w)
+{
+    HWND window = w->hwnd;
+    if (!SetWindowSubclass(window, native_caption_proc, 2, (DWORD_PTR)w))
+        return false;
+    if (FAILED(extend_caption(window, true, GetDpiForWindow(window)))) {
+        RemoveWindowSubclass(window, native_caption_proc, 2);
+        return false;
+    }
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    SetWindowLongPtrW(window, GWL_STYLE, style | CAPTION_STYLE);
+    SetWindowPos(window, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+    return true;
+}
+
+static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp, LPARAM lp,
+                                             UINT_PTR id, DWORD_PTR context)
+{
+    ph_window *w = (ph_window *)context;
+    bool fullscreen = (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, native_caption_proc, id);
+        w->hwnd = NULL;
+        w->native_buttons = false;
+    } else if (message == WM_STYLECHANGING && wp == (WPARAM)GWL_STYLE && !fullscreen) {
+        /* SDL keeps borderless client coordinates. Restore the system button
+         * styles on this window when SDL returns from full screen. */
+        ((STYLESTRUCT *)lp)->styleNew |= CAPTION_STYLE;
+    } else if (message == WM_STYLECHANGED && wp == (WPARAM)GWL_STYLE) {
+        const STYLESTRUCT *styles = (const STYLESTRUCT *)lp;
+        if ((styles->styleOld ^ styles->styleNew) & WS_CAPTION)
+            extend_caption(window, !fullscreen, GetDpiForWindow(window));
+    } else if (message == WM_DPICHANGED || message == WM_DWMCOMPOSITIONCHANGED) {
+        extend_caption(window, !fullscreen, message == WM_DPICHANGED ? HIWORD(wp) : GetDpiForWindow(window));
+    } else if (!fullscreen && message == WM_NCCALCSIZE && wp) {
+        /* Keep the standard buttons over the extended client. On maximize,
+         * keep the client inside the work area, including the in-app controls. */
+        NCCALCSIZE_PARAMS *params = (NCCALCSIZE_PARAMS *)lp;
+        if (IsZoomed(window)) {
+            MONITORINFO monitor = {.cbSize = sizeof monitor};
+            HMONITOR display = MonitorFromRect(&params->rgrc[0], MONITOR_DEFAULTTONEAREST);
+            RECT visible;
+            if (GetMonitorInfoW(display, &monitor) &&
+                IntersectRect(&visible, &params->rgrc[0], &monitor.rcWork))
+                params->rgrc[0] = visible;
+        }
+        return 0;
+    } else if (!fullscreen) {
+        LRESULT result;
+        if (DwmDefWindowProc(window, message, wp, lp, &result))
+            return result;
+        if (message == WM_NCHITTEST) {
+            POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT client;
+            int width, height;
+            layout_size(w, &width, &height);
+            if (width > 0 && height > 0 && ScreenToClient(window, &point) &&
+                GetClientRect(window, &client) && PtInRect(&client, point)) {
+                int x = (int)((int64_t)point.x * width / client.right);
+                int y = (int)((int64_t)point.y * height / client.bottom);
+                SDL_Point edge = {ph_display_units(x, w->content_scale),
+                                  ph_display_units(y, w->content_scale)};
+                if (y < PH_WINDOW_BAR_PX && hit_edges(w->window, &edge, w) == SDL_HITTEST_NORMAL)
+                    return chrome_at(w, width, height, x, y) == CHROME_DRAG ? HTCAPTION : HTCLIENT;
+            }
+        }
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+
 static void accessible_action(void *context)
 {
     ph_window *w = context;
@@ -4344,12 +4479,8 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
             ph_window_redraw(w);
         }
         else if (hit >= CHROME_ACT && hit < CHROME_ACT + RAIL_ACTIONS) {
-            static const SDL_Scancode keys[RAIL_ACTIONS] = {
-                SDL_SCANCODE_H, SDL_SCANCODE_S, SDL_SCANCODE_C, SDL_SCANCODE_N,
-                SDL_SCANCODE_P, SDL_SCANCODE_F7, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_F4
-            };
             w->workspace_action = PH_WORKSPACE_PHONE_SHORTCUT;
-            w->action_item = keys[hit - CHROME_ACT];
+            w->action_item = action_shortcuts[hit - CHROME_ACT];
         }
         else if (hit == CHROME_CLOSE) {
             if (w->workspace) {
@@ -4371,6 +4502,8 @@ void ph_window_destroy(ph_window *w)
     if (!w)
         return;
 #ifdef _WIN32
+    if (w->native_buttons && w->hwnd)
+        RemoveWindowSubclass(w->hwnd, native_caption_proc, 2);
     ph_accessibility_detach(w->accessibility);
 #endif
     ph_workspace_destroy(w->workspace);

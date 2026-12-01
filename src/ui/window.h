@@ -153,6 +153,9 @@ bool ph_window_reconnecting(const ph_window *w);
 void ph_window_set_input_policy(ph_window *w, bool bluetooth_ready, ph_control_policy policy);
 void ph_window_set_bluetooth_peer(ph_window *w, const char *name);
 bool ph_window_help_visible(const ph_window *w);
+bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint16 modifiers);
+bool ph_window_open_send_target(ph_window *w, size_t files);
+bool ph_window_send_target_open(const ph_window *w);
 
 /* F2 guided setup is local and consumes input while visible. */
 void ph_window_set_setup(ph_window *w, const ph_setup *setup);

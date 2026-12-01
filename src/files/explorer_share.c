@@ -33,7 +33,8 @@ static LRESULT CALLBACK receive_request(HWND window, UINT message, WPARAM wp, LP
             size_t length = request->cbData / sizeof(wchar_t);
             const wchar_t *body = request->lpData;
             if (!body || request->cbData % sizeof(wchar_t) || length < 67 ||
-                length > PH_EXPLORER_MAX_REQUEST || body[64] || body[length - 1] || !ph_explorer_valid_id(body))
+                length > PH_EXPLORER_MAX_REQUEST || body[64] || body[length - 1] ||
+                (!ph_explorer_valid_id(body) && wcscmp(body, PH_EXPLORER_PICK)))
                 return PH_EXPLORER_SEND_REJECTED;
             return watch->send(watch->user, body, body + 65, length - 65);
         }
@@ -142,7 +143,7 @@ bool ph_explorer_publish(const ph_session_state *sessions)
             for (int i = 0; ok && i < count; i++)
                 ok = publish_recipient(verbs, i, recipients[i].id, recipients[i].name, exe);
             if (ok)
-                ok = publish_recipient(verbs, count, PH_EXPLORER_PICK, L"Choose a recipient…", exe);
+                ok = publish_recipient(verbs, count, PH_EXPLORER_PICK, PH_EXPLORER_PICK_LABEL, exe);
             RegCloseKey(verbs);
         }
         RegCloseKey(menu);
@@ -165,10 +166,11 @@ static BOOL CALLBACK find_window(HWND window, LPARAM found)
 
 static const wchar_t *submit(const wchar_t *id, int count, wchar_t **files)
 {
-    if (count < 1 || !ph_explorer_valid_id(id))
-        return L"Choose an iPhone and at least one file.";
+    bool pick = !wcscmp(id, PH_EXPLORER_PICK);
+    if (count < 1 || (!pick && !ph_explorer_valid_id(id)))
+        return L"Select at least one file to send.";
 
-    wchar_t payload[PH_EXPLORER_MAX_REQUEST];
+    wchar_t payload[PH_EXPLORER_MAX_REQUEST] = {0};
     wcscpy(payload, id);
     size_t used = 65;
     for (int i = 0; i < count; i++) {
@@ -183,6 +185,12 @@ static const wchar_t *submit(const wchar_t *id, int count, wchar_t **files)
     EnumWindows(find_window, (LPARAM)&window);
     if (!window)
         return L"Open Porthole on this PC, then try again.";
+    if (pick) {
+        DWORD process = 0;
+        GetWindowThreadProcessId(window, &process);
+        if (process)
+            AllowSetForegroundWindow(process);
+    }
     COPYDATASTRUCT data = {EXPLORER_MESSAGE, (DWORD)(used * sizeof *payload), payload};
     DWORD_PTR result = 0;
     if (!SendMessageTimeoutW(window, WM_COPYDATA, 0, (LPARAM)&data,
@@ -196,47 +204,11 @@ static const wchar_t *submit(const wchar_t *id, int count, wchar_t **files)
     case PH_EXPLORER_SEND_UNKNOWN_PHONE:
         return L"This iPhone is unavailable. Check your saved devices in Porthole.";
     case PH_EXPLORER_SEND_BUSY:
-        return L"Finish the current transfer or screen sharing session before sending to another iPhone.";
+        return pick ? L"Finish the current action in Porthole, then try again."
+                    : L"Finish the current transfer or screen sharing session before sending to another iPhone.";
     default:
         return L"No files were queued. Open Porthole for details.";
     }
-}
-
-static const wchar_t *choose_and_submit(int count, wchar_t **files)
-{
-    ph_explorer_recipient recipients[PH_EXPLORER_MAX_RECIPIENTS];
-    unsigned available = ph_explorer_recipients(recipients);
-    if (!available)
-        return L"Pair an iPhone in Porthole to send files.";
-    TASKDIALOG_BUTTON buttons[PH_EXPLORER_MAX_RECIPIENTS];
-    enum { first_recipient = 100 };
-    for (unsigned i = 0; i < available; i++)
-        buttons[i] = (TASKDIALOG_BUTTON){first_recipient + (int)i, recipients[i].name};
-    TASKDIALOGCONFIG dialog = {
-        .cbSize = sizeof dialog,
-        .dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION,
-        .dwCommonButtons = TDCBF_CANCEL_BUTTON,
-        .pszWindowTitle = L"Porthole",
-        .pszMainInstruction = L"Choose an iPhone",
-        .cButtons = available,
-        .pButtons = buttons,
-    };
-    int choice = 0;
-    /* Task dialogs are exported by Common Controls v6. Resolve that version
-     * only here so callers with an older activation context can still start. */
-    HMODULE controls = LoadLibraryExW(L"comctl32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!controls)
-        return L"Open Porthole to choose an iPhone.";
-    typedef HRESULT (WINAPI *task_dialog_fn)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
-    FARPROC address = GetProcAddress(controls, "TaskDialogIndirect");
-    task_dialog_fn show_dialog = (task_dialog_fn)(void (WINAPI *)(void))address;
-    HRESULT result = show_dialog ? show_dialog(&dialog, &choice, NULL, NULL) : E_NOTIMPL;
-    FreeLibrary(controls);
-    if (FAILED(result))
-        return L"Open Porthole to choose an iPhone.";
-    if (choice < first_recipient || (unsigned)(choice - first_recipient) >= available)
-        return NULL;
-    return submit(recipients[choice - first_recipient].id, count, files);
 }
 
 bool ph_explorer_command_line(int *exit_code)
@@ -247,9 +219,8 @@ bool ph_explorer_command_line(int *exit_code)
         return false;
     bool explorer = count >= 2 && !wcscmp(arguments[1], PH_EXPLORER_SWITCH);
     if (explorer) {
-        const wchar_t *error = count < 4 ? L"Choose an iPhone and at least one file."
-            : !wcscmp(arguments[2], PH_EXPLORER_PICK) ? choose_and_submit(count - 3, arguments + 3)
-                                                    : submit(arguments[2], count - 3, arguments + 3);
+        const wchar_t *error = count < 4 ? L"Select at least one file to send."
+                                        : submit(arguments[2], count - 3, arguments + 3);
         if (error)
             MessageBoxW(NULL, error, L"Porthole", MB_OK | MB_ICONINFORMATION);
         *exit_code = error ? 1 : 0;

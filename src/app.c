@@ -46,6 +46,7 @@
 #include <SDL_syswm.h>
 #include <commctrl.h>
 #include "files/explorer_share.h"
+#include "files/explorer_menu.h"
 /* windows.h (via upath.h) defines these as old segment keywords. */
 #undef near
 #undef far
@@ -155,6 +156,10 @@ typedef struct inbox_other {
 typedef struct app {
     const ph_app_options *opt;
     ph_window *win;
+#ifdef _WIN32
+    wchar_t *explorer_files;
+    size_t explorer_file_chars;
+#endif
     ph_history *history;
     unsigned history_generation;
     char history_profile[65];
@@ -2510,7 +2515,9 @@ static void handle_key(app *a, const SDL_KeyboardEvent *e)
         }
         return;
     }
-    if (ph_window_help_visible(a->win)) {
+    if (ph_window_help_visible(a->win) &&
+        !ph_window_inline_phone_shortcut(a->win, sc, e->keysym.mod) &&
+        !(!down && (unsigned)sc < 256 && a->input.local[sc])) {
         if (down && sc == SDL_SCANCODE_ESCAPE && !e->repeat) {
             a->gesture_keys[sc] = true;
             ph_window_toggle_help(a->win);
@@ -4399,10 +4406,38 @@ static bool queue_pc_file(app *a, const char *path)
 }
 
 #ifdef _WIN32
+static ph_explorer_send_result pick_explorer_destination(app *a, const wchar_t *files, size_t chars)
+{
+    if (a->explorer_files)
+        return PH_EXPLORER_SEND_BUSY;
+    size_t count = 0;
+    for (size_t offset = 0; offset < chars; offset += wcslen(files + offset) + 1)
+        if (files[offset])
+            count++;
+    wchar_t *copy = count ? malloc(chars * sizeof *copy) : NULL;
+    if (!copy)
+        return PH_EXPLORER_SEND_REJECTED;
+    if (!ph_window_open_send_target(a->win, count)) {
+        free(copy);
+        return PH_EXPLORER_SEND_BUSY;
+    }
+    memcpy(copy, files, chars * sizeof *copy);
+    a->explorer_files = copy;
+    a->explorer_file_chars = chars;
+    SDL_Window *window = SDL_GetWindowFromID(ph_window_id(a->win));
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
+        SDL_RestoreWindow(window);
+    ph_window_show(a->win);
+    SDL_RaiseWindow(window);
+    return PH_EXPLORER_SEND_ACCEPTED;
+}
+
 static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *recipient,
                                                   const wchar_t *files, size_t count)
 {
     app *a = user;
+    if (!stop_requested && !wcscmp(recipient, PH_EXPLORER_PICK))
+        return pick_explorer_destination(a, files, count);
     char id[65];
     if (stop_requested || !ph_narrow(recipient, id, sizeof id))
         return PH_EXPLORER_SEND_REJECTED;
@@ -4698,6 +4733,28 @@ static void apply_window_action(app *a, bool *running)
     ph_workspace *ui = ph_window_workspace(a->win);
     const char *device = ph_workspace_device(ui), *value = ph_workspace_value(ui);
     const char *phone_id = strncmp(device, "phone:", 6) == 0 ? device + 6 : NULL;
+#ifdef _WIN32
+    if (action == PH_WORKSPACE_SEND_TO_DEVICE || action == PH_WORKSPACE_CANCEL_DEVICE_SEND) {
+        if (action == PH_WORKSPACE_SEND_TO_DEVICE && a->explorer_files && phone_id) {
+            wchar_t recipient[65];
+            if (MultiByteToWideChar(CP_UTF8, 0, phone_id, -1, recipient, ARRAYSIZE(recipient))) {
+                ph_explorer_send_result result = send_from_explorer(a, recipient, a->explorer_files,
+                                                                       a->explorer_file_chars);
+                if (result == PH_EXPLORER_SEND_BUSY)
+                    ph_window_set_detail(a->win, "Finish the active transfer or screen sharing before sending to another iPhone.");
+                else if (result == PH_EXPLORER_SEND_UNKNOWN_PHONE)
+                    ph_window_set_detail(a->win, "This iPhone is no longer available.");
+                else if (result == PH_EXPLORER_SEND_PARTIAL)
+                    ph_window_set_detail(a->win, "Some files couldn’t be queued. Check File history.");
+                else if (result == PH_EXPLORER_SEND_ACCEPTED)
+                    ph_window_set_detail(a->win, "Files queued.");
+            }
+        }
+        free(a->explorer_files);
+        a->explorer_files = NULL;
+        return;
+    }
+#endif
     if (action == PH_WORKSPACE_RETRY_PAIRING) {
         retry_pairing(a);
     } else if (action == PH_WORKSPACE_CHECK_AGAIN) {
@@ -5260,6 +5317,12 @@ int ph_app_run(const ph_app_options *opt)
 #endif
             a.session_poll = SDL_GetTicks64();
         }
+#ifdef _WIN32
+        if (a.explorer_files && !ph_window_send_target_open(a.win)) {
+            free(a.explorer_files);
+            a.explorer_files = NULL;
+        }
+#endif
         ph_window_tick(a.win);
         if (SDL_GetTicks64() - a.address_poll_at >= 5000) {
             char hint[96];
@@ -5366,6 +5429,9 @@ int ph_app_run(const ph_app_options *opt)
     rc = 0;
 
 done:
+#ifdef _WIN32
+    free(a.explorer_files);
+#endif
     ph_xdnd_cancel();
     hide_ghost(&a);
     ph_transfer_card_destroy(a.card);

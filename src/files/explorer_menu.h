@@ -12,6 +12,7 @@
 #define PH_EXPLORER_APP_PATH L"PortholeAppPath"
 #define PH_EXPLORER_SWITCH L"--explorer-send"
 #define PH_EXPLORER_PICK L"choose"
+#define PH_EXPLORER_PICK_LABEL L"Send to iPhone…"
 #define PH_EXPLORER_MAX_RECIPIENTS 16
 #define PH_EXPLORER_MAX_REQUEST 32767
 

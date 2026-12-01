@@ -14,7 +14,8 @@ typedef enum ph_workspace_view {
     PH_WORKSPACE_SETTINGS,
     PH_WORKSPACE_HISTORY,
     PH_WORKSPACE_CLIPBOARD,
-    PH_WORKSPACE_FILES
+    PH_WORKSPACE_FILES,
+    PH_WORKSPACE_SEND_TARGET
 } ph_workspace_view;
 enum { PH_SETTINGS_CONTROLS = 2, PH_SETTINGS_HELP = 5, PH_SETTINGS_DEVICES = 7,
        PH_SETTINGS_ABOUT, PH_SETTINGS_COUNT };
@@ -75,7 +76,9 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_CLIP_DRAG, /* id: a clipboard photo is being dragged out, to a folder or app */
     PH_WORKSPACE_OPEN_FILE, /* id: open a File history entry in the app Windows uses for it */
     PH_WORKSPACE_CHECK_AGAIN, /* Connection check: probe both file directions now */
-    PH_WORKSPACE_COPY_DIAGNOSTICS /* Connection check: copy the allowlisted report */
+    PH_WORKSPACE_COPY_DIAGNOSTICS, /* Connection check: copy the allowlisted report */
+    PH_WORKSPACE_SEND_TO_DEVICE,
+    PH_WORKSPACE_CANCEL_DEVICE_SEND
 } ph_workspace_action;
 typedef struct ph_workspace_live {
     char bluetooth_peer[128];
@@ -136,6 +139,7 @@ const char *ph_workspace_device(const ph_workspace *ui);
 const char *ph_workspace_value(const ph_workspace *ui);
 void ph_workspace_open_section(ph_workspace *ui, int section);
 void ph_workspace_open_history(ph_workspace *ui, bool received);
+void ph_workspace_set_send_count(ph_workspace *ui, size_t count);
 bool ph_workspace_target(ph_workspace *ui, ph_workspace_action action, int *x, int *y);
 /* The confirm button of the question showing now (Cancel sending?, …). */
 bool ph_workspace_confirm_target(ph_workspace *u, int *x, int *y);

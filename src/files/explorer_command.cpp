@@ -165,7 +165,7 @@ public:
     {
         count = ph_explorer_recipients(rows);
         wcscpy(rows[count].id, PH_EXPLORER_PICK);
-        wcscpy(rows[count].name, L"Choose a recipient…");
+        wcscpy(rows[count].name, PH_EXPLORER_PICK_LABEL);
         count++;
     }
 

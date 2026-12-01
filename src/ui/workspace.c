@@ -87,6 +87,7 @@ struct ph_workspace {
     uint64_t revision;
     size_t cursor, anchor;
     ph_session_state sessions;
+    size_t send_count;
     char device_id[129], edit_value[129];
     bool section_menu, date_menu;
     int date_range;
@@ -2281,9 +2282,11 @@ bool ph_workspace_set_sessions(ph_workspace *u, const ph_session_state *state)
         SDL_StopTextInput();
     }
     /* A slot number can be reused when a device leaves or a new request appears. */
-    if (u->pressed.action >= UI_RENAME && u->pressed.action <= UI_REJECT)
+    if ((u->pressed.action >= UI_RENAME && u->pressed.action <= UI_REJECT) ||
+        u->pressed.action == PH_WORKSPACE_SEND_TO_DEVICE)
         u->pressed = (ui_hit){0};
-    if (u->focused.action >= UI_RENAME && u->focused.action <= UI_REJECT)
+    if ((u->focused.action >= UI_RENAME && u->focused.action <= UI_REJECT) ||
+        u->focused.action == PH_WORKSPACE_SEND_TO_DEVICE)
         u->focused = (ui_hit){0};
     u->sessions = *state;
     u->revision++;
@@ -2964,6 +2967,58 @@ static void confirmation(ph_workspace *u)
                              : "New code",
            UI_CONFIRM, 0, true, true);
 }
+void ph_workspace_set_send_count(ph_workspace *u, size_t count)
+{
+    u->send_count = count;
+}
+
+static void send_target_page(ph_workspace *u)
+{
+    SDL_Rect b = u->rect;
+    int width = SDL_min(480, b.w - 32);
+    int x = b.x + (b.w - width) / 2;
+    close_button(u, b.x + b.w - 44, b.y + 10, PH_WORKSPACE_CLOSE);
+    int y = text(u, "Send to iPhone", x, b.y + 42, width - 36, 23, true, u->ink) + 6;
+    char detail[64];
+    snprintf(detail, sizeof detail, "%zu %s selected", u->send_count, u->send_count == 1 ? "file" : "files");
+    y = text(u, detail, x, y, width, 12, false, u->muted) + 20;
+
+    SDL_Rect viewport = {x, y, width, SDL_max(0, b.y + b.h - y - 16)};
+    SDL_RenderSetClipRect(u->renderer, &viewport);
+    int row = y - u->scroll, phone_number = 0;
+    for (int i = 0; i < u->sessions.count; i++) {
+        const ph_session_device *device = &u->sessions.devices[i];
+        if (!device->companion)
+            continue;
+        phone_number++;
+        SDL_Rect card_box = {x, row, width, 56};
+        if (SDL_HasIntersection(&viewport, &card_box)) {
+            unsigned same_name = 0;
+            for (int j = 0; j < u->sessions.count; j++)
+                if (u->sessions.devices[j].companion && !strcmp(u->sessions.devices[j].name, device->name))
+                    same_name++;
+            char name[144];
+            if (same_name > 1)
+                snprintf(name, sizeof name, "%s (%d)", device->name, phone_number);
+            else
+                snprintf(name, sizeof name, "%s", device->name);
+            card(u, card_box);
+            ph_icon_draw(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 14, row + 16, 22, 22}, u->muted);
+            fitted_label(u, name, x + 48, row + 9, width - 80, 13, true, u->ink);
+            text(u, device->connected ? "Connected" : "Sends when this iPhone connects",
+                 x + 48, row + 30, width - 72, 11, false, device->connected ? u->positive : u->muted);
+            ph_icon_draw(u->renderer, PH_ICON_CHEVRON, (SDL_Rect){x + width - 24, row + 20, 14, 14}, u->muted);
+            hit(u, card_box, PH_WORKSPACE_SEND_TO_DEVICE, i, name);
+        }
+        row += 64;
+    }
+    if (!phone_number)
+        text(u, "Pair an iPhone in Settings to send files.", x, y, width, 12, false, u->muted);
+    u->scroll_limit = SDL_max(0, row + u->scroll - y - viewport.h);
+    SDL_RenderSetClipRect(u->renderer, NULL);
+    settings_scrollbar(u, viewport);
+}
+
 static void draw_page(ph_workspace *u)
 {
     SDL_Rect b = u->rect;
@@ -2985,6 +3040,8 @@ static void draw_page(ph_workspace *u)
         history_page(u);
     else if (view == PH_WORKSPACE_FILES)
         files_panel(u, true);
+    else if (view == PH_WORKSPACE_SEND_TARGET)
+        send_target_page(u);
     else
         clipboard_page(u);
 }
@@ -3099,6 +3156,14 @@ static void activate(ph_workspace *u, ui_hit h)
     int a = h.action;
     bool had_error = u->error[0];
     u->error[0] = 0;
+    if (a == PH_WORKSPACE_SEND_TO_DEVICE) {
+        if (h.id >= (uint64_t)u->sessions.count || !u->sessions.devices[h.id].companion)
+            return;
+        const ph_session_device *device = &u->sessions.devices[h.id];
+        snprintf(u->device_id, sizeof u->device_id, "%s", device->id);
+        queue(u, PH_WORKSPACE_SEND_TO_DEVICE, 0);
+        return;
+    }
     if (a == UI_CLIP_PHOTO) {
         queue(u, PH_WORKSPACE_CLIP_OPEN, h.id);
         return;
@@ -3469,7 +3534,7 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
     }
     if (event->type == SDL_KEYDOWN && symbol == SDLK_ESCAPE &&
         (u->confirm || u->date_menu || u->history_open || u->view == PH_WORKSPACE_SETTINGS ||
-         u->view == PH_WORKSPACE_CLIPBOARD || u->focused.action)) {
+         u->view == PH_WORKSPACE_CLIPBOARD || u->view == PH_WORKSPACE_SEND_TARGET || u->focused.action)) {
         if (u->confirm)
             u->confirm = 0;
         else if (u->date_menu)

@@ -614,11 +614,25 @@ static void test_multiformat_clipboard(HWND window)
     ph_hostclip_shutdown();
 }
 
-static void test_windows_caption(HWND window)
+static void test_windows_caption(SDL_Window *native, HWND window)
 {
-    TITLEBARINFO title = {.cbSize = sizeof title};
-    CHECK(GetTitleBarInfo(window, &title));
-    CHECK(title.rcTitleBar.bottom > title.rcTitleBar.top);
+    RECT client;
+    POINT origin = {0, 0};
+    CHECK(GetClientRect(window, &client) && ClientToScreen(window, &origin));
+    int width, height;
+    SDL_GetWindowSize(native, &width, &height);
+    CHECK(width > 170 && height > PH_WINDOW_BAR_PX);
+    bool minimize = false, maximize = false, close = false;
+    int right = origin.x + client.right;
+    int left = right - client.right * 152 / width;
+    int y = origin.y + client.bottom * (PH_WINDOW_BAR_PX / 2) / height;
+    for (int x = left; x < right; x += 3) {
+        LRESULT hit = SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(x, y));
+        minimize |= hit == HTMINBUTTON;
+        maximize |= hit == HTMAXBUTTON;
+        close |= hit == HTCLOSE;
+    }
+    CHECK(minimize && maximize && close);
 
     SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
     CHECK(IsZoomed(window));
@@ -638,7 +652,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     CHECK(SDL_GetWindowWMInfo(native, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
-    test_windows_caption(info.info.win.window);
+    test_windows_caption(native, info.info.win.window);
     test_multiformat_clipboard(info.info.win.window);
     SDL_RendererInfo renderer;
     CHECK(SDL_GetRendererInfo(SDL_GetRenderer(native), &renderer) == 0);
@@ -768,7 +782,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     screenshot(w, dir, "setup-from-settings");
     int client_width;
     SDL_GetWindowSize(native, &client_width, NULL);
-    CHECK(ph_window_setup_click(w, client_width - 24, 24) == PH_SETUP_ACTION_CLOSE);
+    CHECK(ph_window_setup_click(w, client_width - 24, PH_WINDOW_BAR_PX + 24) == PH_SETUP_ACTION_CLOSE);
     ph_setup_close(&setup);
     ph_window_set_setup(w, &setup);
     CHECK(ph_window_help_visible(w) && ph_workspace_current_section(workspace) == 2);
@@ -1461,6 +1475,10 @@ int main(int argc, char **argv)
     ph_workspace_open_section(workspace, PH_SETTINGS_CONTROLS);
     ph_window_open_settings(w);
     CHECK(ph_window_help_visible(w));
+    CHECK(ph_window_inline_phone_shortcut(w, SDL_SCANCODE_H, KMOD_LALT));
+    CHECK(ph_window_inline_phone_shortcut(w, SDL_SCANCODE_S, KMOD_LALT));
+    CHECK(!ph_window_inline_phone_shortcut(w, SDL_SCANCODE_H, KMOD_NONE));
+    CHECK(!ph_window_inline_phone_shortcut(w, SDL_SCANCODE_X, KMOD_LALT));
     int settings_width, settings_height;
     SDL_GetWindowSize(native, &settings_width, &settings_height);
     CHECK(ph_window_to_video(w, 180, settings_height / 2, &vx, &vy));
@@ -1568,8 +1586,31 @@ int main(int argc, char **argv)
         CHECK(ww == 360);
         ph_window_set_active_transfer(w, "");
     }
+    /* Settings was open before the first frame. Fitting must remember the pane width. */
+    ph_window_clear(w);
+    ph_window_open_settings(w);
+    ph_window_present(w, frame, &screen);
+    int with_settings, without_settings;
+    SDL_GetWindowSize(native, &with_settings, NULL);
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+    SDL_GetWindowSize(native, &without_settings, NULL);
+    CHECK(with_settings - without_settings >= 380);
     av_frame_free(&frame);
     ph_window_clear(w);
+    ph_session_state picker_devices = {.count = 2, .devices = {
+        {.id = "phone:first", .name = "Personal iPhone", .connected = true, .companion = true},
+        {.id = "usb", .name = "USB screen"},
+    }};
+    CHECK(ph_workspace_set_sessions(workspace, &picker_devices));
+    CHECK(ph_window_open_send_target(w, 2));
+    CHECK(ph_window_send_target_open(w));
+    click_workspace(w, PH_WORKSPACE_SEND_TO_DEVICE);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_SEND_TO_DEVICE);
+    CHECK(!ph_window_send_target_open(w) && !strcmp(ph_workspace_device(workspace), "phone:first"));
+    CHECK(ph_window_open_send_target(w, 1));
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    CHECK(!ph_window_send_target_open(w));
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_CANCEL_DEVICE_SEND);
     ph_window_set_pull_hint(w, "");
     ph_window_set_share_available(w, false);
     screenshot(w, dir, "08-sharing-unavailable");
