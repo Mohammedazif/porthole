@@ -2005,8 +2005,10 @@ ph_window *ph_window_create(const char *title)
     if (SDL_GetWindowWMInfo(w->window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
         w->hwnd = info.info.win.window;
         HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        if (user32)
-            w->is_arranged = (BOOL (WINAPI *)(HWND))GetProcAddress(user32, "IsWindowArranged");
+        if (user32) {
+            FARPROC arranged = GetProcAddress(user32, "IsWindowArranged");
+            w->is_arranged = (BOOL (WINAPI *)(HWND))(void (WINAPI *)(void))arranged;
+        }
         if (!SetWindowSubclass(w->hwnd, native_chrome, 2, (DWORD_PTR)w))
             PH_LOGW("could not attach the Windows caption hit test");
     }
