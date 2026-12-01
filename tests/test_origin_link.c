@@ -514,7 +514,7 @@ static void test_chunked_yield(ph_origin *origin, int fd, const char *path, cons
     }
     line(fd, reply, sizeof reply);
     CHECK(!strncmp(reply, "PULL ", 5));
-    say(fd, "MISS\n");
+    say(fd, "MISS photo-access-required\n");
     line(fd, reply, sizeof reply);
     CHECK(sscanf(reply, "PUSH3 %32s", again) == 1 && !strcmp(again, transfer));
     snprintf(command, sizeof command, "OFFSET %s %llu\n", transfer, got);
@@ -536,7 +536,7 @@ static void test_chunked_yield(ph_origin *origin, int fd, const char *path, cons
     say(fd, command);
     expect_result(origin, 1);
     char path_out[256];
-    CHECK(ph_origin_take(origin, path_out, sizeof path_out) == PH_ORIGIN_MISS);
+    CHECK(ph_origin_take(origin, path_out, sizeof path_out) == PH_ORIGIN_PHOTO_ACCESS_REQUIRED);
 }
 
 static bool receive_profile(void *user, const char *credential, char out[65])

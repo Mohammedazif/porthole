@@ -1759,8 +1759,6 @@ static void end_pull(app *a)
                      copied ? " Press Ctrl+V to paste it into an app." : "");
         ph_window_set_detail(a->win, detail);
     }
-    else if (note == 4)
-        ph_window_set_detail(a->win, "Not a photo or video from this iPhone's library");
     else if (note == 1)
         ph_window_set_detail(a->win, "Open Porthole on the iPhone, then drag the photo again");
     else if (note == 5)
@@ -1810,7 +1808,7 @@ static void note_origin(app *a)
     if ((!a->pull.pulling && !a->pull.armed) || a->pull_note != 2)
         return;
     result = ph_origin_take(a->origin, path, sizeof path);
-    if (result != PH_ORIGIN_FILE && result != PH_ORIGIN_MISS)
+    if (result == PH_ORIGIN_IDLE || result == PH_ORIGIN_PENDING)
         return;
     if (result == PH_ORIGIN_FILE)
         snprintf(a->pull_path, sizeof a->pull_path, "%s", path);
@@ -1827,7 +1825,12 @@ static void note_origin(app *a)
     } else {
         a->pull_note = 4;
         hide_ghost(a);
-        ph_window_set_detail(a->win, "Not a photo or video from this iPhone's library");
+        const char *detail = result == PH_ORIGIN_PHOTO_ACCESS_REQUIRED
+            ? "Open Porthole on your iPhone and allow Photo access, then drag again."
+            : result == PH_ORIGIN_PHOTO_LIBRARY_PREPARING
+            ? "The iPhone is preparing its photo library. Try dragging again shortly."
+            : "Not a photo or video from this iPhone's library";
+        ph_window_set_detail(a->win, detail);
         if (a->pull_hold)
             end_pull(a);
     }

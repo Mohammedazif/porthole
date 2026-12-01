@@ -1592,7 +1592,12 @@ static void serve_client(ph_origin *o, int fd)
             PH_LOGI("photo pull: no original was exported%s%.120s%s", line[4] ? " (iPhone: " : "",
                     line[4] ? line + 5 : "", line[4] ? ")" : "");
             pthread_mutex_lock(&o->lock);
-            o->ready = PH_ORIGIN_MISS;
+            if (!strcmp(line, "MISS photo-access-required"))
+                o->ready = PH_ORIGIN_PHOTO_ACCESS_REQUIRED;
+            else if (!strcmp(line, "MISS photo-library-preparing"))
+                o->ready = PH_ORIGIN_PHOTO_LIBRARY_PREPARING;
+            else
+                o->ready = PH_ORIGIN_MISS;
             o->ready_id = id;
             o->path[0] = 0;
             pthread_mutex_unlock(&o->lock);

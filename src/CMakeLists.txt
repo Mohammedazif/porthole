@@ -78,8 +78,11 @@ endif()
 
 add_executable(porthole main.c)
 if(WIN32)
-    configure_file(ui/windows.rc.in ${CMAKE_CURRENT_BINARY_DIR}/generated/porthole.rc @ONLY)
-    target_sources(porthole PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/porthole.rc)
+    set(porthole_resource "${CMAKE_CURRENT_BINARY_DIR}/generated/porthole.rc")
+    set(porthole_icon "${PROJECT_SOURCE_DIR}/branding/porthole/app-icons/desktop/porthole.ico")
+    configure_file(ui/windows.rc.in "${porthole_resource}" @ONLY)
+    set_source_files_properties("${porthole_resource}" PROPERTIES OBJECT_DEPENDS "${porthole_icon}")
+    target_sources(porthole PRIVATE "${porthole_resource}")
 endif()
 target_link_libraries(porthole PRIVATE porthole_core)
 porthole_set_warnings(porthole)
@@ -108,6 +111,7 @@ if(PORTHOLE_WITH_AIRPLAY)
         ui/transfer_card.c
         ui/wintray.c
         ui/generated/brand_art.c
+        ui/generated/app_icon.c
         ui/chrome.c
         video/decoder.c
         media/shot.c

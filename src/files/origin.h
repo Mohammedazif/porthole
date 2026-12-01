@@ -20,7 +20,9 @@ typedef enum ph_origin_result {
     PH_ORIGIN_IDLE = 0,
     PH_ORIGIN_PENDING,
     PH_ORIGIN_FILE,
-    PH_ORIGIN_MISS
+    PH_ORIGIN_MISS,
+    PH_ORIGIN_PHOTO_ACCESS_REQUIRED,
+    PH_ORIGIN_PHOTO_LIBRARY_PREPARING
 } ph_origin_result;
 
 typedef enum ph_origin_start_status {

@@ -1800,6 +1800,13 @@ static void push_shortcut(ph_window *w, SDL_Scancode key, SDL_Keymod mod)
     SDL_PushEvent(&event);
 }
 
+static void set_window_size(ph_window *w, int width, int height)
+{
+    w->sized_w = width;
+    w->sized_h = height;
+    SDL_SetWindowSize(w->window, width, height);
+}
+
 static void flip_panel(ph_window *w, bool *flag, int points)
 {
     int *expansion = flag == &w->settings_visible ? &w->settings_expansion
@@ -1840,11 +1847,7 @@ static void flip_panel(ph_window *w, bool *flag, int points)
             y = SDL_clamp(y, usable.y, usable.y + SDL_max(0, usable.h - height));
             SDL_SetWindowPosition(w->window, x, y);
         }
-        SDL_SetWindowSize(w->window, width, height);
-        if (height != wh) {
-            w->sized_w = width;
-            w->sized_h = height;
-        }
+        set_window_size(w, width, height);
         if (*flag)
             *expansion = width - ww;
     } else if (*flag) {
@@ -1916,7 +1919,7 @@ ph_window *ph_window_create(const char *title)
                                       ph_brand_lockup_h);
     {
         SDL_Surface *icon = SDL_CreateRGBSurfaceWithFormatFrom(
-            (void *)ph_brand_icon, ph_brand_icon_w, ph_brand_icon_h, 32, ph_brand_icon_w * 4,
+            (void *)ph_app_icon, ph_app_icon_size, ph_app_icon_size, 32, ph_app_icon_size * 4,
             SDL_PIXELFORMAT_RGBA32);
         if (icon) {
             SDL_SetWindowIcon(w->window, icon);
@@ -2580,9 +2583,7 @@ static void resize_to_display(ph_window *w, SDL_Rect usable, float ratio)
     int height = SDL_clamp(ph_display_units(old_h, ratio), min_h, SDL_max(min_h, usable.h));
     ph_chrome_place_client(width, height, usable.x, usable.y, usable.w, usable.h, &insets,
                            old_x, old_y, old_w, old_h, false, &x, &y);
-    w->sized_w = width;
-    w->sized_h = height;
-    SDL_SetWindowSize(w->window, width, height);
+    set_window_size(w, width, height);
     SDL_SetWindowPosition(w->window, x, y);
 }
 
@@ -2635,7 +2636,7 @@ static void place_waiting(ph_window *w)
         client_h = usable.h;
     x = usable.x + (usable.w - client_w) / 2;
     y = usable.y + (usable.h - client_h) / 2;
-    SDL_SetWindowSize(w->window, client_w, client_h);
+    set_window_size(w, client_w, client_h);
     SDL_SetWindowPosition(w->window, x, y);
 }
 
@@ -2645,9 +2646,6 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center)
     ph_window_insets insets;
     int client_w, client_h, x, y, cur_x, cur_y, cur_w, cur_h;
 
-    if (SDL_GetWindowFlags(w->window) &
-        (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED))
-        return;
     usable_bounds(w->window, &usable);
     insets = frame_insets(w->window);
     const float scale = w->content_scale;
@@ -2674,23 +2672,28 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center)
     SDL_GetWindowSize(w->window, &cur_w, &cur_h);
     ph_chrome_place_client(client_w, client_h, usable.x, usable.y, usable.w, usable.h, &insets,
                            cur_x, cur_y, cur_w, cur_h, center, &x, &y);
-    SDL_SetWindowSize(w->window, client_w, client_h);
+    set_window_size(w, client_w, client_h);
     SDL_SetWindowPosition(w->window, x, y);
 }
 
-static void fit_window_to_picture(ph_window *w, int pic_w, int pic_h)
+static bool fit_window_to_picture(ph_window *w, int pic_w, int pic_h)
 {
+    if (SDL_GetWindowFlags(w->window) &
+        (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))
+        return false;
+
     bool first = w->fit_w == 0;
     bool turned = !first && ((pic_w > pic_h) != (w->fit_w > w->fit_h));
 
     w->fit_w = pic_w;
     w->fit_h = pic_h;
     w->pending_w = w->pending_h = 0;
-    Uint32 flags = SDL_GetWindowFlags(w->window);
-    PH_LOGI("window: fitting a %dx%d picture%s", pic_w, pic_h,
-            (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED))
-                ? " (kept: the window is maximized or full screen)" : "");
     place_window(w, pic_w, pic_h, first || turned);
+    int width, height;
+    SDL_GetWindowSize(w->window, &width, &height);
+    PH_LOGI("window: %dx%d picture, requested %dx%d window, actual %dx%d",
+            pic_w, pic_h, w->sized_w, w->sized_h, width, height);
+    return true;
 }
 
 /* After a resize from an edge, the other side follows so the phone keeps its shape:
@@ -2708,7 +2711,7 @@ void ph_window_keep_aspect(ph_window *w)
     SDL_GetWindowSize(w->window, &ww, &wh);
     /* Settings that made the window taller than the picture keeps that height. */
     if (!ph_workspace_keep_aspect(w->workspace) || w->settings_height_expansion ||
-        (flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP))) {
+        (flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) {
         w->sized_w = ww;
         w->sized_h = wh;
         return;
@@ -2800,9 +2803,9 @@ static SDL_YUV_CONVERSION_MODE yuv_mode_for(const AVFrame *f)
 
 static void track_size(ph_window *w, int sw, int sh)
 {
-    if (!w->fit_w) {
-        fit_window_to_picture(w, sw, sh); /* first picture: fit right away */
-    } else if (sw == w->fit_w && sh == w->fit_h) {
+    if (!w->fit_w && fit_window_to_picture(w, sw, sh))
+        return; /* first picture: fit right away if the window allows it */
+    if (sw == w->fit_w && sh == w->fit_h) {
         w->pending_w = w->pending_h = 0;
     } else if (sw != w->pending_w || sh != w->pending_h) {
         w->pending_w = sw;
@@ -2864,9 +2867,9 @@ void ph_window_tick(ph_window *w)
         w->copied_until = 0;
         ph_window_redraw(w);
     }
-    if (!w->pairing_visible && w->pending_w &&
-        now - w->pending_since >= RESIZE_SETTLE_MS) {
-        fit_window_to_picture(w, w->pending_w, w->pending_h);
+    if (!w->pairing_visible && !w->snip_open && w->pending_w &&
+        now - w->pending_since >= RESIZE_SETTLE_MS &&
+        fit_window_to_picture(w, w->pending_w, w->pending_h)) {
         ph_window_redraw(w);
     }
 }

@@ -1,6 +1,6 @@
 #include <windows.h>
 
-1 ICON "@PROJECT_SOURCE_DIR@/branding/porthole/app-icons/light/porthole.ico"
+1 ICON "@porthole_icon@"
 1 24 "@PROJECT_SOURCE_DIR@/src/ui/windows.manifest"
 
 VS_VERSION_INFO VERSIONINFO
