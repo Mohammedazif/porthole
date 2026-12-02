@@ -16,6 +16,7 @@
 #include "ui/display_scale.h"
 #include "ui/drawing.h"
 #include "ui/text.h"
+#include "ui/theme.h"
 
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -254,7 +255,7 @@ static void fit_name(char *out, size_t cap, const char *text, int width, int sca
 }
 
 static void draw_button(SDL_Renderer *renderer, SDL_Rect box, const char *label,
-                        ph_control_icon icon, SDL_Color bg, SDL_Color ink)
+                        ph_control_icon icon, SDL_Color bg, SDL_Color ink, SDL_Color icon_ink)
 {
     if (box.w < 1)
         return;
@@ -264,7 +265,7 @@ static void draw_button(SDL_Renderer *renderer, SDL_Rect box, const char *label,
     bool with_icon = (int)icon >= 0;
     int left = box.x + (box.w - tw - (with_icon ? 22 : 0)) / 2;
     if (with_icon)
-        ph_icon_draw(renderer, icon, (SDL_Rect){left, box.y + (box.h - 15) / 2, 15, 15}, ink);
+        ph_icon_draw(renderer, icon, (SDL_Rect){left, box.y + (box.h - 15) / 2, 15, 15}, icon_ink);
     ph_text_draw(renderer, label, left + (with_icon ? 22 : 0), box.y + (box.h - ph_text_line_height(font)) / 2,
                  tw + 3, font, ink);
 }
@@ -422,11 +423,9 @@ static void paint(ph_transfer_card *c, Uint64 now)
     c->dirty = false;
     c->painted_at = now;
     layout_buttons(c);
-    SDL_Color bg = c->dark ? (SDL_Color){27, 30, 34, 255} : (SDL_Color){250, 251, 253, 255};
-    SDL_Color ink = c->dark ? (SDL_Color){245, 246, 248, 255} : (SDL_Color){20, 27, 36, 255};
-    SDL_Color muted = c->dark ? (SDL_Color){173, 184, 197, 255} : (SDL_Color){77, 91, 109, 255};
-    SDL_Color tile = c->dark ? (SDL_Color){42, 48, 57, 255} : (SDL_Color){232, 236, 241, 255};
-    SDL_Color hover = c->dark ? (SDL_Color){58, 67, 80, 255} : (SDL_Color){215, 224, 234, 255};
+    const ph_theme_colors *colors = ph_theme(c->dark);
+    SDL_Color bg = colors->surface, ink = colors->ink, muted = colors->muted;
+    SDL_Color tile = colors->raised, hover = colors->selected;
     SDL_Renderer *r = c->renderer;
     SDL_SetRenderDrawColor(r, bg.r, bg.g, bg.b, 255);
     SDL_RenderClear(r);
@@ -461,13 +460,12 @@ static void paint(ph_transfer_card *c, Uint64 now)
     if (c->hot_close)
         ph_ui_round_rect(r, c->close_r, 7, hover);
     ph_icon_draw(r, PH_ICON_CLOSE,
-                 (SDL_Rect){c->close_r.x + 6, c->close_r.y + 6, 16, 16}, ink);
+                 (SDL_Rect){c->close_r.x + 6, c->close_r.y + 6, 16, 16}, colors->accent_line);
 
     SDL_Rect file = {PAD, 53, 44, 46};
     if (c->received && several(c)) {
         /* A stack of files, with how many. */
-        SDL_Color back = c->dark ? (SDL_Color){34, 39, 46, 255} : (SDL_Color){222, 227, 234, 255};
-        ph_ui_round_rect(r, (SDL_Rect){file.x + 7, file.y - 5, file.w - 4, file.h - 2}, 9, back);
+        ph_ui_round_rect(r, (SDL_Rect){file.x + 7, file.y - 5, file.w - 4, file.h - 2}, 9, colors->border);
         ph_ui_round_rect(r, (SDL_Rect){file.x + 3, file.y - 2, file.w - 2, file.h - 1}, 9, hover);
     }
     ph_ui_round_rect(r, file, 9, tile);
@@ -480,7 +478,7 @@ static void paint(ph_transfer_card *c, Uint64 now)
     } else {
         ph_icon_draw(r, !c->received ? PH_ICON_RECEIVE
                         : several(c) || !picture_name(c->name) ? PH_ICON_FILE : PH_ICON_SHOT,
-                     (SDL_Rect){file.x + 11, file.y + 11, 22, 22}, ink);
+                     (SDL_Rect){file.x + 11, file.y + 11, 22, 22}, colors->accent_line);
     }
     if (c->received && several(c)) {
         char count[16];
@@ -551,20 +549,25 @@ static void paint(ph_transfer_card *c, Uint64 now)
     if (can_cancel(c)) {
         SDL_Color stop = c->dark ? (SDL_Color){255, 140, 128, 255} : (SDL_Color){180, 35, 24, 255};
         if (c->confirming) {
-            draw_button(r, c->cancel_r, "Stop receiving?", (ph_control_icon)-1, c->hot_cancel ? hover : tile, stop);
-            draw_button(r, c->keep_r, "Keep", (ph_control_icon)-1, c->hot_keep ? hover : tile, ink);
+            draw_button(r, c->cancel_r, "Stop receiving?", (ph_control_icon)-1,
+                        c->hot_cancel ? hover : tile, stop, stop);
+            draw_button(r, c->keep_r, "Keep", (ph_control_icon)-1, c->hot_keep ? hover : tile, ink, ink);
         } else {
-            draw_button(r, c->cancel_r, "Cancel", (ph_control_icon)-1, c->hot_cancel ? hover : tile, stop);
+            draw_button(r, c->cancel_r, "Cancel", (ph_control_icon)-1,
+                        c->hot_cancel ? hover : tile, stop, stop);
         }
     }
     if (c->received) {
+        SDL_Color accent_hover = {169, 186, 124, 255};
         if (several(c))
             draw_button(r, c->more_r, c->expanded ? "Hide" : "Show all",
-                        c->expanded ? (ph_control_icon)-1 : PH_ICON_DOWN, c->hot_more ? muted : ink, bg);
+                        c->expanded ? (ph_control_icon)-1 : PH_ICON_DOWN,
+                        c->hot_more ? accent_hover : colors->accent, colors->accent_text, colors->accent_text);
         else
-            draw_button(r, c->open_r, "Open", PH_ICON_SEND, c->hot_open ? muted : ink, bg);
+            draw_button(r, c->open_r, "Open", PH_ICON_SEND,
+                        c->hot_open ? accent_hover : colors->accent, colors->accent_text, colors->accent_text);
         draw_button(r, c->show_r, "Show in folder", PH_ICON_FOLDER,
-                    c->hot_show ? hover : tile, ink);
+                    bg, c->hot_show ? colors->accent_line : ink, colors->accent_line);
     }
     for (int i = 0, rows = list_rows(c); i < rows; i++) {
         SDL_Rect row = row_rect(i);
@@ -581,7 +584,7 @@ static void paint(ph_transfer_card *c, Uint64 now)
         const char *path = c->items[c->item_count - 1 - i]; /* newest first */
         const char *base = ph_path_base(path);
         ph_icon_draw(r, picture_name(base) ? PH_ICON_SHOT : PH_ICON_FILE,
-                     (SDL_Rect){row.x + 8, row.y + (row.h - 18) / 2, 18, 18}, muted);
+                     (SDL_Rect){row.x + 8, row.y + (row.h - 18) / 2, 18, 18}, colors->accent_line);
         fit_name(line, sizeof line, base, row.w - 44, secondary_font);
         ph_text_draw(r, line, row.x + 34, row.y + (row.h - ph_text_line_height(secondary_font)) / 2,
                      row.w - 40, secondary_font, ink);

@@ -78,7 +78,8 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_CHECK_AGAIN, /* Connection check: probe both file directions now */
     PH_WORKSPACE_COPY_DIAGNOSTICS, /* Connection check: copy the allowlisted report */
     PH_WORKSPACE_SEND_TO_DEVICE,
-    PH_WORKSPACE_CANCEL_DEVICE_SEND
+    PH_WORKSPACE_CANCEL_DEVICE_SEND,
+    PH_WORKSPACE_SAVED_IPHONES
 } ph_workspace_action;
 typedef struct ph_workspace_live {
     char bluetooth_peer[128];
@@ -119,6 +120,7 @@ bool ph_workspace_accessible_invoke(ph_workspace *ui, const ph_workspace_control
 ph_workspace *ph_workspace_create(void);
 void ph_workspace_destroy(ph_workspace *ui);
 void ph_workspace_set_history(ph_workspace *ui, ph_history *history);
+void ph_workspace_open_pairing(ph_workspace *ui);
 void ph_workspace_draw(ph_workspace *ui, SDL_Renderer *renderer, SDL_Rect rect,
                        ph_workspace_view view, const ph_workspace_live *live);
 bool ph_workspace_hover(ph_workspace *ui, int x, int y, Uint64 now);

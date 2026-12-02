@@ -13,6 +13,9 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <windowsx.h>
+#elif defined(PH_HAVE_X11) && defined(SDL_VIDEO_DRIVER_X11)
+#include <SDL_syswm.h>
+#include <X11/Xatom.h>
 #endif
 
 #include "core/log.h"
@@ -21,14 +24,17 @@
 #include "files/places.h"
 #include "ui/text.h"
 #include "ui/brand_art.h"
+#include "ui/generated/titlebar_marks.h"
 #include "ui/control_icons.h"
 #include "ui/display_scale.h"
 #include "ui/drawing.h"
+#include "ui/theme.h"
 #include "ui/accessibility.h"
 #include "ui/placement.h"
 #include "ui/vendor/qrcodegen.h"
 
 #define RESIZE_SETTLE_MS 400 /* a new picture size must last this long before resizing */
+#define FRAME_RESIZE_SETTLE_MS 100
 #define SCALE_POLL_MS 2000
 #define STARTUP_RECONNECT_MS 20000
 #define WAITING_W 1024
@@ -36,8 +42,12 @@
 #define MIN_WINDOW_W 320
 #define MIN_WINDOW_H 320
 #define RESIZE_EDGE_PX 6
+#define FULLSCREEN_REVEAL_PX 8
 #define RAIL_W 60
 #define TRANSFERS_W 300
+#define MIN_MIRROR_PREVIEW_W 160
+#define MIN_MIRROR_SETTINGS_W 340
+#define PANE_DIVIDER_W 10
 /* Settings beside a short (landscape) picture makes the window at least this tall. */
 #define SETTINGS_MIN_H 680
 
@@ -45,13 +55,14 @@ struct ph_window {
     SDL_Window *window;
     SDL_Renderer *renderer;
     float content_scale;
+    bool desktop_resize;
     Uint64 next_scale_check;
     ph_workspace *workspace;
 #ifdef _WIN32
     ph_accessibility *accessibility;
     HWND hwnd;
     BOOL (WINAPI *is_arranged)(HWND);
-    bool native_buttons;
+    bool native_buttons, native_sizing;
     int caption_hover, caption_press;
 #endif
     ph_workspace_action workspace_action;
@@ -65,7 +76,8 @@ struct ph_window {
     uint64_t action_item;
     char incoming_file[128];
     uint64_t incoming_bytes, incoming_size;
-    int settings_width, settings_expansion, rail_expansion, transfers_expansion;
+    int settings_width, windowed_pane_width, pane_expansion, rail_expansion;
+    int full_settings_width, full_transfers_width;
     int settings_height_expansion; /* extra height Settings added, removed on close */
     int receiving_done, receiving_total, volume;
     char notice[160];
@@ -129,6 +141,7 @@ struct ph_window {
     char transfer_active[72];
     int transfer_percent;
     int sized_w, sized_h; /* window size after the last aspect fit */
+    Uint64 aspect_resize_at;
     bool transfer_cancel;
     Uint64 copied_until;
     int modal_scroll, modal_max_scroll;
@@ -136,8 +149,10 @@ struct ph_window {
     int chrome_press;
     bool chrome_down;
     bool chrome_drag;
+    bool fullscreen_chrome;
     int drag_dx, drag_dy;
-    bool rail_open;
+    SDL_Cursor *pane_resize_cursor;
+    bool rail_open, windowed_rail_open, windowed_settings_open;
     bool transfers_open;
     int transfer_tab;
     bool transfers_unseen;
@@ -145,6 +160,9 @@ struct ph_window {
 
 static void place_window(ph_window *w, int pic_w, int pic_h, bool center);
 static void place_waiting(ph_window *w);
+static bool usable_bounds(SDL_Window *window, SDL_Rect *usable);
+static void set_minimum_size(ph_window *w, SDL_Rect usable);
+static void update_minimum_size(ph_window *w);
 static ph_window_insets frame_insets(SDL_Window *window);
 static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void *data);
 #ifdef _WIN32
@@ -167,10 +185,12 @@ static bool native_caption(const ph_window *w)
 static int caption_reserve(const ph_window *w)
 {
 #ifdef _WIN32
-    if (w->native_buttons && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))
-        return 0;
+    if (w->native_buttons)
+        return 3 * 46;
+#else
+    (void)w;
 #endif
-    return native_caption(w) ? 3 * 46 : 3 * 40;
+    return 3 * 40;
 }
 
 enum {
@@ -193,6 +213,7 @@ enum {
     CHROME_TAB_FILES,
     CHROME_TAB_CLIP,
     CHROME_PANEL,
+    CHROME_DIVIDER,
     CHROME_SET = 40,
     CHROME_ACT = 100
 };
@@ -259,14 +280,18 @@ static void surface_card(SDL_Renderer *renderer, SDL_Rect box)
 static void draw_button(ph_window *w, SDL_Rect box, const char *label, bool primary,
                          bool disabled, bool hot)
 {
-    SDL_Color bg = primary ? color_text : color_on_ink;
-    SDL_Color fg = primary ? color_on_ink : color_text;
-    if (disabled) { bg = (SDL_Color){232, 234, 237, 255}; fg = color_muted; }
-    else if (hot) bg = primary ? (SDL_Color){48, 51, 56, 255} : (SDL_Color){238, 240, 242, 255};
-    if (!primary && !disabled) rounded(w->renderer, box, 8, (SDL_Color){213, 216, 221, 255});
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(w->workspace));
+    SDL_Color bg = disabled ? colors->selected
+                 : primary ? colors->accent
+                 : hot ? colors->selected : colors->surface;
+    SDL_Color fg = disabled ? colors->muted : primary ? colors->accent_text : colors->ink;
+    bool framed = !disabled && (!primary || hot);
     SDL_Rect inside = box;
-    if (!primary && !disabled) { inside.x++; inside.y++; inside.w -= 2; inside.h -= 2; }
-    rounded(w->renderer, inside, primary || disabled ? 8 : 7, bg);
+    if (framed) {
+        rounded(w->renderer, box, 8, primary ? colors->accent_line : colors->border);
+        inside = (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2};
+    }
+    rounded(w->renderer, inside, framed ? 7 : 8, bg);
     int scale = PH_TEXT(box.h < 32 ? 13 : 14, PH_FONT_MEDIUM);
     int tw = ph_text_width(label, scale);
     draw_text(w->renderer, label, box.x + (box.w - tw) / 2,
@@ -420,7 +445,9 @@ static void draw_qr(SDL_Renderer *renderer, const char *text, SDL_Rect box)
         SDL_Rect quiet = {ox, oy, side, side};
         SDL_RenderFillRect(renderer, &quiet);
     }
-    SDL_SetRenderDrawColor(renderer, 17, 17, 17, 255);
+    /* Keep the code dark olive on white in both appearances. */
+    SDL_Color ink = ph_light_theme.positive;
+    SDL_SetRenderDrawColor(renderer, ink.r, ink.g, ink.b, ink.a);
     for (y = 0; y < n; y++) {
         for (x = 0; x < n; x++) {
             SDL_Rect dot;
@@ -731,7 +758,7 @@ static void draw_waiting(ph_window *w, int width, int height, int top)
         char payload[128], compact[16];
         size_t n = 0;
         const char *cap = "Or scan with the iPhone app";
-        outline(r, g.qr, 10, color_line, color_on_ink);
+        outline(r, g.qr, 10, ph_light_theme.badge_border, color_on_ink);
         for (const char *p = code; *p && n + 1 < sizeof compact; p++)
             if (*p != ' ')
                 compact[n++] = *p;
@@ -1018,16 +1045,15 @@ static bool setup_next_enabled(const ph_setup *setup)
 }
 
 typedef struct {
-    SDL_Color ink, muted, edge, bg, surface, success, warning;
+    SDL_Color ink, muted, edge, bg, surface, success, warning, accent_line;
 } dialog_colors;
 static dialog_colors dialog_theme(ph_window *w)
 {
-    if (ph_workspace_dark(w->workspace))
-        return (dialog_colors){{233, 236, 242, 255}, {157, 170, 187, 255}, {55, 63, 75, 255},
-                               {21, 25, 30, 255},    {30, 35, 42, 255},    {85, 206, 154, 255},
-                               {252, 161, 143, 255}};
-    return (dialog_colors){color_text,   color_muted, color_line, color_ground,
-                           color_on_ink, color_ok,    color_warn};
+    bool dark = ph_workspace_dark(w->workspace);
+    const ph_theme_colors *colors = ph_theme(dark);
+    SDL_Color warning = dark ? (SDL_Color){252, 161, 143, 255} : color_warn;
+    return (dialog_colors){colors->ink, colors->muted, colors->border, colors->background,
+                           colors->surface, colors->positive, warning, colors->accent_line};
 }
 static void dismiss_icon(SDL_Renderer *r, SDL_Rect b, SDL_Color color)
 {
@@ -1037,6 +1063,8 @@ static void dismiss_icon(SDL_Renderer *r, SDL_Rect b, SDL_Color color)
 
 static void draw_setup(ph_window *w, int width, int height, int top)
 {
+    bool dark = ph_workspace_dark(w->workspace);
+    const ph_theme_colors *colors = ph_theme(dark);
     dialog_colors ui = dialog_theme(w);
     const ph_setup *s = &w->setup;
     setup_frame frame = setup_layout(width, height, top);
@@ -1055,21 +1083,24 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         for (int i = 0; i < steps; i++) {
             SDL_Rect dot = {frame.rail.x, frame.rail.y + i * 56, 28, 28};
             bool done = i < step, now = i == step;
-            char n[4];
             if (i + 1 < steps)
-                paint(w->renderer, (SDL_Rect){dot.x + 13, dot.y + 32, 2, 20}, done ? 17 : 213, done ? 17 : 216,
-                      done ? 17 : 221, 255);
-            rounded(w->renderer, dot, 14, done || now ? ui.ink : ui.edge);
-            if (!done && !now)
-                rounded(w->renderer, (SDL_Rect){dot.x + 1, dot.y + 1, 26, 26}, 13, ui.bg);
-            snprintf(n, sizeof n, "%d", i + 1);
+                rounded(w->renderer, (SDL_Rect){dot.x + 13, dot.y + 32, 2, 20}, 0,
+                        done ? colors->accent_line : ui.edge);
+            if (now)
+                rounded(w->renderer, dot, 14, colors->accent);
+            else
+                outline(w->renderer, dot, 14, done ? colors->badge_border : ui.edge,
+                        done ? colors->badge : ui.bg);
             if (done) {
                 ph_icon_draw(w->renderer, PH_ICON_CHECK,
-                             (SDL_Rect){dot.x + 5, dot.y + 5, 18, 18}, ui.surface);
+                             (SDL_Rect){dot.x + 5, dot.y + 5, 18, 18}, colors->accent_line);
             } else {
+                char n[4];
+                snprintf(n, sizeof n, "%d", i + 1);
                 draw_text(w->renderer, n,
                           dot.x + (28 - ph_text_width(n, PH_TEXT(13, PH_FONT_MEDIUM))) / 2,
-                          dot.y + 5, 20, PH_TEXT(13, PH_FONT_MEDIUM), now ? ui.surface : ui.muted);
+                          dot.y + 5, 20, PH_TEXT(13, PH_FONT_MEDIUM),
+                          now ? colors->accent_text : ui.muted);
             }
             draw_text(w->renderer, s->controls ? all[i] : view[i], dot.x + 40, dot.y + 5,
                       frame.rail.w - 40, PH_TEXT(14, now ? PH_FONT_SEMIBOLD : PH_FONT_REGULAR),
@@ -1083,9 +1114,10 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                   PH_TEXT(11, PH_FONT_MEDIUM), ui.muted);
         for (int i = 0; i < steps; i++)
             rounded(w->renderer, (SDL_Rect){margin + i * (segment + 6), top + 46, segment, 4}, 2,
-                    i <= step ? ui.ink : (SDL_Color){213, 216, 221, 255});
+                    i <= step ? colors->accent_line : ui.edge);
     }
     const char *title = "", *body = "";
+    ph_control_icon step_icon = PH_ICON_PHONE;
     switch (s->step) {
     case PH_SETUP_PREPARE:
         title = "Prepare your iPhone";
@@ -1098,6 +1130,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         break;
     case PH_SETUP_BLUETOOTH:
         title = "Connect Bluetooth";
+        step_icon = PH_ICON_BLUETOOTH;
 #ifndef _WIN32
         body = "On iPhone: Settings > Bluetooth.\n"
                "Select Porthole under Other Devices.\n\n"
@@ -1107,15 +1140,18 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         break;
     case PH_SETUP_MIRROR:
         title = "Share your screen";
+        step_icon = PH_ICON_MONITOR;
         break;
     case PH_SETUP_CALIBRATE:
         title = "Check pointer alignment";
+        step_icon = PH_ICON_MOUSE;
         body = "Leave the iPhone on a still page, such as Calculator.\n"
                "The pointer moves to three targets. No taps are sent.\n\n"
                "Do not touch the phone during the check. The result is saved only after all three targets match.";
         break;
     case PH_SETUP_FINISH:
         title = "Ready to use";
+        step_icon = PH_ICON_CHECK;
         body = s->controls
                    ? "Point, click, drag, and type in the shared screen.\n"
                      "Find keyboard shortcuts in Settings > Help and shortcuts.\n\n"
@@ -1123,8 +1159,14 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                    : "Your iPhone screen is shared.";
         break;
     }
-    int y = draw_text(w->renderer, title, margin, top + (frame.wide ? 52 : 64), content_width,
-                      PH_TEXT(frame.wide ? 28 : 22, PH_FONT_SEMIBOLD), ui.ink);
+    int title_y = top + (frame.wide ? 52 : 64);
+    int badge = frame.wide ? 36 : 30;
+    int title_font = PH_TEXT(frame.wide ? 28 : 22, PH_FONT_SEMIBOLD);
+    ph_icon_badge(w->renderer, step_icon, (SDL_Rect){margin, title_y, badge, badge}, 8, dark);
+    int label_y = title_y + SDL_max(0, (badge - ph_text_line_height(title_font)) / 2);
+    int y = draw_text(w->renderer, title, margin + badge + 10, label_y, content_width - badge - 10,
+                      title_font, ui.ink);
+    y = SDL_max(y, title_y + badge);
     SDL_Rect card = {margin, y + 14, content_width, buttons[1].y - y - 34};
     SDL_Rect viewport = {card.x + 20, card.y + 18, card.w - 40, card.h - 36};
     if (viewport.h < 1) viewport.h = 1;
@@ -1198,7 +1240,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
     const char *labels[] = {NULL, "Back", next};
     rounded(w->renderer, buttons[0], 7, ui.edge);
     rounded(w->renderer, (SDL_Rect){buttons[0].x + 1, buttons[0].y + 1, 30, 30}, 6, ui.surface);
-    dismiss_icon(w->renderer, buttons[0], ui.ink);
+    dismiss_icon(w->renderer, buttons[0], ui.accent_line);
     for (int i = 1; i < 3; i++)
         draw_button(w, buttons[i], labels[i], i == 2,
                     i == 2 && !setup_next_enabled(s), false);
@@ -1267,7 +1309,7 @@ static void draw_diagnostics(ph_window *w, int width, int height, int top)
     y = left > right ? left : right;
     draw_text(w->renderer, note, clip.x, y + 12, inner, 1, ui.muted);
     SDL_RenderSetClipRect(w->renderer, NULL);
-    dismiss_icon(w->renderer, (SDL_Rect){width - 58, top + 20, 28, 28}, ui.muted);
+    dismiss_icon(w->renderer, (SDL_Rect){width - 58, top + 20, 28, 28}, ui.accent_line);
 }
 
 static SDL_Texture *texture_from_rgba(SDL_Renderer *renderer, const unsigned char *pixels,
@@ -1314,9 +1356,11 @@ static void layout_size(const ph_window *w, int *width, int *height)
     *height = ph_display_units(wh, 1.0f / w->content_scale);
 }
 
-static int bar_output_px(int layout_h, int out_h)
+static int bar_output_px(int bar_h, int layout_h, int out_h)
 {
-    int bar = PH_WINDOW_BAR_PX * out_h / SDL_max(1, layout_h);
+    if (!bar_h)
+        return 0;
+    int bar = bar_h * out_h / SDL_max(1, layout_h);
     if (bar < 1)
         bar = 1;
     if (out_h > 4 && bar > out_h - 4)
@@ -1344,27 +1388,122 @@ static bool mirror_chrome(const ph_window *w)
            !w->pairing_visible;
 }
 
+static bool fullscreen_mirror(const ph_window *w)
+{
+    return mirror_chrome(w) && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN);
+}
+
+static bool chrome_visible(const ph_window *w)
+{
+    return !fullscreen_mirror(w) || (w->fullscreen_chrome && !w->snip_open);
+}
+
+static int content_top(const ph_window *w)
+{
+    return fullscreen_mirror(w) ? 0 : PH_WINDOW_BAR_PX;
+}
+
+static int rail_span(const ph_window *w)
+{
+    return w->rail_open && mirror_chrome(w) && !fullscreen_mirror(w) ? RAIL_W : 0;
+}
+
+static bool full_window(const ph_window *w)
+{
+    if (SDL_GetWindowFlags(w->window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
+        return true;
+#ifdef _WIN32
+    return w->hwnd && IsZoomed(w->hwnd);
+#else
+    return false;
+#endif
+}
+
+static int windowed_side_pane_w(const ph_window *w)
+{
+    return w->settings_visible ? (w->settings_width ? w->settings_width : 380)
+                               : w->transfers_open ? TRANSFERS_W : 0;
+}
+
 static int side_panels_w(const ph_window *w)
 {
     if (!mirror_chrome(w))
         return 0;
-    return (w->rail_open ? RAIL_W : 0) + (w->settings_visible ? w->settings_width
-                                          : w->transfers_open ? TRANSFERS_W
-                                                              : 0);
+    int pane = windowed_side_pane_w(w);
+    int resized = w->settings_visible ? w->full_settings_width : w->full_transfers_width;
+    if (pane && resized && full_window(w))
+        pane = resized;
+    return rail_span(w) + pane;
+}
+
+static int min_pane_width(const ph_window *w)
+{
+    return w->settings_visible ? MIN_MIRROR_SETTINGS_W : TRANSFERS_W;
+}
+
+static int max_pane_width(const ph_window *w, int available, int height)
+{
+    int preview = MIN_MIRROR_PREVIEW_W;
+    int picture_height = height - content_top(w);
+    if (picture_height > 0 && w->screen.w > 0 && w->screen.h > 0) {
+        int64_t fitted = ((int64_t)picture_height * w->screen.w + w->screen.h - 1) / w->screen.h;
+        preview = (int)SDL_clamp(fitted, (int64_t)MIN_MIRROR_PREVIEW_W, (int64_t)(available - min_pane_width(w)));
+    }
+    return available - preview;
 }
 
 static int picture_column_w(const ph_window *w, int win_w)
 {
     int panels = side_panels_w(w);
-    int rail = mirror_chrome(w) && w->rail_open ? RAIL_W : 0;
+    int rail = rail_span(w);
     int pane = panels - rail;
     int available = SDL_max(0, win_w - rail);
     if (!pane)
         return available;
-    /* A narrow window shows the panel full width instead of a sliver of video. */
-    if (available < 420)
+    /* A narrow window shows the panel full width. */
+    if (available < MIN_MIRROR_PREVIEW_W + (full_window(w) ? min_pane_width(w) : 260))
         return 0;
-    return SDL_max(160, available - pane);
+    if (full_window(w)) {
+        int height;
+        SDL_GetWindowSize(w->window, NULL, &height);
+        height = ph_display_units(height, 1.0f / w->content_scale);
+        pane = SDL_clamp(pane, min_pane_width(w), max_pane_width(w, available, height));
+    }
+    return SDL_max(MIN_MIRROR_PREVIEW_W, available - pane);
+}
+
+static int rail_x(const ph_window *w, int width)
+{
+    int column = picture_column_w(w, width);
+    return fullscreen_mirror(w) ? SDL_max(0, column - RAIL_W) : column;
+}
+
+static bool over_rail(const ph_window *w, int width, int x)
+{
+    if (!w->rail_open)
+        return false;
+    int left = rail_x(w, width);
+    return x >= left && x < left + RAIL_W;
+}
+
+static bool over_fullscreen_chrome(const ph_window *w, int width, int x, int y)
+{
+    return fullscreen_mirror(w) && chrome_visible(w) &&
+           (y < PH_WINDOW_BAR_PX || over_rail(w, width, x));
+}
+
+static SDL_Rect pane_divider(const ph_window *w, int width, int height)
+{
+    int rail = rail_span(w);
+    int top = content_top(w);
+    bool open = w->settings_visible ? (w->page == PH_WORKSPACE_HOME || w->page == PH_WORKSPACE_HISTORY)
+                                    : w->transfers_open;
+    if (!open || !w->workspace || !mirror_chrome(w) || w->snip_open || !full_window(w) ||
+        width - rail <= MIN_MIRROR_PREVIEW_W + min_pane_width(w) || height <= top ||
+        max_pane_width(w, width - rail, height) <= min_pane_width(w))
+        return (SDL_Rect){0};
+    return (SDL_Rect){picture_column_w(w, width) + rail - PANE_DIVIDER_W / 2,
+                      top, PANE_DIVIDER_W, height - top};
 }
 
 static SDL_Rect rail_toggle_box(const ph_window *w, int win_w)
@@ -1377,22 +1516,37 @@ static SDL_Rect transfers_toggle_box(const ph_window *w, int win_w)
     return (SDL_Rect){win_w - caption_reserve(w) - 9 - 32, 4, 30, PH_WINDOW_BAR_PX - 8};
 }
 
-/* Home, App Switcher, Control Center, Notifications | Screenshot, Screen snip | Volume | Feed. */
-#define RAIL_ACTIONS 9
-#define RAIL_FEED 8
+/* Home, App Switcher, Control Center, Notifications | Full screen, Screenshot, Screen snip | Volume | Feed. */
+enum { RAIL_FULLSCREEN = 4, RAIL_SNIP = 6, RAIL_VOLUME_UP, RAIL_VOLUME_DOWN, RAIL_FEED, RAIL_ACTIONS };
+enum { RAIL_BUTTON_H = 40, RAIL_BOTTOM_PAD = 4 };
 static const ph_control_icon action_icons[RAIL_ACTIONS] = {
-    PH_ICON_HOME, PH_ICON_APPS, PH_ICON_SLIDERS, PH_ICON_BELL, PH_ICON_SHOT, PH_ICON_SNIP,
+    PH_ICON_HOME, PH_ICON_APPS, PH_ICON_SLIDERS, PH_ICON_BELL, [RAIL_FULLSCREEN + 1] = PH_ICON_SHOT, PH_ICON_SNIP,
     PH_ICON_VOLUP, PH_ICON_VOLDOWN, PH_ICON_FEED
 };
 static const SDL_Scancode action_shortcuts[RAIL_ACTIONS] = {
     SDL_SCANCODE_H, SDL_SCANCODE_S, SDL_SCANCODE_C, SDL_SCANCODE_N,
-    SDL_SCANCODE_P, SDL_SCANCODE_F7, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_F4
+    SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_P, SDL_SCANCODE_F7, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_F4
 };
-static SDL_Rect action_box(const ph_window *w, int win_w, int index)
+static int rail_action_offset(int index)
 {
-    static const int group_gap[RAIL_ACTIONS] = {0, 0, 0, 0, 1, 1, 2, 2, 3};
-    int x = picture_column_w(w, win_w);
-    return (SDL_Rect){x + 8, PH_WINDOW_BAR_PX + 10 + index * 44 + group_gap[index] * 13, 44, 40};
+    static const int group_gap[RAIL_ACTIONS] = {0, 0, 0, 0, 1, 1, 1, 2, 2, 3};
+    return 10 + index * 44 + group_gap[index] * 13;
+}
+
+static int rail_height(void)
+{
+    return rail_action_offset(RAIL_ACTIONS - 1) + RAIL_BUTTON_H + RAIL_BOTTOM_PAD;
+}
+
+static SDL_Rect action_box(int x, int index, int window_height)
+{
+    int offset = rail_action_offset(index);
+    int natural_height = rail_height();
+    int height = SDL_clamp(window_height - PH_WINDOW_BAR_PX, 0, natural_height);
+    /* A small work area or a tiled window can be shorter than the normal rail. */
+    int top = offset * height / natural_height;
+    int bottom = (offset + RAIL_BUTTON_H) * height / natural_height;
+    return (SDL_Rect){x + 8, PH_WINDOW_BAR_PX + top, 44, bottom - top};
 }
 
 typedef struct transfer_boxes {
@@ -1403,12 +1557,13 @@ typedef struct transfer_boxes {
 static transfer_boxes transfers_layout(const ph_window *w, int win_w, int win_h)
 {
     transfer_boxes t;
-    t.x = picture_column_w(w, win_w) + (w->rail_open ? RAIL_W : 0);
+    t.x = picture_column_w(w, win_w) + rail_span(w);
     t.width = win_w - t.x;
     int inner = t.width - 32;
-    t.files = (SDL_Rect){t.x + 16 + 3, PH_WINDOW_BAR_PX + 50, inner / 2 - 3, 28};
-    t.clip = (SDL_Rect){t.x + 16 + inner / 2, PH_WINDOW_BAR_PX + 50, inner / 2 - 3, 28};
-    t.card = (SDL_Rect){t.x + 16, PH_WINDOW_BAR_PX + 96, inner, 74};
+    int top = content_top(w);
+    t.files = (SDL_Rect){t.x + 16 + 3, top + 50, inner / 2 - 3, 28};
+    t.clip = (SDL_Rect){t.x + 16 + inner / 2, top + 50, inner / 2 - 3, 28};
+    t.card = (SDL_Rect){t.x + 16, top + 96, inner, 74};
     t.cancel = (SDL_Rect){t.card.x + t.card.w - 66, t.card.y + 10, 56, 24};
     t.drop = (SDL_Rect){t.x + 16, win_h - 16 - 92, inner, 92};
     return t;
@@ -1420,7 +1575,7 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
     SDL_Point point = {x, y};
     if (x < 0 || x >= win_w || y < 0 || y >= win_h) return CHROME_NONE;
     int top = PH_WINDOW_BAR_PX;
-    if (y < top) {
+    if (y < top && chrome_visible(w)) {
         chrome_buttons(w, win_w, buttons);
         for (int i = 0; i < 3; i++)
             if (SDL_PointInRect(&point, &buttons[i])) return CHROME_MIN + i;
@@ -1440,7 +1595,7 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
             for (int i = 0; i < 3; i++)
                 if (SDL_PointInRect(&point, &buttons[i])) return CHROME_SETUP + i;
         }
-        return CHROME_DRAG;
+        return (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN) ? CHROME_PANEL : CHROME_DRAG;
     }
     if (w->diagnostics_visible &&
         SDL_PointInRect(&point, &(SDL_Rect){win_w - 58, top + 20, 28, 28}))
@@ -1449,15 +1604,17 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
         return settings_hit(w, win_w, win_h, point);
     if (mirror_chrome(w)) {
         int column = picture_column_w(w, win_w);
-        if (w->rail_open && x >= column && x < column + RAIL_W) {
+        if (chrome_visible(w) && over_rail(w, win_w, x)) {
+            int left = rail_x(w, win_w);
             for (int i = 0; i < RAIL_ACTIONS; i++) {
-                SDL_Rect box = action_box(w, win_w, i);
-                if (SDL_PointInRect(&point, &box)) return CHROME_ACT + i;
+                SDL_Rect box = action_box(left, i, win_h);
+                if (box.h >= 3 && SDL_PointInRect(&point, &box))
+                    return CHROME_ACT + i;
             }
             return CHROME_PANEL;
         }
         if (!w->settings_visible && w->transfers_open &&
-            x >= column + (w->rail_open ? RAIL_W : 0)) {
+            x >= column + rail_span(w)) {
             transfer_boxes t = transfers_layout(w, win_w, win_h);
             if (SDL_PointInRect(&point, &t.files))
                 return CHROME_TAB_FILES;
@@ -1708,7 +1865,7 @@ static void icon_ready(float *c, int n, int kind)
 }
 
 static void draw_caption_button(SDL_Renderer *renderer, int kind, SDL_Rect box, bool hot,
-                                bool maximized, SDL_Color ink, SDL_Color hover)
+                                bool restore, SDL_Color ink, SDL_Color hover)
 {
     if (hot) {
 #ifdef _WIN32
@@ -1726,7 +1883,7 @@ static void draw_caption_button(SDL_Renderer *renderer, int kind, SDL_Rect box, 
     int side = 16;
     SDL_Rect glyph = {box.x + (box.w - side) / 2, box.y + (box.h - side) / 2, side, side};
     paint_icon(renderer, glyph, ink, icon_window,
-               maximized && kind == CHROME_MAX ? WINDOW_GLYPH_RESTORE : kind);
+               restore && kind == CHROME_MAX ? WINDOW_GLYPH_RESTORE : kind);
 }
 
 
@@ -1734,15 +1891,15 @@ static void stroke(SDL_Renderer *renderer, int x1, int y1, int x2, int y2);
 
 typedef struct {
     SDL_Color bar, toolbar, ink, muted, divider, hover, connected;
+    SDL_Color accent, accent_text, accent_line;
 } chrome_colors;
 
 static chrome_colors chrome_theme(bool dark)
 {
-    if (dark)
-        return (chrome_colors){{15, 17, 20, 255}, {19, 21, 23, 255}, color_on_ink, color_stage_muted,
-                               {42, 45, 49, 255}, color_stage_raised, color_live};
-    return (chrome_colors){color_on_ink, color_ground, color_text, color_muted, color_line,
-                           {233, 237, 242, 255}, color_ok};
+    const ph_theme_colors *colors = ph_theme(dark);
+    return (chrome_colors){colors->titlebar, colors->surface, colors->ink, colors->muted,
+                           colors->border, colors->selected, colors->positive,
+                           colors->accent, colors->accent_text, colors->accent_line};
 }
 
 /* 0 Settings (gear), 1 Controls (sliders), 2 Transfers (up and down arrows). */
@@ -1759,7 +1916,7 @@ static void bar_toggle(SDL_Renderer *r, SDL_Rect box, int kind, bool active, boo
                      kind == 0   ? PH_ICON_GEAR
                      : kind == 1 ? PH_ICON_SLIDERS
                                  : PH_ICON_TRANSFER,
-                     glyph, ui->ink);
+                     glyph, ui->accent_line);
     }
 }
 
@@ -1767,11 +1924,14 @@ static void draw_bar_tip(ph_window *w, SDL_Rect box, const char *label, int widt
                          const chrome_colors *ui)
 {
     int font = PH_TEXT(12, PH_FONT_MEDIUM);
-    int tip_w = ph_text_width(label, font) + 20;
-    int x = SDL_clamp(box.x + (box.w - tip_w) / 2, 4, SDL_max(4, width - tip_w - 4));
-    SDL_Rect tip = {x, PH_WINDOW_BAR_PX + 6, tip_w, 26};
+    int text_w = SDL_min(ph_text_width(label, font) + 2, width - 28);
+    if (text_w < 1)
+        return;
+    int tip_w = text_w + 20;
+    int x = SDL_clamp(box.x + (box.w - tip_w) / 2, 4, width - tip_w - 4);
+    SDL_Rect tip = {x, box.y + box.h + 6, tip_w, ph_text_height(label, text_w, font) + 8};
     outline(w->renderer, tip, 7, ui->divider, ui->hover);
-    draw_text(w->renderer, label, x + 10, tip.y + 5, tip_w - 20, font, ui->ink);
+    draw_text(w->renderer, label, x + 10, tip.y + 4, text_w, font, ui->ink);
 }
 
 static void draw_bar(ph_window *w, int width, int height)
@@ -1787,23 +1947,20 @@ static void draw_bar(ph_window *w, int width, int height)
     SDL_Rect mark = {12, (PH_WINDOW_BAR_PX - 18) / 2, 18, 18};
     SDL_Texture *logo = dark ? w->mark_on_dark : w->mark;
     SDL_Texture *wordmark = dark ? w->lockup_on_dark : w->lockup;
-    bool show_lockup = wordmark &&
-                       (!live || live_settings_box(w, width).x >= lockup.x + lockup.w + 112);
-    if (show_lockup) {
+    /* Keep a usable drag area between the full lockup and the caption controls. */
+    const int drag_space = 160;
+    bool show_lockup = wordmark && !w->mirroring && !w->has_picture &&
+                       width - caption_reserve(w) >= lockup.x + lockup.w + drag_space;
+    if (show_lockup)
         SDL_RenderCopy(w->renderer, wordmark, NULL, &lockup);
-    } else {
-        if (logo)
-            SDL_RenderCopy(w->renderer, logo, NULL, &mark);
-        if (!live)
-            draw_text(w->renderer, "Porthole", 38, 7, 120, PH_TEXT(14, PH_FONT_MEDIUM),
-                      ui.ink);
-    }
+    else if (logo)
+        SDL_RenderCopy(w->renderer, logo, NULL, &mark);
     if (live) {
         SDL_Rect rail = rail_toggle_box(w, width);
         SDL_Rect transfers = transfers_toggle_box(w, width);
         SDL_Rect gear = live_settings_box(w, width);
         const char *who = w->phone_label[0] ? w->phone_label : "Connected";
-        int name_x = show_lockup ? lockup.x + lockup.w + 17 : 52;
+        int name_x = 52;
         int name_font = PH_TEXT(13, PH_FONT_MEDIUM);
         int name_y = (PH_WINDOW_BAR_PX - ph_text_line_height(name_font)) / 2;
         int stop_x = gear.x - 32;
@@ -1849,9 +2006,8 @@ static void draw_bar(ph_window *w, int width, int height)
             rounded(w->renderer, (SDL_Rect){transfers.x + transfers.w - 8, transfers.y + 3, 6, 6}, 3,
                     ui.connected);
         }
-        if (caption_reserve(w))
-            rounded(w->renderer, (SDL_Rect){width - caption_reserve(w) - 5, 9, 1, PH_WINDOW_BAR_PX - 18},
-                    0, ui.divider);
+        rounded(w->renderer, (SDL_Rect){width - caption_reserve(w) - 5, 9, 1, PH_WINDOW_BAR_PX - 18},
+                0, ui.divider);
     } else if (!w->workspace) {
         SDL_Rect buttons[3];
         toolbar_buttons(width, buttons);
@@ -1859,32 +2015,41 @@ static void draw_bar(ph_window *w, int width, int height)
             rounded(w->renderer, buttons[1], 0, ui.hover);
         draw_text(w->renderer, "?", buttons[1].x + 12, 6, 20, 1, ui.muted);
     }
-    if (caption_reserve(w)) {
-        SDL_Rect buttons[3];
-        chrome_buttons(w, width, buttons);
-        int hover = w->chrome_hover;
-        bool maximized = (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MAXIMIZED) != 0;
+    SDL_Rect caption[3];
+    chrome_buttons(w, width, caption);
+    int hover = w->chrome_hover;
+    bool restore = (SDL_GetWindowFlags(w->window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN)) != 0;
 #ifdef _WIN32
-        if (native_caption(w)) {
-            hover = w->caption_hover;
-            maximized = IsZoomed(w->hwnd) != 0;
-        }
+    if (native_caption(w)) {
+        hover = w->caption_hover;
+        restore = IsZoomed(w->hwnd) != 0;
+    }
 #endif
-        for (int i = 0; i < 3; i++) {
-            int kind = i + CHROME_MIN;
-            draw_caption_button(w->renderer, kind, buttons[i], hover == kind,
-                                maximized, ui.ink, ui.hover);
-        }
+    for (int i = 0; i < 3; i++) {
+        int kind = i + CHROME_MIN;
+        draw_caption_button(w->renderer, kind, caption[i], hover == kind, restore, ui.ink, ui.hover);
     }
     if (!live || !dark)
         rounded(w->renderer, (SDL_Rect){0, PH_WINDOW_BAR_PX - 1, width, 1}, 0, ui.divider);
-    if (live && w->chrome_hover == CHROME_SETTINGS)
+    if (hover >= CHROME_MIN && hover <= CHROME_CLOSE) {
+        const char *label = hover == CHROME_MIN ? "Minimize"
+                            : hover == CHROME_CLOSE ? "Close"
+                            : restore ? "Restore" : "Maximize";
+        draw_bar_tip(w, caption[hover - CHROME_MIN], label, width, &ui);
+    } else if (live && w->chrome_hover == CHROME_STOP_RECORDING) {
+        SDL_Rect stop = {live_settings_box(w, width).x - 32, 3, 28, 26};
+        draw_bar_tip(w, stop, "Stop recording", width, &ui);
+    } else if (live && w->chrome_hover == CHROME_SETTINGS)
         draw_bar_tip(w, live_settings_box(w, width), "Settings", width, &ui);
     else if (live && w->chrome_hover == CHROME_RAIL)
         draw_bar_tip(w, rail_toggle_box(w, width), w->rail_open ? "Hide toolbar" : "Show toolbar", width, &ui);
     else if (live && w->chrome_hover == CHROME_TRANSFERS)
         draw_bar_tip(w, transfers_toggle_box(w, width), w->settings_visible ? "File history" : "File transfers",
                      width, &ui);
+    else if (w->diagnostics_visible && !w->help_visible && !w->setup.visible &&
+             w->chrome_hover == CHROME_DISMISS_STATS)
+        draw_bar_tip(w, (SDL_Rect){width - 58, PH_WINDOW_BAR_PX + 20, 28, 28},
+                     "Close connection statistics", width, &ui);
 }
 
 static void toggle_zoom(SDL_Window *window)
@@ -1921,6 +2086,37 @@ static void set_window_size(ph_window *w, int width, int height)
     SDL_SetWindowSize(w->window, width, height);
 }
 
+#if defined(PH_HAVE_X11) && defined(SDL_VIDEO_DRIVER_X11) && !defined(_WIN32)
+static bool x11_arranged(SDL_Window *window)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_X11)
+        return false;
+
+    Display *display = info.info.x11.display;
+    char *names[] = {"_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT"};
+    Atom atoms[SDL_arraysize(names)], type;
+    int format;
+    unsigned long count, remaining;
+    unsigned char *data = NULL;
+    if (!XInternAtoms(display, names, SDL_arraysize(names), False, atoms) ||
+        XGetWindowProperty(display, info.info.x11.window, atoms[0], 0, 32, False, XA_ATOM,
+                           &type, &format, &count, &remaining, &data) != Success)
+        return false;
+
+    /* Muffin and other X11 managers can tile a window while maximizing only one axis. */
+    bool arranged = false;
+    if (type == XA_ATOM && format == 32) {
+        const Atom *state = (const Atom *)data;
+        for (unsigned long i = 0; i < count; i++)
+            arranged |= state[i] == atoms[1] || state[i] == atoms[2];
+    }
+    XFree(data);
+    return arranged;
+}
+#endif
+
 static bool system_placed(const ph_window *w)
 {
     if (SDL_GetWindowFlags(w->window) &
@@ -1929,60 +2125,87 @@ static bool system_placed(const ph_window *w)
 #ifdef _WIN32
     return w->hwnd && (IsZoomed(w->hwnd) || IsIconic(w->hwnd) ||
                        (w->is_arranged && w->is_arranged(w->hwnd)));
+#elif defined(PH_HAVE_X11) && defined(SDL_VIDEO_DRIVER_X11)
+    return x11_arranged(w->window);
 #else
     return false;
 #endif
 }
 
-static void flip_panel(ph_window *w, bool *flag, int points)
+static bool resize_for_panels(ph_window *w)
 {
-    int *expansion = flag == &w->settings_visible ? &w->settings_expansion
-                     : flag == &w->rail_open      ? &w->rail_expansion
-                                                  : &w->transfers_expansion;
-    int ww, wh;
+    int pane = windowed_side_pane_w(w);
+    bool rail_changed = w->rail_open != w->windowed_rail_open;
+    bool pane_changed = pane != w->windowed_pane_width;
+    bool settings_changed = w->settings_visible != w->windowed_settings_open;
+    if ((!rail_changed && !pane_changed && !settings_changed) ||
+        !mirror_chrome(w) || system_placed(w))
+        return false;
 
-    *flag = !*flag;
-    int delta = *flag ? ph_display_units(points, w->content_scale) : -*expansion;
-    if (!system_placed(w)) {
-        SDL_GetWindowSize(w->window, &ww, &wh);
-        int min_w;
-        SDL_GetWindowMinimumSize(w->window, &min_w, NULL);
-        int width = SDL_max(min_w, ww + delta);
-        int height = wh;
-        SDL_Rect usable;
-        bool have_usable =
-            SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(w->window), &usable) == 0;
-        ph_window_insets frame = frame_insets(w->window);
-        /* A landscape picture leaves the window short; give Settings room to read. */
-        if (flag == &w->settings_visible) {
+    SDL_Rect usable;
+    bool have_usable = usable_bounds(w->window, &usable);
+    ph_window_insets frame = frame_insets(w->window);
+    int ww, wh, min_w, min_h;
+    SDL_GetWindowSize(w->window, &ww, &wh);
+    SDL_GetWindowMinimumSize(w->window, &min_w, &min_h);
+    int width = ww;
+    if (rail_changed)
+        width -= w->rail_expansion;
+    if (pane_changed)
+        width -= w->pane_expansion;
+    width = SDL_max(0, width);
+    int room = have_usable ? SDL_max(0, usable.w - frame.left - frame.right - width)
+                           : ph_display_units(RAIL_W + pane, w->content_scale);
+    if (rail_changed) {
+        w->rail_expansion = w->rail_open ? SDL_min(room, ph_display_units(RAIL_W, w->content_scale)) : 0;
+        width += w->rail_expansion;
+        room -= w->rail_expansion;
+    }
+    if (pane_changed) {
+        w->pane_expansion = SDL_min(room, ph_display_units(pane, w->content_scale));
+        width += w->pane_expansion;
+    }
+    if (settings_changed) {
+        if (w->settings_visible) {
             int wanted = ph_display_units(SETTINGS_MIN_H, w->content_scale);
             if (have_usable)
                 wanted = SDL_min(wanted, SDL_max(1, usable.h - frame.top - frame.bottom));
-            if (*flag && wh < wanted) {
-                height = wanted;
-                w->settings_height_expansion = wanted - wh;
-            } else if (!*flag && w->settings_height_expansion) {
-                height = SDL_max(1, wh - w->settings_height_expansion);
-                w->settings_height_expansion = 0;
-            }
-        }
-        if (have_usable) {
-            int x, y;
-            SDL_GetWindowPosition(w->window, &x, &y);
-            width = SDL_min(width, SDL_max(1, usable.w - frame.left - frame.right));
-            int left = usable.x + frame.left, top = usable.y + frame.top;
-            x = SDL_clamp(x, left, SDL_max(left, usable.x + usable.w - frame.right - width));
-            y = SDL_clamp(y, top, SDL_max(top, usable.y + usable.h - frame.bottom - height));
-            SDL_SetWindowPosition(w->window, x, y);
-        }
-        set_window_size(w, width, height);
-        if (*flag)
-            *expansion = width - ww;
-    } else {
-        *expansion = 0;
-        if (flag == &w->settings_visible)
+            w->settings_height_expansion = SDL_max(0, wanted - wh);
+            wh += w->settings_height_expansion;
+        } else {
+            wh -= w->settings_height_expansion;
             w->settings_height_expansion = 0;
+        }
     }
+    width = SDL_max(min_w, width);
+    int height = SDL_max(min_h, wh);
+    if (have_usable) {
+        int x, y;
+        SDL_GetWindowPosition(w->window, &x, &y);
+        int left = usable.x + frame.left, top = usable.y + frame.top;
+        x = SDL_clamp(x, left, SDL_max(left, usable.x + usable.w - frame.right - width));
+        y = SDL_clamp(y, top, SDL_max(top, usable.y + usable.h - frame.bottom - height));
+        SDL_SetWindowPosition(w->window, x, y);
+    }
+    w->windowed_rail_open = w->rail_open;
+    w->windowed_pane_width = pane;
+    w->windowed_settings_open = w->settings_visible;
+    set_window_size(w, width, height);
+    return true;
+}
+
+static void toggle_toolbar(ph_window *w)
+{
+    w->rail_open = !w->rail_open;
+    update_minimum_size(w);
+    resize_for_panels(w);
+    ph_window_redraw(w);
+}
+
+static void toggle_transfers(ph_window *w)
+{
+    w->transfers_open = !w->transfers_open;
+    resize_for_panels(w);
     ph_window_redraw(w);
 }
 
@@ -2002,10 +2225,14 @@ ph_window *ph_window_create(const char *title)
     w->picked_sound_mode = -1;
     w->transfer_percent = -1;
     Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS;
-#ifdef _WIN32
     const char *driver = SDL_GetCurrentVideoDriver();
+#ifdef _WIN32
     if (driver && strcmp(driver, "windows") == 0)
         title = PORTHOLE_NAME;
+#elif defined(__linux__)
+    w->desktop_resize = driver && (!strcmp(driver, "x11") || !strcmp(driver, "wayland"));
+#else
+    (void)driver;
 #endif
     w->window = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WAITING_W,
                                  WAITING_H, flags);
@@ -2054,8 +2281,10 @@ ph_window *ph_window_create(const char *title)
     if (!ph_text_attach(w->renderer))
         goto fail;
     w->lockup = texture_from_rgba(w->renderer, ph_brand_lockup, ph_brand_lockup_w, ph_brand_lockup_h);
-    w->mark = texture_from_rgba(w->renderer, ph_brand_icon, ph_brand_icon_w, ph_brand_icon_h);
-    w->mark_on_dark = brand_on_dark(w->renderer, ph_brand_icon, ph_brand_icon_w, ph_brand_icon_h);
+    w->mark = texture_from_rgba(w->renderer, ph_titlebar_mark_light,
+                                  PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
+    w->mark_on_dark = texture_from_rgba(w->renderer, ph_titlebar_mark_dark,
+                                          PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
     w->lockup_on_dark = brand_on_dark(w->renderer, ph_brand_lockup, ph_brand_lockup_w,
                                       ph_brand_lockup_h);
     {
@@ -2345,21 +2574,17 @@ static void set_settings(ph_window *w, bool open)
 {
     if (w->settings_visible == open)
         return;
-    if (mirror_chrome(w)) {
+    if (open && mirror_chrome(w)) {
         int width, height;
         SDL_Rect bounds;
         layout_size(w, &width, &height);
         int previous = w->transfers_open ? TRANSFERS_W : 0;
-        if (open) {
-            int display = SDL_GetWindowDisplayIndex(w->window);
-            int available = SDL_GetDisplayUsableBounds(display, &bounds) == 0
-                                ? ph_display_units(bounds.w, 1.0f / w->content_scale) : 1280;
-            w->settings_width = SDL_max(380, SDL_min(760, available - width + previous));
-        }
-        flip_panel(w, &w->settings_visible, w->settings_width - previous);
-    } else {
-        w->settings_visible = open;
+        int available = usable_bounds(w->window, &bounds)
+                            ? ph_display_units(bounds.w, 1.0f / w->content_scale) : 1280;
+        w->settings_width = SDL_clamp(available - width + previous, 380, 760);
     }
+    w->settings_visible = open;
+    resize_for_panels(w);
     ph_window_redraw(w);
 }
 
@@ -2397,7 +2622,7 @@ static void close_view(ph_window *w)
         w->page = PH_WORKSPACE_HOME;
         set_settings(w, false);
     } else if (w->transfers_open) {
-        flip_panel(w, &w->transfers_open, TRANSFERS_W);
+        toggle_transfers(w);
     }
     ph_window_redraw(w);
 }
@@ -2452,7 +2677,7 @@ void ph_window_show_transfers(ph_window *w)
     if (!w || !w->has_picture || w->settings_visible || w->transfers_open)
         return;
     w->transfers_unseen = false;
-    flip_panel(w, &w->transfers_open, TRANSFERS_W);
+    toggle_transfers(w);
 }
 
 bool ph_window_take_cancel(ph_window *w)
@@ -2548,6 +2773,7 @@ void ph_window_open_pairing(ph_window *w)
     w->help_visible = false;
     w->page = PH_WORKSPACE_HOME;
     w->navigation_depth = 0;
+    ph_workspace_open_pairing(w->workspace);
     set_settings(w, false);
     w->pairing_visible = w->has_picture;
     ph_window_redraw(w);
@@ -2616,7 +2842,7 @@ bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint1
         return false;
     Uint16 held = modifiers & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI);
     for (int i = 0; i < RAIL_ACTIONS; i++)
-        if (key == action_shortcuts[i])
+        if (i != RAIL_FULLSCREEN && key == action_shortcuts[i])
             return held == (key == SDL_SCANCODE_F4 || key == SDL_SCANCODE_F7 ? KMOD_NONE : KMOD_LALT);
     return false;
 }
@@ -2718,23 +2944,31 @@ static ph_window_insets frame_insets(SDL_Window *window)
     return insets;
 }
 
-static void usable_bounds(SDL_Window *window, SDL_Rect *usable)
+static bool usable_bounds(SDL_Window *window, SDL_Rect *usable)
 {
     int display = SDL_GetWindowDisplayIndex(window);
 
-    usable->x = usable->y = 0;
-    if (display < 0 || SDL_GetDisplayUsableBounds(display, usable) != 0) {
-        usable->x = usable->y = 0;
-        usable->w = 1280;
-        usable->h = 800;
-    }
+    if (display >= 0 && SDL_GetDisplayUsableBounds(display, usable) == 0)
+        return true;
+    *usable = (SDL_Rect){0, 0, 1280, 800};
+    return false;
 }
 
 static void set_minimum_size(ph_window *w, SDL_Rect usable)
 {
+    int min_h = MIN_WINDOW_H;
+    if (w->has_picture && w->rail_open)
+        min_h = SDL_max(min_h, PH_WINDOW_BAR_PX + rail_height());
     SDL_SetWindowMinimumSize(
         w->window, SDL_min(ph_display_units(MIN_WINDOW_W, w->content_scale), SDL_max(1, usable.w)),
-        SDL_min(ph_display_units(MIN_WINDOW_H, w->content_scale), SDL_max(1, usable.h)));
+        SDL_min(ph_display_units(min_h, w->content_scale), SDL_max(1, usable.h)));
+}
+
+static void update_minimum_size(ph_window *w)
+{
+    SDL_Rect usable;
+    usable_bounds(w->window, &usable);
+    set_minimum_size(w, usable);
 }
 
 static void resize_to_display(ph_window *w, SDL_Rect usable, float ratio)
@@ -2778,10 +3012,9 @@ static void refresh_content_scale(ph_window *w, Uint64 now)
 
     float ratio = scale / w->content_scale;
     w->content_scale = scale;
-    w->settings_expansion = ph_display_units(w->settings_expansion, ratio);
     w->settings_height_expansion = ph_display_units(w->settings_height_expansion, ratio);
     w->rail_expansion = ph_display_units(w->rail_expansion, ratio);
-    w->transfers_expansion = ph_display_units(w->transfers_expansion, ratio);
+    w->pane_expansion = ph_display_units(w->pane_expansion, ratio);
 
     SDL_Rect usable;
     usable_bounds(w->window, &usable);
@@ -2807,6 +3040,12 @@ static void place_waiting(ph_window *w)
     client_h = SDL_min(client_h, SDL_max(1, usable.h - frame.top - frame.bottom));
     ph_chrome_place_client(client_w, client_h, usable.x, usable.y, usable.w, usable.h, &frame,
                            0, 0, 0, 0, true, &x, &y);
+    w->windowed_rail_open = false;
+    w->windowed_settings_open = false;
+    w->windowed_pane_width = 0;
+    w->rail_expansion = 0;
+    w->pane_expansion = 0;
+    w->settings_height_expansion = 0;
     set_window_size(w, client_w, client_h);
     SDL_SetWindowPosition(w->window, x, y);
 }
@@ -2834,10 +3073,11 @@ static void place_window(ph_window *w, int pic_w, int pic_h, bool center)
         client_w += panels;
         /* A pane may already be open when mirroring starts or the phone turns.
          * Track the space this fit allocated so closing the pane gives it back. */
-        w->rail_expansion = w->rail_open ? SDL_min(panels, ph_display_units(RAIL_W, scale)) : 0;
-        int pane_space = panels - w->rail_expansion;
-        w->transfers_expansion = w->transfers_open ? SDL_min(pane_space, ph_display_units(TRANSFERS_W, scale)) : 0;
-        w->settings_expansion = w->settings_visible ? pane_space - w->transfers_expansion : 0;
+        w->windowed_rail_open = rail_span(w) > 0;
+        w->windowed_settings_open = mirror_chrome(w) && w->settings_visible;
+        w->windowed_pane_width = mirror_chrome(w) ? windowed_side_pane_w(w) : 0;
+        w->rail_expansion = w->windowed_rail_open ? SDL_min(panels, ph_display_units(RAIL_W, scale)) : 0;
+        w->pane_expansion = panels - w->rail_expansion;
         w->settings_height_expansion = 0;
     }
     client_h += bar;
@@ -2879,19 +3119,12 @@ static bool fit_window_to_picture(ph_window *w, int pic_w, int pic_h)
     return true;
 }
 
-/* After a resize from an edge, the other side follows so the phone keeps its shape:
- * dragging the right edge sets the height, the bottom edge sets the width. */
-void ph_window_keep_aspect(ph_window *w)
+/* After a resize from an edge, the other side follows so the phone keeps its shape. */
+static void fit_aspect_after_resize(ph_window *w)
 {
     int ww, wh, panels, content_w, content_h;
     bool width_moved;
 
-    /* Native Windows drag sizing runs in WM_SIZING. SIZE_CHANGED also arrives
-     * for Snap and cannot distinguish it from a border drag. */
-#ifdef _WIN32
-    if (w && w->native_buttons)
-        return;
-#endif
     if (!w || !w->has_picture || w->pairing_visible || !w->texture ||
         w->screen.w < 2 || w->screen.h < 2 || system_placed(w))
         return;
@@ -2932,6 +3165,23 @@ void ph_window_keep_aspect(ph_window *w)
     w->sized_h = wh;
 }
 
+void ph_window_keep_aspect(ph_window *w)
+{
+    if (!w || !w->has_picture)
+        return;
+#ifdef _WIN32
+    /* Native Windows drag sizing runs only in the system's WM_SIZING loop. */
+    if (w->native_buttons)
+        return;
+#endif
+    if (w->desktop_resize) {
+        /* Leave geometry under the window manager's control until the drag ends. */
+        w->aspect_resize_at = SDL_GetTicks64() + FRAME_RESIZE_SETTLE_MS;
+        return;
+    }
+    fit_aspect_after_resize(w);
+}
+
 /* Leave a narrow window border so the inner edges of the phone remain usable. */
 static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void *data)
 {
@@ -2945,10 +3195,11 @@ static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void 
     SDL_GetWindowSize(window, &ww, &wh);
     if (p->x < 0 || p->y < 0 || p->x >= ww || p->y >= wh)
         return SDL_HITTEST_NORMAL;
-    int edge = ph_display_units(native_caption(w) ? RESIZE_EDGE_PX : 12, w->content_scale);
+    bool all_edges = native_caption(w) || w->desktop_resize;
+    int edge = ph_display_units(all_edges ? RESIZE_EDGE_PX : 12, w->content_scale);
     right = p->x >= ww - edge;
     bottom = p->y >= wh - edge;
-    if (!native_caption(w) && mirror_chrome(w)) {
+    if (!all_edges && mirror_chrome(w)) {
         if (right && bottom)
             return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
         if (right && p->y >= ph_display_units(PH_WINDOW_BAR_PX, w->content_scale))
@@ -3024,7 +3275,10 @@ void ph_window_present(ph_window *w, const AVFrame *f, const ph_rect *screen)
     w->screen.y = screen->y;
     w->screen.w = screen->w;
     w->screen.h = screen->h;
+    bool first_picture = !w->has_picture;
     w->has_picture = true;
+    if (first_picture && w->rail_open)
+        update_minimum_size(w);
     /* The window keeps its size while a snip holds the earlier picture. */
     if (!w->pairing_visible && !w->snip_open)
         track_size(w, screen->w, screen->h);
@@ -3035,11 +3289,26 @@ void ph_window_tick(ph_window *w)
 {
     const Uint64 now = SDL_GetTicks64();
     refresh_content_scale(w, now);
+    /* Full screen and window-manager placement defer panel sizing until restore. */
+    if (resize_for_panels(w))
+        ph_window_redraw(w);
+    if (w->aspect_resize_at && now >= w->aspect_resize_at) {
+        if (SDL_GetGlobalMouseState(NULL, NULL) & SDL_BUTTON_LMASK) {
+            w->aspect_resize_at = now + FRAME_RESIZE_SETTLE_MS;
+        } else {
+            w->aspect_resize_at = 0;
+            fit_aspect_after_resize(w);
+        }
+    }
     int x = -1, y = -1;
     if (w->workspace_drawn && SDL_GetMouseFocus() == w->window &&
         !SDL_GetMouseState(&x, &y)) {
         x = ph_display_point(x, w->content_scale);
         y = ph_display_point(y, w->content_scale);
+        int width, height;
+        layout_size(w, &width, &height);
+        if (over_fullscreen_chrome(w, width, x, y))
+            x = y = -1;
     } else {
         x = y = -1;
     }
@@ -3082,7 +3351,21 @@ static void stroke(SDL_Renderer *renderer, int x1, int y1, int x2, int y2)
 
 static void draw_action_icon(SDL_Renderer *renderer, int index, SDL_Rect box, SDL_Color ink)
 {
-    SDL_Rect glyph = {box.x + (box.w - 22) / 2, box.y + (box.h - 22) / 2, 22, 22};
+    if (index == RAIL_FULLSCREEN) {
+        int x = box.x + box.w / 2;
+        int y = box.y + box.h / 2;
+        SDL_SetRenderDrawColor(renderer, ink.r, ink.g, ink.b, ink.a);
+        int edge = SDL_min(8, box.h / 2 - 1);
+        int inner = edge * 3 / 8;
+        for (int dx = -1; dx <= 1; dx += 2)
+            for (int dy = -1; dy <= 1; dy += 2) {
+                stroke(renderer, x + edge * dx, y + edge * dy, x + inner * dx, y + edge * dy);
+                stroke(renderer, x + edge * dx, y + edge * dy, x + edge * dx, y + inner * dy);
+            }
+        return;
+    }
+    int size = SDL_min(22, box.h);
+    SDL_Rect glyph = {box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size};
     ph_icon_draw(renderer, action_icons[index], glyph, ink);
 }
 
@@ -3236,38 +3519,39 @@ static void dashed_box(SDL_Renderer *renderer, SDL_Rect box, int radius)
 }
 
 static const char *const action_names[RAIL_ACTIONS] = {
-    "Home", "App Switcher", "Control Center", "Notification Center", "Screenshot", "Screen snip",
+    "Home", "App Switcher", "Control Center", "Notification Center", "Enter full screen", "Screenshot", "Screen snip",
     "Volume up", "Volume down", "Feed scrolling"
 };
 static const char *const action_keys[RAIL_ACTIONS] = {
-    "Alt+H", "Alt+S", "Alt+C", "Alt+N", "Alt+P", "F7", "Alt+Up", "Alt+Down", "F4"
+    "Alt+H", "Alt+S", "Alt+C", "Alt+N", "Alt+Enter", "Alt+P", "F7", "Alt+Up", "Alt+Down", "F4"
 };
 
-static void draw_controls(ph_window *w, int x, int width, int height, const chrome_colors *ui)
+static void draw_controls(ph_window *w, int x, int height, const chrome_colors *ui)
 {
     int toolbar_height = height - PH_WINDOW_BAR_PX;
     rounded(w->renderer, (SDL_Rect){x, PH_WINDOW_BAR_PX, RAIL_W, toolbar_height}, 0, ui->toolbar);
     rounded(w->renderer, (SDL_Rect){x, PH_WINDOW_BAR_PX, 1, toolbar_height}, 0, ui->divider);
     rounded(w->renderer, (SDL_Rect){x + RAIL_W - 1, PH_WINDOW_BAR_PX, 1, toolbar_height}, 0, ui->divider);
     for (int i = 0; i < RAIL_ACTIONS; i++) {
-        SDL_Rect box = action_box(w, width, i);
+        SDL_Rect box = action_box(x, i, height);
         bool hot = w->chrome_hover == CHROME_ACT + i;
-        if (box.y + box.h > height - 4)
-            break;
+        if (box.h < 3)
+            continue;
         /* Fill the controls that toggle a mode so their active state is visible. */
-        bool on = (i == RAIL_FEED && w->feed_on) || (i == 5 && w->snip_open);
+        bool on = (i == RAIL_FULLSCREEN && fullscreen_mirror(w)) ||
+                  (i == RAIL_FEED && w->feed_on) || (i == RAIL_SNIP && w->snip_open);
         if (on)
-            rounded(w->renderer, box, 10, ui->ink);
+            rounded(w->renderer, box, 10, ui->accent);
         else if (hot)
             rounded(w->renderer, box, 10, ui->hover);
-        if (i == 4 || i == 6 || i == RAIL_FEED)
-            rounded(w->renderer, (SDL_Rect){x + 18, box.y - 8, RAIL_W - 36, 1}, 0, ui->divider);
-        draw_action_icon(w->renderer, i, box, on ? ui->bar : ui->ink);
+        if (i == RAIL_FULLSCREEN || i == RAIL_VOLUME_UP || i == RAIL_FEED)
+            rounded(w->renderer, (SDL_Rect){x + 18, box.y - box.h / 5, RAIL_W - 36, 1}, 0, ui->divider);
+        draw_action_icon(w->renderer, i, box, on ? ui->accent_text : ui->accent_line);
     }
 }
 
 /* Hover label over the picture, left of the rail: "Home  Alt+H". */
-static void draw_action_tip(ph_window *w, int x, int win_w, const chrome_colors *ui)
+static void draw_action_tip(ph_window *w, int x, int height, const chrome_colors *ui)
 {
     int i = w->chrome_hover - CHROME_ACT;
     SDL_Rect box;
@@ -3277,15 +3561,17 @@ static void draw_action_tip(ph_window *w, int x, int win_w, const chrome_colors 
         return;
     if (x < 80)
         return;
-    box = action_box(w, win_w, i);
+    box = action_box(x, i, height);
     const char *name = i == RAIL_FEED ? (w->feed_on ? "Feed scrolling: On" : "Feed scrolling: Off")
+                       : i == RAIL_FULLSCREEN && fullscreen_mirror(w) ? "Exit full screen"
                                       : action_names[i];
     name_w = ph_text_width(name, 1);
     key_w = ph_text_width(action_keys[i], 1);
     width = name_w + key_w + 34;
-    outline(w->renderer, (SDL_Rect){x - width - 6, box.y + 7, width, 26}, 8, ui->divider, ui->hover);
-    draw_text(w->renderer, name, x - width + 6, box.y + 10, name_w + 4, 1, ui->ink);
-    draw_text(w->renderer, action_keys[i], x - key_w - 18, box.y + 10, key_w + 4, 1, ui->muted);
+    int y = SDL_min(box.y + 7, height - 26);
+    outline(w->renderer, (SDL_Rect){x - width - 6, y, width, 26}, 8, ui->divider, ui->hover);
+    draw_text(w->renderer, name, x - width + 6, y + 3, name_w + 4, 1, ui->ink);
+    draw_text(w->renderer, action_keys[i], x - key_w - 18, y + 3, key_w + 4, 1, ui->muted);
 }
 
 static void draw_transfers(ph_window *w, int width, int height)
@@ -3295,23 +3581,21 @@ static void draw_transfers(ph_window *w, int width, int height)
     int inner = t.width - 32;
     int y, list_end;
 
-    bool dark = w->workspace && ph_workspace_dark(w->workspace);
-    SDL_Color panel = dark ? (SDL_Color){30, 35, 42, 255} : ((SDL_Color){255, 255, 255, 255});
-    rounded(r, (SDL_Rect){t.x, PH_WINDOW_BAR_PX, t.width, height - PH_WINDOW_BAR_PX}, 0, panel);
-    draw_text(r, "Transfers", t.x + 16, PH_WINDOW_BAR_PX + 10, inner,
-              PH_TEXT(15, PH_FONT_SEMIBOLD), dark ? color_on_ink : color_text);
-    SDL_Color inset = dark ? (SDL_Color){21, 25, 30, 255} : color_ground;
-    rounded(r, (SDL_Rect){t.files.x - 3, t.files.y - 3, inner, t.files.h + 6}, 7, inset);
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(w->workspace));
+    int top = content_top(w);
+    rounded(r, (SDL_Rect){t.x, top, t.width, height - top}, 0, colors->surface);
+    draw_text(r, "Transfers", t.x + 16, top + 10, inner,
+              PH_TEXT(15, PH_FONT_SEMIBOLD), colors->ink);
+    rounded(r, (SDL_Rect){t.files.x - 3, t.files.y - 3, inner, t.files.h + 6}, 7, colors->raised);
     for (int i = 0; i < 2; i++) {
         SDL_Rect tab = i ? t.clip : t.files;
         const char *label = i ? "Clipboard" : "Files";
         bool selected = w->transfer_tab == i;
         if (selected)
-            rounded(r, tab, 5, dark ? color_stage_raised : panel);
+            rounded(r, tab, 5, colors->selected);
         int font = PH_TEXT(12, selected ? PH_FONT_MEDIUM : PH_FONT_REGULAR);
         draw_text(r, label, tab.x + (tab.w - ph_text_width(label, font)) / 2, tab.y + 5,
-                  tab.w - 8, font, selected ? (dark ? color_on_ink : color_text)
-                                             : (dark ? color_stage_muted : color_muted));
+                  tab.w - 8, font, selected ? colors->ink : colors->muted);
     }
     if (w->workspace || w->transfer_tab)
         return;
@@ -3408,15 +3692,14 @@ static void draw_transfers(ph_window *w, int width, int height)
 
 static void draw_mirror_panels(ph_window *w, int width, int height)
 {
-    int column = picture_column_w(w, width);
-    chrome_colors ui = chrome_theme(ph_workspace_dark(w->workspace));
-
-    if (w->rail_open)
-        draw_controls(w, column, width, height, &ui);
     if (w->transfers_open && !w->settings_visible)
         draw_transfers(w, width, height);
-    if (w->rail_open)
-        draw_action_tip(w, column, width, &ui);
+    if (w->rail_open && chrome_visible(w)) {
+        int x = rail_x(w, width);
+        chrome_colors ui = chrome_theme(ph_workspace_dark(w->workspace));
+        draw_controls(w, x, height, &ui);
+        draw_action_tip(w, x, height, &ui);
+    }
 }
 
 void ph_window_refresh_folder(ph_window *w)
@@ -3546,9 +3829,9 @@ static const char *const snip_labels[SNIP_BUTTONS] = {"Copy image", "Copy text",
 
 static SDL_Rect snip_view(const ph_window *w, int width, int height)
 {
-    SDL_Rect r = fit_rect(picture_column_w(w, width), height - PH_WINDOW_BAR_PX, w->snip.source.w,
-                          w->snip.source.h);
-    r.y += PH_WINDOW_BAR_PX;
+    int top = content_top(w);
+    SDL_Rect r = fit_rect(picture_column_w(w, width), height - top, w->snip.source.w, w->snip.source.h);
+    r.y += top;
     return r;
 }
 
@@ -3746,7 +4029,7 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
     int y = event->type == SDL_MOUSEMOTION ? event->motion.y : event->button.y;
     /* The title bar and the side panels keep working. */
     if (!w->snip.dragging && !w->snip_press &&
-        (y < PH_WINDOW_BAR_PX || x >= picture_column_w(w, width)))
+        (y < content_top(w) || x >= picture_column_w(w, width)))
         return false;
     SDL_Point point = {x, y};
     int fx, fy;
@@ -3891,14 +4174,17 @@ void ph_window_redraw(ph_window *w)
         }
 #endif
     }
-    SDL_SetRenderDrawColor(w->renderer, 245, 244, 241, 255);
+    SDL_Color background = ph_theme(dark)->background;
+    SDL_SetRenderDrawColor(w->renderer, background.r, background.g, background.b, background.a);
     SDL_RenderClear(w->renderer);
     if (SDL_GetRendererOutputSize(w->renderer, &out_w, &out_h) != 0)
         return;
     layout_size(w, &width, &height);
     if (width < 1 || height < 1) return;
-    int bar = PH_WINDOW_BAR_PX;
-    top = bar_output_px(height, out_h);
+    if (!fullscreen_mirror(w) || w->snip_open)
+        w->fullscreen_chrome = false;
+    int bar = content_top(w);
+    top = bar_output_px(bar, height, out_h);
     if (((w->has_picture && w->texture) || (w->snip_open && w->snip_texture)) && !w->pairing_visible) {
         int pic_out_w = (int)(picture_column_w(w, width) * ((float)out_w / (float)width) + 0.5f);
         if (pic_out_w > 0) {
@@ -3942,13 +4228,23 @@ void ph_window_redraw(ph_window *w)
     if (w->settings_visible && !w->help_visible && !w->setup.visible && !w->diagnostics_visible) {
         if (w->workspace) {
             if (mirror_chrome(w)) {
-                content.x = picture_column_w(w, width) + (w->rail_open ? RAIL_W : 0);
+                content.x = picture_column_w(w, width) + rail_span(w);
                 content.w = width - content.x;
             }
             draw_workspace(w, content,
                            w->page == PH_WORKSPACE_HOME ? PH_WORKSPACE_SETTINGS : w->page);
         } else
             draw_settings(w, width, height);
+    }
+    SDL_Rect divider = pane_divider(w, width, height);
+    if (divider.w) {
+        chrome_colors ui = chrome_theme(dark);
+        int x = divider.x + divider.w / 2;
+        bool engaged = w->chrome_hover == CHROME_DIVIDER || w->chrome_press == CHROME_DIVIDER;
+        rounded(w->renderer, (SDL_Rect){x, divider.y, 1, divider.h}, 0, ui.divider);
+        int grip_h = SDL_min(32, divider.h);
+        rounded(w->renderer, (SDL_Rect){x - 1, divider.y + (divider.h - grip_h) / 2, 3, grip_h},
+                1, engaged ? ui.ink : ui.muted);
     }
     if (w->notice_until && w->notice[0] && !w->setup.visible) {
         int tw = SDL_min(width - 40, ph_text_width(w->notice, PH_TEXT(12, PH_FONT_MEDIUM)) + 28);
@@ -3958,7 +4254,8 @@ void ph_window_redraw(ph_window *w)
         draw_text(w->renderer, w->notice, toast.x + 12, toast.y + 8, tw - 24,
                   PH_TEXT(12, PH_FONT_MEDIUM), color_on_ink);
     }
-    draw_bar(w, width, height);
+    if (chrome_visible(w))
+        draw_bar(w, width, height);
     SDL_RenderSetScale(w->renderer, 1, 1);
 #ifdef _WIN32
     ph_accessibility_update(w->accessibility, w->workspace_drawn ? w->workspace : NULL);
@@ -3973,11 +4270,15 @@ void ph_window_clear(ph_window *w)
         w->clear_after_snip = true;
         return;
     }
-    if (w->has_picture && !system_placed(w))
-        place_waiting(w);
+    bool return_to_waiting = w->has_picture && !system_placed(w);
     w->has_picture = false;
+    if (return_to_waiting)
+        place_waiting(w);
+    else if (w->rail_open)
+        update_minimum_size(w);
     w->pairing_visible = false;
     w->fit_w = w->fit_h = w->pending_w = w->pending_h = 0;
+    w->aspect_resize_at = 0;
     ph_window_redraw(w);
 }
 
@@ -3999,11 +4300,12 @@ static bool picture_point(const ph_window *w, int x, int y, double *vx, double *
     if (!w->has_picture || w->setup.visible ||
         (ph_window_help_visible(w) && !(allow_settings_preview && settings_preview(w))))
         return false;
-    int bar = PH_WINDOW_BAR_PX;
+    int bar = content_top(w);
     if (point_y < bar)
         return false;
     layout_size(w, &win_w, &win_h);
-    if (win_h - bar < 1)
+    if (win_h - bar < 1 ||
+        over_fullscreen_chrome(w, win_w, (int)point_x, (int)point_y))
         return false;
     win_w = picture_column_w(w, win_w);
     r = fit_rect(win_w, win_h - bar, w->screen.w, w->screen.h);
@@ -4108,7 +4410,7 @@ static void dispatch_workspace_action(ph_window *w)
         w->pending_action = PH_WINDOW_ACTION_SAVE;
         break;
     case PH_WORKSPACE_TOOLBAR:
-        flip_panel(w, &w->rail_open, RAIL_W);
+        toggle_toolbar(w);
         break;
     case PH_WORKSPACE_CANCEL_SEND:
         w->transfer_cancel = true;
@@ -4175,6 +4477,37 @@ static void caption_hover(ph_window *w, int button)
         w->caption_hover = button;
         InvalidateRect(w->hwnd, NULL, FALSE);
     }
+}
+
+static bool windows_minmax(ph_window *w, MINMAXINFO *limits)
+{
+    MONITORINFO monitor = {.cbSize = sizeof monitor};
+    if (!GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+        return false;
+
+    /* SDL's borderless defaults use the primary screen size. This window has
+     * native overlapped styles and its entire outer rectangle is client area. */
+    limits->ptMaxPosition = (POINT){monitor.rcWork.left - monitor.rcMonitor.left,
+                                   monitor.rcWork.top - monitor.rcMonitor.top};
+    limits->ptMaxSize = (POINT){monitor.rcWork.right - monitor.rcWork.left,
+                               monitor.rcWork.bottom - monitor.rcWork.top};
+    if (!(monitor.dwFlags & MONITORINFOF_PRIMARY)) {
+        MONITORINFO primary = {.cbSize = sizeof primary};
+        if (GetMonitorInfoW(MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY), &primary)) {
+            /* Windows expands primary-sized maxima for the destination monitor.
+             * NCCALCSIZE clips the resulting client rectangle to the work area. */
+            limits->ptMaxSize.x = SDL_min(limits->ptMaxSize.x, primary.rcMonitor.right - primary.rcMonitor.left);
+            limits->ptMaxSize.y = SDL_min(limits->ptMaxSize.y, primary.rcMonitor.bottom - primary.rcMonitor.top);
+        }
+    }
+    int min_w, min_h;
+    SDL_GetWindowMinimumSize(w->window, &min_w, &min_h);
+    int dpi = (int)GetDpiForWindow(w->hwnd);
+    if (min_w > 0)
+        limits->ptMinTrackSize.x = MulDiv(min_w, dpi, 96);
+    if (min_h > 0)
+        limits->ptMinTrackSize.y = MulDiv(min_h, dpi, 96);
+    return true;
 }
 
 static bool windows_size_mirror(ph_window *w, WPARAM edge, RECT *rect)
@@ -4245,17 +4578,18 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
          * top-level window behavior when leaving full screen. */
         STYLESTRUCT *style = (STYLESTRUCT *)lp;
         style->styleNew = (style->styleNew & ~(DWORD)WS_POPUP) | CAPTION_STYLE;
-    } else if (!fullscreen && message == WM_NCCALCSIZE && wp) {
+    } else if (!fullscreen && message == WM_GETMINMAXINFO && windows_minmax(w, (MINMAXINFO *)lp)) {
+        return 0;
+    } else if (!fullscreen && message == WM_NCCALCSIZE) {
         /* Draw the entire bar in SDL. A Direct3D backbuffer covers the system
          * glyphs in an extended frame, even when they are still clickable. */
-        NCCALCSIZE_PARAMS *params = (NCCALCSIZE_PARAMS *)lp;
+        RECT *client = wp ? &((NCCALCSIZE_PARAMS *)lp)->rgrc[0] : (RECT *)lp;
         if (IsZoomed(window)) {
             MONITORINFO monitor = {.cbSize = sizeof monitor};
-            HMONITOR display = MonitorFromRect(&params->rgrc[0], MONITOR_DEFAULTTONEAREST);
+            HMONITOR display = MonitorFromRect(client, MONITOR_DEFAULTTONEAREST);
             RECT visible;
-            if (GetMonitorInfoW(display, &monitor) &&
-                IntersectRect(&visible, &params->rgrc[0], &monitor.rcWork))
-                params->rgrc[0] = visible;
+            if (GetMonitorInfoW(display, &monitor) && IntersectRect(&visible, client, &monitor.rcWork))
+                *client = visible;
         }
         return 0;
     } else if (!fullscreen && message == WM_NCHITTEST) {
@@ -4265,7 +4599,15 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
             if (hit != HTNOWHERE)
                 return hit;
         }
-    } else if (!fullscreen && message == WM_SIZING && windows_size_mirror(w, wp, (RECT *)lp)) {
+    } else if (!fullscreen && message == WM_SYSCOMMAND && (wp & 0xfff0) == SC_SIZE) {
+        /* Only the system's interactive sizing loop may constrain the window
+         * to the phone aspect ratio. Snap can size it while arranging windows. */
+        w->native_sizing = true;
+        LRESULT result = DefSubclassProc(window, message, wp, lp);
+        w->native_sizing = false;
+        return result;
+    } else if (!fullscreen && w->native_sizing && message == WM_SIZING &&
+               windows_size_mirror(w, wp, (RECT *)lp)) {
         return TRUE;
     } else if (!fullscreen && message == WM_NCMOUSEMOVE) {
         TRACKMOUSEEVENT track = {sizeof track, TME_NONCLIENT | TME_LEAVE, window, 0};
@@ -4317,6 +4659,70 @@ static void accessible_action(void *context)
 }
 #endif
 
+static void set_pane_resize_hover(ph_window *w, bool hovered)
+{
+    if (hovered) {
+        if (!w->pane_resize_cursor)
+            w->pane_resize_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_SIZEWE);
+        if (w->pane_resize_cursor)
+            SDL_SetCursor(w->pane_resize_cursor);
+        w->chrome_hover = CHROME_DIVIDER;
+    } else if (w->chrome_hover == CHROME_DIVIDER) {
+        if (w->pane_resize_cursor && SDL_GetCursor() == w->pane_resize_cursor)
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        w->chrome_hover = CHROME_NONE;
+    }
+}
+
+static bool pane_resize_event(ph_window *w, const SDL_Event *event)
+{
+    bool motion = event->type == SDL_MOUSEMOTION;
+    bool press = event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT;
+    bool release = event->type == SDL_MOUSEBUTTONUP && event->button.button == SDL_BUTTON_LEFT;
+    bool dragging = w->chrome_press == CHROME_DIVIDER;
+    if ((!motion && !press && !release) || (w->chrome_down && !dragging))
+        return false;
+    if (!dragging && motion && (event->motion.state & SDL_BUTTON_LMASK))
+        return false;
+
+    int width, height;
+    layout_size(w, &width, &height);
+    SDL_Point point = motion ? (SDL_Point){event->motion.x, event->motion.y}
+                             : (SDL_Point){event->button.x, event->button.y};
+    SDL_Rect divider = pane_divider(w, width, height);
+    if (dragging) {
+        if (divider.w) {
+            int rail = rail_span(w);
+            int *pane = w->settings_visible ? &w->full_settings_width : &w->full_transfers_width;
+            *pane = SDL_clamp(width - point.x + w->drag_dx, min_pane_width(w),
+                              max_pane_width(w, width - rail, height));
+        }
+        if (release) {
+            w->chrome_down = false;
+            w->chrome_press = CHROME_NONE;
+            SDL_CaptureMouse(SDL_FALSE);
+            divider = pane_divider(w, width, height);
+            set_pane_resize_hover(w, SDL_PointInRect(&point, &divider));
+        }
+        ph_window_redraw(w);
+        return true;
+    }
+
+    bool hovered = SDL_PointInRect(&point, &divider);
+    if (hovered != (w->chrome_hover == CHROME_DIVIDER)) {
+        set_pane_resize_hover(w, hovered);
+        ph_window_redraw(w);
+    }
+    if (press && hovered) {
+        w->chrome_down = true;
+        w->chrome_press = CHROME_DIVIDER;
+        w->drag_dx = point.x - (divider.x + divider.w / 2);
+        SDL_CaptureMouse(SDL_TRUE);
+        return true;
+    }
+    return motion && hovered;
+}
+
 bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
 {
     int win_w = 1, win_h = 1, x, y, hit;
@@ -4334,8 +4740,10 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
             w->chrome_press = CHROME_NONE;
             SDL_CaptureMouse(SDL_FALSE);
         }
-        if (clear_hover && w->chrome_hover != CHROME_NONE) {
+        if (clear_hover && (w->chrome_hover != CHROME_NONE || w->fullscreen_chrome)) {
+            set_pane_resize_hover(w, false);
             w->chrome_hover = CHROME_NONE;
+            w->fullscreen_chrome = false;
             if (state != SDL_WINDOWEVENT_MINIMIZED && state != SDL_WINDOWEVENT_HIDDEN)
                 ph_window_redraw(w);
         }
@@ -4356,6 +4764,53 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
     }
     if (w->snip_open && snip_event(w, event))
         return true;
+    if (w->settings_visible && mirror_chrome(w) &&
+        (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) &&
+        event->key.keysym.scancode == SDL_SCANCODE_RETURN && (event->key.keysym.mod & KMOD_LALT)) {
+        if (event->type == SDL_KEYDOWN && !event->key.repeat)
+            w->workspace_action = PH_WORKSPACE_FULLSCREEN;
+        return true;
+    }
+    layout_size(w, &win_w, &win_h);
+    bool over_chrome = false;
+    bool over_header = false;
+    if (fullscreen_mirror(w) && !w->snip_open) {
+        if (event->type == SDL_MOUSEMOTION) {
+            x = event->motion.x;
+            y = event->motion.y;
+            /* Enter at the top edge, then keep both bars available while using them. */
+            bool reveal = x >= 0 && x < win_w && y >= 0 && y < win_h &&
+                          ((y < FULLSCREEN_REVEAL_PX && !(event->motion.state & SDL_BUTTON_LMASK)) ||
+                           over_fullscreen_chrome(w, win_w, x, y));
+            if (reveal != w->fullscreen_chrome) {
+                w->fullscreen_chrome = reveal;
+                set_pane_resize_hover(w, false);
+                w->chrome_hover = CHROME_NONE;
+                ph_window_redraw(w);
+            }
+        } else if (event->type == SDL_MOUSEBUTTONDOWN || event->type == SDL_MOUSEBUTTONUP) {
+            x = event->button.x;
+            y = event->button.y;
+        } else if (event->type == SDL_MOUSEWHEEL) {
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+            x = event->wheel.mouseX;
+            y = event->wheel.mouseY;
+#else
+            SDL_GetMouseState(&x, &y);
+#endif
+            x = ph_display_point(x, w->content_scale);
+            y = ph_display_point(y, w->content_scale);
+        } else {
+            x = y = -1;
+        }
+        over_chrome = x >= 0 && x < win_w && y >= 0 && y < win_h &&
+                      over_fullscreen_chrome(w, win_w, x, y);
+        over_header = over_chrome && y < PH_WINDOW_BAR_PX;
+        if (over_chrome && event->type == SDL_MOUSEWHEEL)
+            return true;
+    }
+    if ((!over_header || w->chrome_press == CHROME_DIVIDER) && pane_resize_event(w, event))
+        return true;
     if (w->pairing_visible && !w->settings_visible && !w->setup.visible &&
         w->page == PH_WORKSPACE_HOME && event->type == SDL_KEYDOWN &&
         event->key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
@@ -4364,7 +4819,7 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
         ph_window_redraw(w);
         return true;
     }
-    if (w->workspace_drawn && !w->chrome_down &&
+    if (w->workspace_drawn && !over_chrome && !w->chrome_down &&
         ph_workspace_event(w->workspace, event, w->content_scale)) {
         dispatch_workspace_action(w);
         if (event->type == SDL_MOUSEMOTION && w->chrome_hover != CHROME_NONE) {
@@ -4405,7 +4860,6 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
             return true;
         }
     }
-    layout_size(w, &win_w, &win_h);
     if (w->diagnostics_visible && !w->setup.visible && !w->help_visible) {
         if (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) {
             SDL_Scancode key = event->key.keysym.scancode;
@@ -4417,8 +4871,13 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
         if (event->type == SDL_MOUSEWHEEL)
             return true;
         if (event->type == SDL_MOUSEMOTION && !w->chrome_drag &&
-            chrome_at(w, win_w, win_h, event->motion.x, event->motion.y) == CHROME_NONE)
+            chrome_at(w, win_w, win_h, event->motion.x, event->motion.y) == CHROME_NONE) {
+            if (w->chrome_hover != CHROME_NONE) {
+                w->chrome_hover = CHROME_NONE;
+                ph_window_redraw(w);
+            }
             return true;
+        }
         if ((event->type == SDL_MOUSEBUTTONDOWN || event->type == SDL_MOUSEBUTTONUP) &&
             !w->chrome_down &&
             chrome_at(w, win_w, win_h, event->button.x, event->button.y) == CHROME_NONE)
@@ -4481,11 +4940,18 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
     if (hit == w->chrome_press) {
         if (hit == CHROME_MIN) {
             w->chrome_hover = CHROME_NONE;
+            w->fullscreen_chrome = false;
             SDL_MinimizeWindow(w->window);
         } else if (hit == CHROME_STOP_RECORDING)
             w->workspace_action = PH_WORKSPACE_RECORD;
         else if (hit == CHROME_DISMISS_STATS)
             ph_window_toggle_diagnostics(w);
+        else if (hit == CHROME_ACT + RAIL_FULLSCREEN ||
+                 (hit == CHROME_MAX && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))) {
+            w->workspace_action = PH_WORKSPACE_FULLSCREEN;
+            w->fullscreen_chrome = false;
+            w->chrome_hover = CHROME_NONE;
+        }
         else if (hit == CHROME_MAX)
             toggle_zoom(w->window);
         else if (hit == CHROME_COPY && w->pull_hint[0]) {
@@ -4572,7 +5038,7 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
         else if (hit == CHROME_STATS)
             push_shortcut(w, SDL_SCANCODE_F3, KMOD_NONE);
         else if (hit == CHROME_RAIL)
-            flip_panel(w, &w->rail_open, RAIL_W);
+            toggle_toolbar(w);
         else if (hit == CHROME_TRANSFERS) {
             w->transfers_unseen = false;
             if (w->settings_visible && w->page == PH_WORKSPACE_HISTORY) {
@@ -4581,7 +5047,7 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
                 mark_received_read(w);
                 open_view(w, PH_WORKSPACE_HISTORY, true, ph_workspace_current_section(w->workspace));
             } else {
-                flip_panel(w, &w->transfers_open, TRANSFERS_W);
+                toggle_transfers(w);
             }
         }
         else if (hit == CHROME_TAB_FILES || hit == CHROME_TAB_CLIP) {
@@ -4616,6 +5082,11 @@ void ph_window_destroy(ph_window *w)
         RemoveWindowSubclass(w->hwnd, native_caption_proc, 2);
     ph_accessibility_detach(w->accessibility);
 #endif
+    if (w->pane_resize_cursor) {
+        if (SDL_GetCursor() == w->pane_resize_cursor)
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        SDL_FreeCursor(w->pane_resize_cursor);
+    }
     ph_workspace_destroy(w->workspace);
     if (w->snip_texture)
         SDL_DestroyTexture(w->snip_texture);

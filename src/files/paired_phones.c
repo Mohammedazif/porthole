@@ -61,7 +61,8 @@ bool ph_paired_phones_save(const ph_paired_phones *phones)
 {
     const ph_paired_phone *selected = ph_paired_phones_selected(phones);
     char data[4096];
-    int n = snprintf(data, sizeof data, "PORTHOLE1 %s", selected ? selected->id : "-");
+    int n = snprintf(data, sizeof data, "PORTHOLE1 %s %s", selected ? selected->id : "-",
+                     phones->last_connected[0] ? phones->last_connected : "-");
     for (int i = 0; i < phones->revoked_count; i++) {
         int used = snprintf(data + n, sizeof data - (size_t)n, "\nREVOKED %s", phones->revoked[i]);
         if (used < 0 || (size_t)used >= sizeof data - (size_t)n)
@@ -96,13 +97,14 @@ static void migrate_legacy(ph_paired_phones *phones)
     phone->alias[strcspn(phone->alias, "\t")] = 0;
     phones->count = 1;
     phones->selected = 0;
+    memcpy(phones->last_connected, phone->id, sizeof phones->last_connected);
     ph_paired_phones_save(phones);
 }
 
 void ph_paired_phones_load(ph_paired_phones *phones)
 {
     *phones = (ph_paired_phones){.selected = -1};
-    char path[1100], line[256], selected[65] = "";
+    char path[1100], line[256], selected[65] = "", last_connected[65] = "";
     if (!ph_config_path("companion-pairings", path, sizeof path))
         return;
     FILE *file = ph_fopen(path, "rb");
@@ -112,7 +114,7 @@ void ph_paired_phones_load(ph_paired_phones *phones)
         return;
     }
     if (fgets(line, sizeof line, file) && !strncmp(line, "PORTHOLE1 ", 10)) {
-        sscanf(line + 10, "%64[0-9a-f]", selected);
+        int fields = sscanf(line + 10, "%64s %64s", selected, last_connected);
         while (fgets(line, sizeof line, file)) {
             line[strcspn(line, "\r\n")] = 0;
             if (!strncmp(line, "REVOKED ", 8)) {
@@ -142,6 +144,10 @@ void ph_paired_phones_load(ph_paired_phones *phones)
             phones->count++;
         }
         phones->selected = ph_paired_phones_find(phones, selected);
+        /* Older registries only stored the selected iPhone. */
+        const char *last = fields >= 2 ? last_connected : selected;
+        if (ph_paired_phones_find(phones, last) >= 0)
+            snprintf(phones->last_connected, sizeof phones->last_connected, "%s", last);
     }
     fclose(file);
 }

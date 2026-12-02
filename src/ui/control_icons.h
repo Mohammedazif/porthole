@@ -1,6 +1,7 @@
 #ifndef PORTHOLE_UI_CONTROL_ICONS_H
 #define PORTHOLE_UI_CONTROL_ICONS_H
 #include <SDL.h>
+#include <stdbool.h>
 typedef enum {
     PH_ICON_HOME,
     PH_ICON_APPS,
@@ -33,7 +34,23 @@ typedef enum {
     PH_ICON_DOWN,
     PH_ICON_DEVICES,
     PH_ICON_SNIP,
+    PH_ICON_PAPER_PLANE,
+    PH_ICON_CONNECTION_WIFI,
+    PH_ICON_MONITOR,
+    PH_ICON_TRASH,
+    PH_ICON_BOOK,
+    PH_ICON_KEYBOARD,
+    PH_ICON_HISTORY,
+    PH_ICON_PENCIL,
+    PH_ICON_POWER,
+    PH_ICON_PLUS,
+    PH_ICON_RECORD,
+    PH_ICON_ERASER,
+    PH_ICON_USB,
+    PH_ICON_AIRPLAY,
+    PH_ICON_BLUETOOTH,
 } ph_control_icon;
 void ph_icon_draw(SDL_Renderer *renderer, ph_control_icon kind, SDL_Rect box, SDL_Color color);
+void ph_icon_badge(SDL_Renderer *renderer, ph_control_icon kind, SDL_Rect box, int radius, bool dark);
 void ph_icon_release(SDL_Renderer *renderer);
 #endif

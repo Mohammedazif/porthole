@@ -49,7 +49,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PORTHOLE_WITH_AIRPLAY)
     install(FILES packaging/linux/porthole.desktop
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     foreach(size IN ITEMS 32 48 64 128 256)
-        install(FILES "branding/porthole/app-icons/dark/porthole-app-${size}.png"
+        install(FILES "branding/porthole/app-icons/desktop/porthole-app-${size}.png"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps"
             RENAME porthole.png)
     endforeach()

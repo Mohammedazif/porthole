@@ -13,6 +13,7 @@ typedef struct ph_paired_phone {
 typedef struct ph_paired_phones {
     ph_paired_phone items[PH_PAIRED_PHONE_LIMIT];
     int count, selected;
+    char last_connected[65];
     char revoked[PH_REVOKED_PHONE_LIMIT][65];
     int revoked_count;
 } ph_paired_phones;

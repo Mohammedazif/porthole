@@ -3964,6 +3964,15 @@ static bool close_main_window(app *a)
     return true;
 }
 
+static void show_main_window(app *a)
+{
+    SDL_Window *window = SDL_GetWindowFromID(ph_window_id(a->win));
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
+        SDL_RestoreWindow(window);
+    ph_window_show(a->win);
+    SDL_RaiseWindow(window);
+}
+
 /* Returns false when the app should quit. */
 static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *seq)
 {
@@ -4424,11 +4433,7 @@ static ph_explorer_send_result pick_explorer_destination(app *a, const wchar_t *
     memcpy(copy, files, chars * sizeof *copy);
     a->explorer_files = copy;
     a->explorer_file_chars = chars;
-    SDL_Window *window = SDL_GetWindowFromID(ph_window_id(a->win));
-    if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
-        SDL_RestoreWindow(window);
-    ph_window_show(a->win);
-    SDL_RaiseWindow(window);
+    show_main_window(a);
     return PH_EXPLORER_SEND_ACCEPTED;
 }
 
@@ -4703,6 +4708,9 @@ static void retry_pairing(app *a)
     ph_window_set_share_available(a->win, a->origin && a->screen);
     if (a->origin) {
         ph_window_set_pull_hint(a->win, hint);
+        char name[64];
+        ph_origin_phone_name(a->origin, name, sizeof name);
+        ph_window_set_phone_name(a->win, name);
         ph_window_set_code_open(a->win, ph_origin_code_open(a->origin));
         sync_pairing_history(a);
     }
@@ -4777,7 +4785,7 @@ static void apply_window_action(app *a, bool *running)
             ph_window_set_code_open(a->win, true);
             ph_window_open_pairing(a->win);
         } else {
-            ph_window_set_detail(a->win, "Could not add an iPhone. Check available device slots and local storage.");
+            ph_window_set_detail(a->win, "Could not start pairing. Check available device slots and local storage.");
         }
     } else if (action == PH_WORKSPACE_DEVICE_SELECT) {
         release_everything(a);
@@ -4995,7 +5003,6 @@ static void follow_tray(app *a, bool *running)
     struct ph_audio_settings settings;
     bool sound_on = true;
     char tip[96];
-    SDL_Window *native = SDL_GetWindowFromID(ph_window_id(a->win));
 
     if (!a->tray)
         return;
@@ -5003,9 +5010,7 @@ static void follow_tray(app *a, bool *running)
     case PH_WINTRAY_NONE:
         break;
     case PH_WINTRAY_SHOW:
-        ph_window_show(a->win);
-        SDL_RestoreWindow(native);
-        SDL_RaiseWindow(native);
+        show_main_window(a);
         break;
     case PH_WINTRAY_FEED:
         do_window_action(a, PH_WINDOW_ACTION_FEED, running);
@@ -5025,16 +5030,12 @@ static void follow_tray(app *a, bool *running)
         /* Fall back to transfer history when the saved path is unavailable. */
         /* fall through */
     case PH_WINTRAY_RECEIVED:
-        SDL_ShowWindow(native);
-        SDL_RestoreWindow(native);
-        SDL_RaiseWindow(native);
+        show_main_window(a);
         release_everything(a);
         ph_window_open_received_history(a->win);
         break;
     case PH_WINTRAY_SETTINGS:
-        SDL_ShowWindow(native);
-        SDL_RestoreWindow(native);
-        SDL_RaiseWindow(native);
+        show_main_window(a);
         ph_window_open_settings(a->win);
         break;
     case PH_WINTRAY_QUIT:

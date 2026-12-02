@@ -89,7 +89,7 @@ static void capture_window(SDL_Window *window, ph_placement *place)
         return;
     SDL_GetWindowPosition(window, &place->x, &place->y);
     SDL_GetWindowSize(window, &place->w, &place->h);
-    place->fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+    place->fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
     place->valid = place->w > 0 && place->h > 0;
 }
 
@@ -576,10 +576,15 @@ void ph_polish_on_video(ph_polish *polish, ph_src source, const uint8_t *annexb,
 
 static void toggle_fullscreen(ph_polish *polish, SDL_Window *window)
 {
+    if (!window)
+        return;
+    bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    /* SDL retains the windowed bounds across this transition. */
+    if (SDL_SetWindowFullscreen(window, fullscreen ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
+        PH_LOGW("couldn't toggle full screen: %s", SDL_GetError());
+        return;
+    }
     capture_window(window, &polish->place);
-    polish->place.fullscreen = !polish->place.fullscreen;
-    polish->place.valid = true;
-    ph_chrome_apply(window, &polish->place);
 }
 
 static void toggle_top(ph_polish *polish, SDL_Window *window)

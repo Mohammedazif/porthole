@@ -5,6 +5,7 @@
 #include "ui/display_scale.h"
 #include "ui/drawing.h"
 #include "ui/text.h"
+#include "ui/theme.h"
 #include "ui/vendor/qrcodegen.h"
 #include "core/config.h"
 #include "core/secure_link.h"
@@ -60,7 +61,9 @@ enum {
     UI_SIGN_IN,
     UI_KEEP_ASPECT,
     UI_CLIP_PHOTO,
-    UI_CHECK_ROW /* Connection check status, for focus and screen readers */
+    UI_STATUS_ROW, /* Read-only status, for focus and screen readers */
+    UI_PAIRED_HOME,
+    UI_PAIRING_DEVICE_PAGE
 };
 struct ph_workspace {
     ph_history *history;
@@ -73,7 +76,7 @@ struct ph_workspace {
     struct {
         SDL_Rect box;
         char text[320];
-    } tooltips[64];
+    } tooltips[PH_WORKSPACE_MAX_CONTROLS];
     int tooltips_n;
     char hovered_tip[320];
     SDL_Point tip_anchor;
@@ -114,6 +117,8 @@ struct ph_workspace {
     uint64_t thumb_clock;
     bool history_open, editing, tray, notifications, sync, to_phone, to_pc, shortcuts;
     bool launch_at_sign_in, launch_managed, keep_aspect;
+    bool saved_iphones_open;
+    int pairing_device_page;
     unsigned expanded_guides;
     char search[256];
     char error[128];
@@ -123,10 +128,16 @@ struct ph_workspace {
     pthread_t theme_thread;
     bool theme_started;
     SDL_Color ink, muted, surface, background, border, selected_bg, positive;
+    SDL_Color accent, accent_text, accent_line, text_selection;
 };
 static const char *pc_name(const ph_workspace *u)
 {
     return u->live.pc[0] ? u->live.pc : "Porthole";
+}
+
+static const char *phone_name(const ph_workspace *u)
+{
+    return u->live.phone[0] ? u->live.phone : "iPhone";
 }
 
 static void clear_previews(ph_workspace *u)
@@ -258,7 +269,7 @@ static int focused_index(const ph_workspace *u)
 static void action_button(ph_workspace *u, SDL_Rect b, const char *label, int action, uint64_t id,
                           bool primary, bool enabled, bool framed, int icon)
 {
-    SDL_Color bg = primary ? u->ink : u->surface, fg = primary ? u->surface : u->ink;
+    SDL_Color bg = primary ? u->accent : u->surface, fg = primary ? u->accent_text : u->ink;
     if (!enabled) {
         bg = u->selected_bg;
         fg = u->muted;
@@ -271,41 +282,114 @@ static void action_button(ph_workspace *u, SDL_Rect b, const char *label, int ac
             rounded(u, (SDL_Rect){b.x + 1, b.y + 1, b.w - 2, b.h - 2}, 6, bg);
         }
     } else
-        fg = u->muted;
+        fg = enabled ? u->muted : u->border;
     int icon_space = icon < 0 ? 0 : 22;
     int font = PH_TEXT(12, PH_FONT_MEDIUM), tw = ph_text_width(label, font) + icon_space;
     int padding = SDL_max(4, (b.w - tw) / 2);
-    if (icon >= 0)
+    if (icon >= 0) {
+        SDL_Color glyph = !enabled ? fg : primary ? u->accent_text : u->accent_line;
         ph_icon_draw(u->renderer, (ph_control_icon)icon,
-                     (SDL_Rect){b.x + padding, b.y + (b.h - 15) / 2, 15, 15}, fg);
+                     (SDL_Rect){b.x + padding, b.y + (b.h - 15) / 2, 15, 15}, glyph);
+    }
     fitted_text(u, label, b.x + padding + icon_space, b.y + (b.h - ph_text_line_height(font)) / 2,
                 b.w - padding - icon_space - 4, font, fg);
     if (enabled)
         hit(u, b, action, id, label);
 }
+
+static int button_icon(int action)
+{
+    switch (action) {
+    case PH_WORKSPACE_SEND_FILES: return PH_ICON_PAPER_PLANE;
+    case PH_WORKSPACE_SETTINGS_OPEN: return PH_ICON_GEAR;
+    case PH_WORKSPACE_SETUP: return PH_ICON_SLIDERS;
+    case PH_WORKSPACE_ADD_PHONE: return PH_ICON_PLUS;
+    case PH_WORKSPACE_REVEAL:
+    case PH_WORKSPACE_CAPTURES: return PH_ICON_FOLDER;
+    case PH_WORKSPACE_FOLDER: return PH_ICON_PENCIL;
+    case PH_WORKSPACE_CAPTURE: return PH_ICON_SHOT;
+    case PH_WORKSPACE_RECORD: return PH_ICON_RECORD;
+    case PH_WORKSPACE_CLIPBOARD_OPEN: return PH_ICON_CLIPBOARD;
+    case PH_WORKSPACE_COPY_DIAGNOSTICS: return PH_ICON_COPY;
+    case PH_WORKSPACE_CHECK_AGAIN:
+    case PH_WORKSPACE_RETRY_PAIRING:
+    case PH_WORKSPACE_RETRY:
+    case PH_WORKSPACE_RESTART: return PH_ICON_TRANSFER;
+    case PH_WORKSPACE_DEQUEUE:
+    case UI_CLIP_REMOVE:
+    case UI_FORGET: return PH_ICON_TRASH;
+    case PH_WORKSPACE_CANCEL_SEND:
+    case PH_WORKSPACE_CANCEL_RECEIVE: return PH_ICON_CLOSE;
+    case UI_CLEAR:
+    case UI_CLEAR_ALL_CLIPBOARD: return PH_ICON_ERASER;
+    case UI_RENAME: return PH_ICON_PENCIL;
+    case UI_DISCONNECT: return PH_ICON_POWER;
+    case UI_SELECT_DEVICE: return PH_ICON_CHECK;
+    case UI_SECTION + PH_SETTINGS_DEVICES: return PH_ICON_DEVICES;
+    case UI_HISTORY: return PH_ICON_HISTORY;
+    default: return -1;
+    }
+}
+
+static int button_width(const char *label, int action)
+{
+    return ph_text_width(label, PH_TEXT(12, PH_FONT_MEDIUM)) +
+           (button_icon(action) >= 0 ? 22 : 0) + 22;
+}
+
 static void button(ph_workspace *u, SDL_Rect b, const char *label, int action, uint64_t id,
                    bool primary, bool enabled)
 {
-    action_button(u, b, label, action, id, primary, enabled, true, -1);
+    bool framed = true;
+    switch (action) {
+    case UI_CLIP_CHECK:
+    case UI_CLEAR:
+    case UI_CLEAR_ALL_CLIPBOARD:
+    case UI_CLIP_REMOVE:
+    case UI_HISTORY:
+    case UI_RENAME:
+    case UI_DISCONNECT:
+    case UI_FORGET:
+    case PH_WORKSPACE_CLIPBOARD_OPEN:
+    case PH_WORKSPACE_COPY_DIAGNOSTICS:
+    case PH_WORKSPACE_REVEAL:
+        framed = primary;
+        break;
+    }
+    int icon = button_icon(action);
+    if (icon >= 0 && b.w < button_width(label, action) - 14)
+        icon = -1;
+    action_button(u, b, label, action, id, primary, enabled, framed, icon);
 }
-static void copy_button(ph_workspace *u, SDL_Rect b, int action, bool enabled)
+
+static void icon_button(ph_workspace *u, SDL_Rect box, ph_control_icon icon, const char *label,
+                        int action, uint64_t id)
+{
+    ph_icon_draw(u->renderer, icon,
+                 (SDL_Rect){box.x + (box.w - 16) / 2, box.y + (box.h - 16) / 2, 16, 16}, u->accent_line);
+    tooltip(u, box, label);
+    hit(u, box, action, id, label);
+}
+
+static void copy_button(ph_workspace *u, SDL_Rect b, const char *label, int action, bool enabled)
 {
     ph_icon_draw(u->renderer, PH_ICON_COPY,
                  (SDL_Rect){b.x + (b.w - 18) / 2, b.y + (b.h - 18) / 2, 18, 18},
-                 u->muted);
+                 enabled ? u->accent_line : u->muted);
+    tooltip(u, b, label);
     if (enabled)
-        hit(u, b, action, 0, action == PH_WORKSPACE_COPY_ADDRESS ? "Copy address"
-                            : action == PH_WORKSPACE_COPY_CODE ? "Copy connection code"
-                                                              : "Copy certificate fingerprint");
+        hit(u, b, action, 0, label);
 }
 static void close_button_for(ph_workspace *u, int x, int y, int action, uint64_t id)
 {
     SDL_Rect b = {x, y, 28, 28};
-    ph_icon_draw(u->renderer, PH_ICON_CLOSE, (SDL_Rect){x + 5, y + 5, 18, 18}, u->muted);
-    hit(u, b, action, id, action == PH_WORKSPACE_CANCEL_SEND      ? "Cancel send"
-                          : action == PH_WORKSPACE_CANCEL_RECEIVE ? "Stop receiving"
-                          : action == PH_WORKSPACE_DEQUEUE        ? "Remove from the queue"
-                                                                  : "Close");
+    ph_icon_draw(u->renderer, PH_ICON_CLOSE, (SDL_Rect){x + 5, y + 5, 18, 18}, u->accent_line);
+    const char *label = action == PH_WORKSPACE_CANCEL_SEND ? "Cancel send"
+                        : action == PH_WORKSPACE_CANCEL_RECEIVE ? "Stop receiving"
+                        : action == PH_WORKSPACE_DEQUEUE ? "Remove from the queue"
+                                                        : "Close";
+    tooltip(u, b, label);
+    hit(u, b, action, id, label);
 }
 static void close_button(ph_workspace *u, int x, int y, int action)
 {
@@ -318,10 +402,15 @@ static void status_dot(ph_workspace *u, int x, int y, bool good)
 static void toggle(ph_workspace *u, int x, int y, const char *name, bool on, int action,
                    bool enabled)
 {
-    SDL_Color off = ph_workspace_dark(u) ? (SDL_Color){83, 96, 115, 255}
-                                         : (SDL_Color){185, 195, 207, 255};
-    SDL_Color knob = on ? u->surface : (SDL_Color){255, 255, 255, 255};
-    rounded(u, (SDL_Rect){x, y, 36, 21}, 10, on ? u->ink : off);
+    SDL_Rect track = {x, y, 36, 21};
+    SDL_Color knob = enabled ? u->muted : u->border;
+    if (on && enabled) {
+        rounded(u, track, 10, u->accent);
+        knob = u->accent_text;
+    } else {
+        rounded(u, track, 10, knob);
+        rounded(u, (SDL_Rect){x + 1, y + 1, 34, 19}, 9, u->surface);
+    }
     rounded(u, (SDL_Rect){x + (on ? 17 : 2), y + 2, 17, 17}, 9, knob);
     if (enabled) {
         char label[96];
@@ -377,14 +466,18 @@ bool ph_workspace_dark(ph_workspace *u)
 }
 static void palette(ph_workspace *u)
 {
-    bool dark = ph_workspace_dark(u);
-    u->ink = dark ? (SDL_Color){238, 241, 246, 255} : (SDL_Color){21, 26, 33, 255};
-    u->muted = dark ? (SDL_Color){160, 171, 187, 255} : (SDL_Color){102, 114, 130, 255};
-    u->surface = dark ? (SDL_Color){30, 34, 40, 255} : (SDL_Color){255, 255, 255, 255};
-    u->background = dark ? (SDL_Color){21, 24, 28, 255} : (SDL_Color){243, 244, 246, 255};
-    u->border = dark ? (SDL_Color){55, 62, 73, 255} : (SDL_Color){220, 226, 234, 255};
-    u->selected_bg = dark ? (SDL_Color){52, 60, 72, 255} : (SDL_Color){233, 237, 242, 255};
-    u->positive = dark ? (SDL_Color){91, 207, 152, 255} : (SDL_Color){22, 128, 71, 255};
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
+    u->ink = colors->ink;
+    u->muted = colors->muted;
+    u->surface = colors->surface;
+    u->background = colors->background;
+    u->border = colors->border;
+    u->selected_bg = colors->selected;
+    u->positive = colors->positive;
+    u->accent = colors->accent;
+    u->accent_text = colors->accent_text;
+    u->accent_line = colors->accent_line;
+    u->text_selection = colors->text_selection;
 }
 static void save_preferences(ph_workspace *u)
 {
@@ -563,10 +656,15 @@ static bool contains(const char *haystack, const char *needle)
 }
 static void qr(ph_workspace *u, SDL_Rect box)
 {
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
+    rounded(u, box, 9, colors->badge_border);
+    box = (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2};
+    rounded(u, box, 8, (SDL_Color){255, 255, 255, 255});
+
     uint8_t code[qrcodegen_BUFFER_LEN_FOR_VERSION(8)], tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(8)];
     char uri[240];
     const char *pin = ph_tls_fingerprint();
-    if (!*pin)
+    if (!u->live.code[0] || !*pin)
         return;
     snprintf(uri, sizeof uri, "porthole://%s/%s?pin=%s", u->live.address, u->live.code, pin);
     if (!qrcodegen_encodeText(uri, tmp, code, qrcodegen_Ecc_MEDIUM, 1, 8, qrcodegen_Mask_AUTO,
@@ -581,8 +679,8 @@ static void qr(ph_workspace *u, SDL_Rect box)
     if (scale < 1)
         return;
     int x = left + (width - scale * n) / 2, y = top + (height - scale * n) / 2;
-    rounded(u, box, 0, (SDL_Color){255, 255, 255, 255});
-    color(u->renderer, (SDL_Color){17, 17, 17, 255});
+    /* Keep a white margin and a dark foreground regardless of the app theme. */
+    color(u->renderer, ph_light_theme.positive);
     SDL_FRect modules[64];
     int count = 0;
     for (int cy = 0; cy < n; cy++)
@@ -634,7 +732,7 @@ static void entry_box(ph_workspace *u, SDL_Rect box, const char *value, const ch
         rounded(u, box, 8, u->border);
         rounded(u, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2}, 7, u->surface);
         ph_icon_draw(u->renderer, PH_ICON_SEARCH,
-                     (SDL_Rect){box.x + 12, box.y + 11, 16, 16}, u->muted);
+                     (SDL_Rect){box.x + 12, box.y + 11, 16, 16}, u->accent_line);
     } else {
         rounded(u, box, 7, u->selected_bg);
     }
@@ -652,8 +750,7 @@ static void entry_box(ph_workspace *u, SDL_Rect box, const char *value, const ch
             int from = text_span_width(value + start, lo - start, font);
             int to = text_span_width(value + start, hi - start, font);
             rect(u, (SDL_Rect){x + from, box.y + 7, SDL_min(to, width) - from, box.h - 14},
-                 ph_workspace_dark(u) ? (SDL_Color){55, 75, 103, 255}
-                                      : (SDL_Color){170, 199, 242, 255});
+                 u->text_selection);
         }
         fitted_label(u, value + start, x, label_y, width, 12, false, u->ink);
         int at = x + text_span_width(value + start, cursor - start, font);
@@ -692,7 +789,7 @@ static void file_badge(ph_workspace *u, SDL_Rect box, const char *name)
     rounded(u, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2}, 4, u->surface);
     if (!length) {
         ph_icon_draw(u->renderer, PH_ICON_FILE,
-                     (SDL_Rect){box.x + 7, box.y + 10, 20, 20}, u->muted);
+                     (SDL_Rect){box.x + 7, box.y + 10, 20, 20}, u->accent_line);
         return;
     }
     SDL_Color fill = !strcmp(type, "PDF") ? (SDL_Color){153, 52, 48, 255}
@@ -747,8 +844,7 @@ static void history_empty(ph_workspace *u, SDL_Rect rows, ph_control_icon icon,
     if (rows.h < 66)
         return;
     int x = rows.x + 12, y = rows.y;
-    rounded(u, (SDL_Rect){x, y + 17, 38, 38}, 9, u->selected_bg);
-    ph_icon_draw(u->renderer, icon, (SDL_Rect){x + 9, y + 26, 20, 20}, u->muted);
+    ph_icon_badge(u->renderer, icon, (SDL_Rect){x, y + 17, 38, 38}, 9, ph_workspace_dark(u));
     fitted_label(u, heading, x + 52, y + 15, rows.w - 76, 13, true, u->ink);
     text(u, hint, x + 52, y + 37, rows.w - 76, 11, false, u->muted);
 }
@@ -910,27 +1006,62 @@ static void kind_text(const file_picture *p, const char *name, char *out, size_t
         snprintf(out, capacity, "%s%s", kinds[p->kind], length);
 }
 
+static const int clear_history_width = 108;
+
 static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
 {
-    const char *filters[] = {"All transfers", "Sent", "Received"};
+    bool compact_filters = full && b.w < 310;
+    const char *filters[] = {compact_filters ? "All" : "All transfers", "Sent", "Received"};
     int x = b.x, y = b.y;
-    int tabs = b.w < 390 ? (full ? b.w - 95 : b.w) : 270;
-    for (int i = 0; i < 3; i++) {
-        int width = i ? tabs * 28 / 100 : tabs * 44 / 100;
-        text(u, filters[i], x, y + 8, width, 12, u->filter == i,
-             u->filter == i ? u->ink : u->muted);
-        hit(u, (SDL_Rect){x, y, width, 34}, UI_FILTER + i, 0, filters[i]);
-        if (u->filter == i)
-            rect(u, (SDL_Rect){x, y + 32, width - 18, 2}, u->ink);
-        x += width;
+    bool recent = u->view == PH_WORKSPACE_HOME;
+    if (recent) {
+        const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
+        static const int widths[] = {33, 41, 65};
+        const char *labels[] = {"All", "Sent", "Received"};
+        fitted_label(u, "File transfers", x, y + 6, b.w - 160, 16, true, u->ink);
+        int fx = x + b.w - 153;
+        rounded(u, (SDL_Rect){fx, y, 153, 32}, 7, u->surface);
+        fx += 3;
+        for (int i = 0; i < 3; i++) {
+            SDL_Rect tab = {fx, y + 3, widths[i], 26};
+            bool selected = u->filter == i;
+            if (selected)
+                rounded(u, tab, 4, colors->badge);
+            int font = PH_TEXT(12, selected ? PH_FONT_MEDIUM : PH_FONT_REGULAR);
+            int label_width = ph_text_width(labels[i], font);
+            fitted_text(u, labels[i], tab.x + (tab.w - label_width) / 2, y + 8,
+                        tab.w, font, selected ? u->accent_line : u->muted);
+            hit(u, tab, UI_FILTER + i, 0, labels[i]);
+            fx += widths[i] + 3;
+        }
+    } else {
+        int tabs = SDL_min(full ? b.w - clear_history_width - 8 : b.w, 270);
+        for (int i = 0; i < 3; i++) {
+            int share = compact_filters ? (i == 2 ? 40 : 30) : (i ? 28 : 44);
+            int width = tabs * share / 100;
+            fitted_label(u, filters[i], x, y + 8, width - 4, b.w < 310 ? 10 : 12, u->filter == i,
+                         u->filter == i ? u->ink : u->muted);
+            hit(u, (SDL_Rect){x, y, width, 34}, UI_FILTER + i, 0, filters[i]);
+            if (u->filter == i)
+                rect(u, (SDL_Rect){x, y + 32, width - 5, 2}, u->accent_line);
+            x += width;
+        }
     }
     if (full) {
-        button(u, (SDL_Rect){b.x + b.w - 92, y, 92, 30}, "Clear history", UI_CLEAR, 0, false,
+        button(u, (SDL_Rect){b.x + b.w - clear_history_width, y, clear_history_width, 30},
+               "Clear history", UI_CLEAR, 0, false,
                ph_history_file_count(u->history) > 0);
     }
     line(u, b.x, y + 34, b.w);
     y += 44;
     SDL_Rect clip = {b.x, y, b.w, SDL_max(0, b.h - 44)};
+    SDL_Rect parent;
+    if (SDL_RenderIsClipEnabled(u->renderer)) {
+        SDL_RenderGetClipRect(u->renderer, &parent);
+        if (!SDL_HasIntersection(&clip, &parent))
+            return;
+        SDL_IntersectRect(&clip, &parent, &clip);
+    }
     SDL_RenderSetClipRect(u->renderer, &clip);
     int cy = y - u->scroll;
     bool any = false;
@@ -947,9 +1078,9 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             char when[40], size[40], sub[200];
             timestamp(f->time, when);
             size_text(f->bytes, size);
-            const char *who = f->device[0] ? f->device : u->live.phone[0] ? u->live.phone : "iPhone";
+            const char *who = f->device[0] ? f->device : phone_name(u);
             snprintf(sub, sizeof sub, "%s · %s %.128s", size, f->incoming ? "From" : "To", who);
-            int right = b.w > 420 ? 120 : 86;
+            int right = ph_text_width(when, PH_TEXT(10, PH_FONT_MONO)) + 18;
             file_thumb(u, (SDL_Rect){b.x + 2, cy + 11, 44, 44}, f);
             bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
             bool cancellable = queued || (f->state == PH_TRANSFER_ACTIVE &&
@@ -957,7 +1088,7 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             fitted_label(u, f->name, b.x + 58, cy + 12, b.w - right - 66 - (cancellable ? 34 : 0), 13, true,
                          u->ink);
             ph_icon_draw(u->renderer, f->incoming ? PH_ICON_RECEIVE : PH_ICON_SEND,
-                         (SDL_Rect){b.x + 58, cy + 35, 13, 13}, u->muted);
+                         (SDL_Rect){b.x + 58, cy + 35, 13, 13}, u->accent_line);
             fitted_label(u, sub, b.x + 76, cy + 35, b.w - right - 84, 10, false, u->muted);
             const char *state = f->state == PH_TRANSFER_COMPLETE
                                     ? (f->incoming ? "Received" : "Sent")
@@ -973,12 +1104,13 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
                                      ? "Location unavailable" : when;
             int edge = b.x + b.w - 10;
             int state_width = ph_text_width(state, PH_TEXT(11, PH_FONT_REGULAR));
-            int detail_width = ph_text_width(detail, PH_TEXT(10, PH_FONT_REGULAR));
+            int detail_font = PH_TEXT(10, detail == when ? PH_FONT_MONO : PH_FONT_REGULAR);
+            int detail_width = ph_text_width(detail, detail_font);
             fitted_label(u, state, edge - SDL_min(state_width, right - 10), cy + 12,
                          right - 10, 11, false,
                          f->state == PH_TRANSFER_COMPLETE ? u->positive : u->muted);
-            fitted_label(u, detail, edge - SDL_min(detail_width, right - 10), cy + 35,
-                         right - 10, 10, false, u->muted);
+            fitted_text(u, detail, edge - SDL_min(detail_width, right - 10), cy + 35,
+                        right - 10, detail_font, u->muted);
             hit(u, row, UI_SELECT, f->id, f->name);
             /* The file going to the iPhone now can be stopped from its row,
              * however it started (sent, retried, or continued by itself). */
@@ -993,15 +1125,18 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
     }
     SDL_RenderSetClipRect(u->renderer, NULL);
     if (!any) {
-        const char *heading = u->search[0] || (full && u->date_range) ? "No matching transfers"
+        bool filtered = u->search[0] || (full && u->date_range);
+        const char *heading = filtered ? "No matching transfers"
                               : u->filter == 2 ? "No received transfers"
                               : u->filter == 1 ? "No sent transfers" : "No file transfers yet";
-        const char *hint = u->search[0] || (full && u->date_range)
-                               ? "Try a different search or date range."
+        const char *hint = filtered ? "Try a different search or date range."
                            : u->filter == 2 ? "Files received from your iPhone appear here."
                            : u->filter == 1 ? "Files sent to your iPhone appear here."
                            : "Sent and received files appear here.";
-        history_empty(u, clip, u->filter == 2 ? PH_ICON_RECEIVE : PH_ICON_FILE, heading, hint);
+        ph_control_icon icon = filtered ? PH_ICON_SEARCH
+                               : u->filter == 2 ? PH_ICON_RECEIVE
+                               : u->filter == 1 ? PH_ICON_SEND : PH_ICON_FILE;
+        history_empty(u, clip, icon, heading, hint);
     }
     u->scroll_limit = SDL_max(cy + u->scroll - y - clip.h, 0);
 }
@@ -1068,7 +1203,7 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
     SDL_RenderSetClipRect(u->renderer, &body);
     y = SDL_min(title_end, y + heading.h) + 4;
     char who[200];
-    const char *phone = f->device[0] ? f->device : u->live.phone[0] ? u->live.phone : "iPhone";
+    const char *phone = f->device[0] ? f->device : phone_name(u);
     if (queued)
         snprintf(who, sizeof who, u->live.connected ? "Queued for %.150s" : "Waiting for %.150s · Open Porthole", phone);
     else
@@ -1111,15 +1246,15 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
     y = actions_top;
     if (can_locate) {
         action_button(u, (SDL_Rect){x, y, width, BUTTON_HEIGHT}, "Locate file…", PH_WORKSPACE_LOCATE,
-                      f->id, false, true, true, PH_ICON_FOLDER);
+                      f->id, false, true, false, PH_ICON_FOLDER);
     } else {
         action_button(u, (SDL_Rect){x, y, first, BUTTON_HEIGHT}, "Open", PH_WORKSPACE_OPEN_FILE,
-                      f->id, true, state == PH_FILE_PRESENT, true, PH_ICON_FILE);
+                      f->id, false, state == PH_FILE_PRESENT, false, PH_ICON_FILE);
         if (!two_columns)
             y += BUTTON_HEIGHT + BUTTON_GAP;
         action_button(u, (SDL_Rect){two_columns ? x + first + BUTTON_GAP : x, y, second, BUTTON_HEIGHT},
                       "Show in folder", PH_WORKSPACE_REVEAL, f->id, false, state == PH_FILE_PRESENT,
-                      true, PH_ICON_FOLDER);
+                      false, PH_ICON_FOLDER);
     }
     y += BUTTON_HEIGHT + BUTTON_GAP;
     if (ongoing || retry) {
@@ -1129,8 +1264,8 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
         int action = queued ? PH_WORKSPACE_DEQUEUE
                      : ongoing ? (f->incoming ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_CANCEL_SEND)
                      : f->state == PH_TRANSFER_CHANGED ? PH_WORKSPACE_RESTART : PH_WORKSPACE_RETRY;
-        button(u, (SDL_Rect){x, y, first, BUTTON_HEIGHT}, label, action, f->id, retry,
-               ongoing || u->live.connected);
+        action_button(u, (SDL_Rect){x, y, first, BUTTON_HEIGHT}, label, action, f->id, false,
+                      ongoing || u->live.connected, false, button_icon(action));
         if (!two_columns)
             y += BUTTON_HEIGHT + BUTTON_GAP;
     }
@@ -1141,15 +1276,15 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
 static void history_page(ph_workspace *u)
 {
     const char *dates[] = {"All time", "Today", "Last 7 days"};
-    SDL_Rect b = history_header(u, "File history",
-                               "All recorded transfers for this iPhone, including previous days.",
-                               false);
+    const char *subtitle = u->rect.w < 460 ? "Transfers for this iPhone."
+        : "All recorded transfers for this iPhone, including previous days.";
+    SDL_Rect b = history_header(u, "File history", subtitle, false);
     search_box(u, (SDL_Rect){b.x, b.y + 104, b.w - 130, 36});
     SDL_Rect date = {b.x + b.w - 118, b.y + 104, 118, 36};
     button(u, date, dates[u->date_range], UI_DATE, 0, false, true);
     ph_icon_draw(u->renderer, PH_ICON_DOWN,
-                 (SDL_Rect){date.x + date.w - 22, date.y + 11, 14, 14}, u->muted);
-    int detail = u->selected && u->rect.w >= 850 ? 360 : 0;
+                 (SDL_Rect){date.x + date.w - 22, date.y + 11, 14, 14}, u->accent_line);
+    int detail = u->selected && u->rect.w >= 740 ? SDL_clamp(b.w * 38 / 100, 290, 400) : 0;
     int remaining = b.h - 184;
     int matches = history_row_count(u, SDL_max(1, remaining / 66), history_cutoff(u));
     int list_height = SDL_min(remaining, matches ? 64 + matches * 66 : 157);
@@ -1234,23 +1369,23 @@ static void draw_clipboard_thumbnail(ph_workspace *u, const ph_clip_entry *item,
         rounded(u, box, 6, u->selected_bg);
         ph_icon_draw(u->renderer, PH_ICON_FILE,
                      (SDL_Rect){box.x + (box.w - 21) / 2, box.y + (box.h - 21) / 2, 21, 21},
-                     u->muted);
+                     u->accent_line);
     }
 }
 
 static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *item,
                           bool stacked, bool send)
 {
-    enum { COPY_W = 64, DELETE_W = 55, GAP = 8 };
-    int send_width = SDL_clamp(row.w - COPY_W - DELETE_W - 2 * GAP - 10, 60, 106);
+    enum { ICON_W = 32, GAP = 5 };
+    int send_width = SDL_clamp(row.w - 2 * (ICON_W + GAP) - 10, 60, 130);
     bool checked = clip_checked(u, item->id);
     if (checked)
         rounded(u, row, 6, u->selected_bg);
 
     SDL_Rect check = {row.x + 3, row.y + 24, 16, 16};
-    rounded(u, check, 4, checked ? u->ink : u->muted);
+    rounded(u, check, 4, checked ? u->accent : u->muted);
     if (checked)
-        ph_icon_draw(u->renderer, PH_ICON_CHECK, check, u->surface);
+        ph_icon_draw(u->renderer, PH_ICON_CHECK, check, u->accent_text);
     else
         rounded(u, (SDL_Rect){check.x + 1, check.y + 1, 14, 14}, 3, u->surface);
 
@@ -1260,39 +1395,39 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
     } else {
         rounded(u, tile, 7, u->selected_bg);
         ph_icon_draw(u->renderer, PH_ICON_CLIPBOARD,
-                     (SDL_Rect){tile.x + 12, tile.y + 12, 20, 20}, u->muted);
+                     (SDL_Rect){tile.x + 12, tile.y + 12, 20, 20}, u->accent_line);
     }
     int right = row.x + row.w - 4;
-    int actions = right - COPY_W - send_width - DELETE_W - 2 * GAP;
+    int actions = right - 2 * (ICON_W + GAP) - send_width;
     int label_x = tile.x + tile.w + 12;
     int label_right = stacked ? right : actions - 12;
     int label_width = label_right - label_x;
-    char preview[200], when[40], details[128];
+    char preview[200], when[40], details[180];
     if (item->kind == 'T')
         snprintf(preview, sizeof preview, "%.190s", (const char *)item->data);
     else
         image_preview(item, preview, sizeof preview);
     timestamp(item->time, when);
-    snprintf(details, sizeof details, "From %s · %s", item->incoming ? "iPhone" : pc_name(u), when);
+    snprintf(details, sizeof details, "From %s · %s", item->incoming ? phone_name(u) : pc_name(u), when);
     fitted_label(u, preview, label_x, row.y + 13, label_width, 13, true, u->ink);
     fitted_label(u, details, label_x, row.y + 35, label_width, 11, false, u->muted);
     hit(u, (SDL_Rect){row.x, row.y, label_right - row.x, 58}, UI_CLIP_CHECK, item->id,
         checked ? "Deselect clipboard item" : "Select clipboard item");
-    if (item->kind == 'P')
+    if (item->kind == 'P') {
+        tooltip(u, tile, "Open the photo, or drag it to a folder or app");
         hit(u, tile, UI_CLIP_PHOTO, item->id, "Open the photo, or drag it to a folder or app");
+    }
 
     int y = row.y + (stacked ? 57 : 18);
-    if (stacked)
-        actions = row.x + 3;
-    action_button(u, (SDL_Rect){actions, y, COPY_W, 28}, "Copy", PH_WORKSPACE_CLIP_COPY,
-                  item->id, false, true, true, PH_ICON_COPY);
-    SDL_Rect send_box = {actions + COPY_W + GAP, y, send_width, 28};
-    if (send_width < 102)
+    icon_button(u, (SDL_Rect){actions, y, ICON_W, 28}, PH_ICON_COPY, "Copy",
+                PH_WORKSPACE_CLIP_COPY, item->id);
+    SDL_Rect send_box = {actions + ICON_W + GAP, y, send_width, 28};
+    if (send_width < 119)
         tooltip(u, send_box, "Send to iPhone");
-    button(u, send_box, send_width < 102 ? "Send" : "Send to iPhone",
-           PH_WORKSPACE_CLIP_SEND, item->id, false, send);
-    button(u, (SDL_Rect){right - DELETE_W, y, DELETE_W, 28}, "Delete", UI_CLIP_REMOVE,
-           item->id, false, true);
+    action_button(u, send_box, send_width < 119 ? "Send" : "Send to iPhone",
+                  PH_WORKSPACE_CLIP_SEND, item->id, false, send, false, PH_ICON_PAPER_PLANE);
+    icon_button(u, (SDL_Rect){right - ICON_W, y, ICON_W, 28}, PH_ICON_TRASH, "Delete",
+                UI_CLIP_REMOVE, item->id);
 }
 
 static void clipboard_page(ph_workspace *u)
@@ -1319,7 +1454,7 @@ static void clipboard_page(ph_workspace *u)
     u->clip_selected_n = kept;
 
     bool stacked = b.w < 550;
-    bool split_toolbar = total && b.w < 468;
+    bool split_toolbar = total && b.w < 492;
     int toolbar_height = split_toolbar ? 78 : 44;
     int offset = panel ? 98 : compact ? 125 : 148;
     int available = SDL_max(0, b.h - offset - 18);
@@ -1339,15 +1474,19 @@ static void clipboard_page(ph_workspace *u)
     int select_width = rows.w < 212 ? 79 : 87;
     int count_width = ph_text_width(count, PH_TEXT(12, PH_FONT_MEDIUM));
     text(u, count, rows.x, y + 8, count_width + 2, 12, true, u->ink);
-    button(u, (SDL_Rect){right - 92, y, 92, 30}, "Clear history", UI_CLEAR, 0, false, total > 0);
+    button(u, (SDL_Rect){right - clear_history_width, y, clear_history_width, 30},
+           "Clear history", UI_CLEAR, 0, false, total > 0);
     if (total) {
         int select_x = split_toolbar ? rows.x : rows.x + count_width + 17;
         int select_y = split_toolbar ? y + 34 : y;
         button(u, (SDL_Rect){select_x, select_y, select_width, 30},
                kept == total ? "Deselect all" : "Select all", UI_CLIP_CHECK, 0, false, true);
-        int delete_width = rows.w < 212 ? 96 : 115;
-        SDL_Rect remove = {right - (split_toolbar ? delete_width : 213), select_y, delete_width, 30};
-        button(u, remove, "Delete selected", UI_CLIP_DELETE, 0, false, kept > 0);
+        if (kept) {
+            int delete_width = rows.w < 212 ? 112 : 123;
+            int delete_x = right - delete_width - (split_toolbar ? 0 : clear_history_width + 8);
+            action_button(u, (SDL_Rect){delete_x, select_y, delete_width, 30},
+                          "Delete selected", UI_CLIP_DELETE, 0, false, true, false, PH_ICON_TRASH);
+        }
     }
     line(u, rows.x, y + toolbar_height - 10, rows.w);
     rows.y += toolbar_height;
@@ -1463,15 +1602,35 @@ static int files_panel(ph_workspace *u, bool show_history)
     return y + 12;
 }
 
-static void pairing_actions(ph_workspace *u, int x, int y, int width)
+enum { HOME_SETTINGS_WIDTH = 89, HOME_SAVED_IPHONES_WIDTH = 128 };
+
+static int home_settings_width(bool saved)
+{
+    return HOME_SETTINGS_WIDTH + (saved ? HOME_SAVED_IPHONES_WIDTH : 0);
+}
+
+static void home_settings_links(ph_workspace *u, int right, int y, int height, bool saved)
+{
+    int settings_x = right - HOME_SETTINGS_WIDTH;
+    if (saved)
+        action_button(u, (SDL_Rect){settings_x - HOME_SAVED_IPHONES_WIDTH, y,
+                                    HOME_SAVED_IPHONES_WIDTH, height}, "Saved iPhones",
+                      PH_WORKSPACE_SAVED_IPHONES, 0, false, true, false, PH_ICON_DEVICES);
+    action_button(u, (SDL_Rect){settings_x, y, HOME_SETTINGS_WIDTH, height}, "Settings",
+                  PH_WORKSPACE_SETTINGS_OPEN, 0, false, true, false, PH_ICON_GEAR);
+}
+
+static int pairing_actions(ph_workspace *u, int x, int y, int width, bool saved)
 {
     int small = width < 350 ? 74 : 104;
-    int guide = SDL_min(150, width - 2 * small - 12);
+    int guide = SDL_min(150, width - small - HOME_SETTINGS_WIDTH - 12);
+    bool split = guide + small + home_settings_width(saved) + 12 > width;
     button(u, (SDL_Rect){x, y, guide, 34}, "Set up controls", PH_WORKSPACE_SETUP, 0, false, true);
     button(u, (SDL_Rect){x + guide + 6, y, small, 34}, "Devices",
            UI_SECTION + PH_SETTINGS_DEVICES, 0, false, true);
-    button(u, (SDL_Rect){x + guide + small + 12, y, small, 34}, "Settings",
-           PH_WORKSPACE_SETTINGS_OPEN, 0, false, true);
+    y += split ? 38 : 0;
+    home_settings_links(u, x + width, y, 34, saved);
+    return y + 51;
 }
 
 static void connection_status(ph_workspace *u, SDL_Rect box, bool spacious)
@@ -1484,7 +1643,9 @@ static void connection_status(ph_workspace *u, SDL_Rect box, bool spacious)
     const char *states[] = {"Ready", u->live.share_checked && !u->live.share_available
                                         ? "Unavailable" : "Waiting",
                             "Inactive", "Waiting"};
-    const ph_control_icon icons[] = {PH_ICON_WIFI, PH_ICON_PHONE, PH_ICON_MOUSE, PH_ICON_CLIPBOARD};
+    const ph_control_icon icons[] = {
+        PH_ICON_CONNECTION_WIFI, PH_ICON_MONITOR, PH_ICON_MOUSE, PH_ICON_CLIPBOARD
+    };
     int x = box.x + 17, y = box.y + (spacious ? 27 : 34);
     text(u, "CONNECTION STATUS", box.x, box.y, box.w, 10, true, u->muted);
     const int heights[] = {spacious ? 75 : 62, spacious ? 75 : 62,
@@ -1494,8 +1655,7 @@ static void connection_status(ph_workspace *u, SDL_Rect box, bool spacious)
         if (i)
             line(u, box.x + 1, y, box.w - 2);
         int dy = spacious ? 5 : 0;
-        rounded(u, (SDL_Rect){x, y + 14 + dy, 32, 32}, 8, u->background);
-        ph_icon_draw(u->renderer, icons[i], (SDL_Rect){x + 7, y + 21 + dy, 18, 18}, u->ink);
+        ph_icon_badge(u->renderer, icons[i], (SDL_Rect){x, y + 14 + dy, 32, 32}, 8, ph_workspace_dark(u));
         text(u, names[i], x + 44, y + 12 + dy, box.w - 145, 13, true, u->ink);
         int sw = ph_text_width(states[i], PH_TEXT(11, PH_FONT_REGULAR));
         int right = box.x + box.w - 16;
@@ -1512,7 +1672,7 @@ static void connection_status(ph_workspace *u, SDL_Rect box, bool spacious)
 
 static int sharing_hint(ph_workspace *u, int x, int y, int width)
 {
-    ph_icon_draw(u->renderer, PH_ICON_INFO, (SDL_Rect){x, y, 16, 16}, u->muted);
+    ph_icon_badge(u->renderer, PH_ICON_INFO, (SDL_Rect){x, y, 20, 20}, 5, ph_workspace_dark(u));
     const char *parts[] = {"Screen sharing: ", "select ", "Share screen ",
                            "on your iPhone, then ", "Start Broadcast", "."};
     int fonts[] = {PH_TEXT(12, PH_FONT_MEDIUM), PH_TEXT(12, PH_FONT_REGULAR)};
@@ -1555,10 +1715,92 @@ static void pairing_field(ph_workspace *u, SDL_Rect box, const char *label, cons
         text(u, label, box.x + 12, box.y + 7, box.w - 48, 10, false, u->muted);
         fitted_text(u, value, box.x + 12, box.y + 22, box.w - 48, font, u->ink);
     }
-    copy_button(u, (SDL_Rect){box.x + box.w - 36, box.y + 10, 28, 30}, action, available);
+    copy_button(u, (SDL_Rect){box.x + box.w - 36, box.y + 10, 28, 30},
+                code ? "Copy connection code" : "Copy address", action, available);
 }
 
-static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious)
+static int saved_phone_count(const ph_workspace *u)
+{
+    int count = 0;
+    for (int i = 0; i < u->sessions.count; i++)
+        count += u->sessions.devices[i].companion;
+    return count;
+}
+
+static void pairing_saved_phones(ph_workspace *u, int count)
+{
+    SDL_Rect b = u->rect;
+    int pad = b.w < 450 ? 16 : 32;
+    int width = SDL_min(b.w - 2 * pad, 840);
+    int x = b.x + (b.w - width) / 2;
+    close_button(u, x + width - 28, b.y + pad, UI_PAIRED_HOME);
+    int y = text(u, "Saved iPhones", x, b.y + pad, width - 36, 26, true, u->ink) + 10;
+    int footer = b.y + b.h - pad - 34;
+    int row_height = b.h < 400 ? 44 : 52;
+    int per_page = SDL_max(1, (footer - y - 4) / row_height);
+    bool paged = count > per_page;
+    if (paged)
+        per_page = SDL_max(1, (footer - y - 38) / row_height);
+    int pages = (count + per_page - 1) / per_page;
+    int page = SDL_clamp(u->pairing_device_page, 0, pages - 1);
+    u->pairing_device_page = page;
+    int first = page * per_page;
+    int visible = SDL_min(count - first, per_page);
+    card(u, (SDL_Rect){x, y, width, visible * row_height + 2});
+    int row = y + 1;
+    int phone_index = 0;
+    bool dark = ph_workspace_dark(u);
+    for (int i = 0; i < u->sessions.count; i++) {
+        const ph_session_device *device = &u->sessions.devices[i];
+        if (!device->companion)
+            continue;
+        if (phone_index++ < first)
+            continue;
+        if (phone_index > first + visible)
+            break;
+        if (row > y + 1)
+            line(u, x + 1, row, width - 2);
+        const char *name = device->name[0] ? device->name : "iPhone";
+        bool online = device->connected || device->screen_sharing;
+        const char *status = device->connected ? "Connected"
+                            : device->screen_sharing ? "Screen sharing" : "Disconnected";
+        int middle = row + row_height / 2;
+        int action_x = x + width - 96;
+        ph_icon_badge(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 12, middle - 15, 30, 30}, 8, dark);
+        fitted_label(u, name, x + 52, middle - 17, action_x - x - 60, 13, true, u->ink);
+        status_dot(u, x + 52, middle + 7, online);
+        fitted_label(u, status, x + 63, middle + 1, action_x - x - 70, 11, false,
+                     online ? u->positive : u->muted);
+        const char *action = online ? "Select" : "Connect";
+        fitted_label(u, action, action_x + 6, middle - 9, 62, 12, true, u->accent_line);
+        ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
+                     (SDL_Rect){x + width - 22, middle - 6, 12, 12}, u->accent_line);
+        SDL_Rect box = {x + 1, row, width - 2, row_height};
+        char label[160];
+        snprintf(label, sizeof label, "%s %s, %s", action, name, status);
+        hit(u, box, UI_SELECT_DEVICE, i + 1, label);
+        row += row_height;
+    }
+    if (paged) {
+        char label[24];
+        snprintf(label, sizeof label, "%d of %d", page + 1, pages);
+        int pager = row + 4;
+        if (page > 0)
+            button(u, (SDL_Rect){x, pager, 80, 27}, "Previous",
+                   UI_PAIRING_DEVICE_PAGE, page - 1, false, true);
+        if (page + 1 < pages)
+            button(u, (SDL_Rect){x + width - 80, pager, 80, 27}, "Next",
+                   UI_PAIRING_DEVICE_PAGE, page + 1, false, true);
+        int label_width = ph_text_width(label, PH_TEXT(11, PH_FONT_REGULAR));
+        fitted_label(u, label, x + (width - label_width) / 2, pager + 6, label_width + 2,
+                     11, false, u->muted);
+    }
+    action_button(u, (SDL_Rect){x, footer, 135, 34}, "Pair iPhone", PH_WORKSPACE_ADD_PHONE,
+                  0, false, true, false, PH_ICON_PLUS);
+    home_settings_links(u, x + width, footer, 34, false);
+}
+
+static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious, bool saved)
 {
     int gap = 24, pair_width = (width - gap) * 57 / 100;
     SDL_Rect pair = {x, y, pair_width, spacious ? 352 : 307},
@@ -1566,11 +1808,7 @@ static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious
     card(u, pair);
     int q = SDL_clamp(pair_width - 302, 128, spacious ? 196 : 174);
     int qr_x = x + (spacious ? 26 : 22), qr_y = y + (spacious ? 26 : 24);
-    rounded(u, (SDL_Rect){qr_x, qr_y, q, q}, 9, u->border);
-    rounded(u, (SDL_Rect){qr_x + 1, qr_y + 1, q - 2, q - 2}, 8,
-            (SDL_Color){255, 255, 255, 255});
-    if (u->live.code[0])
-        qr(u, (SDL_Rect){qr_x + 7, qr_y + 7, q - 14, q - 14});
+    qr(u, (SDL_Rect){qr_x, qr_y, q, q});
     text(u, "Scan with the Porthole iPhone app", qr_x, qr_y + q + 12, q, 11, false, u->muted);
     int dx = qr_x + q + (spacious ? 23 : 24);
     int dw = pair.x + pair.w - (spacious ? 26 : 22) - dx;
@@ -1598,9 +1836,7 @@ static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious
         line(u, u->rect.x, footer - 4, u->rect.w);
     action_button(u, (SDL_Rect){x, footer, 158, 34}, "Certificate fingerprint", UI_FINGERPRINT,
                   0, false, true, false, -1);
-    action_button(u, (SDL_Rect){x + width - 110, footer, 110, 34}, "Settings",
-                  PH_WORKSPACE_SETTINGS_OPEN, 0, false, true, !spacious,
-                  spacious ? -1 : PH_ICON_GEAR);
+    home_settings_links(u, x + width, footer, 34, saved);
     u->scroll_limit = SDL_max(0, end + 56 + u->scroll - u->rect.y - u->rect.h);
 }
 
@@ -1615,72 +1851,155 @@ static void paired_features(ph_workspace *u, SDL_Rect box)
                             clipboard_status(u, true)};
     const bool active[] = {u->live.mirroring, u->live.controls && !u->live.paused,
                            clipboard_ready(u)};
-    const ph_control_icon icons[] = {PH_ICON_PHONE, PH_ICON_MOUSE, PH_ICON_CLIPBOARD};
-    bool stacked = box.w < 520;
-    card(u, box);
+    const ph_control_icon icons[] = {PH_ICON_MONITOR, PH_ICON_MOUSE, PH_ICON_CLIPBOARD};
+    bool stacked = box.w < 518;
+    bool dark = ph_workspace_dark(u);
+    line(u, box.x, box.y, box.w);
     for (int i = 0; i < 3; i++) {
         SDL_Rect row = stacked ? (SDL_Rect){box.x, box.y + i * box.h / 3, box.w, box.h / 3}
                                : (SDL_Rect){box.x + i * box.w / 3, box.y,
                                             (i + 1) * box.w / 3 - i * box.w / 3, box.h};
         int right = row.x + row.w - (stacked ? 12 : 15);
         const char *label = names[i];
-        int label_width = ph_text_width(label, PH_TEXT(12, PH_FONT_MEDIUM));
         int state_width = ph_text_width(states[i], PH_TEXT(11, PH_FONT_REGULAR));
-        bool inline_state = stacked || label_width + state_width + 81 < row.w;
-        int left = row.x + (stacked ? 12 : 14);
-        int title_y = row.y + (inline_state ? (row.h - 18) / 2 : 8);
+        bool compact = stacked || row.w < 190;
+        int badge = compact ? 24 : 30;
+        int left = row.x + (compact ? 10 : 14);
+        int label_x = left + badge + (compact ? 6 : 9);
+        int title_y = row.y + (stacked ? (row.h - 18) / 2 : 10);
         if (i) {
             if (stacked)
                 line(u, row.x + 1, row.y, row.w - 2);
             else
                 rect(u, (SDL_Rect){row.x, row.y + 1, 1, row.h - 2}, u->border);
         }
-        ph_icon_draw(u->renderer, icons[i], (SDL_Rect){left, title_y - 1, 17, 17}, u->muted);
-        int state_x = inline_state ? right - 17 - state_width : left + 23;
-        int label_right = inline_state ? state_x - 16 : right - 12;
-        fitted_label(u, label, left + 23, title_y, label_right - left - 23, 12, true, u->ink);
-        int state_y = inline_state ? title_y + 1 : row.y + 30;
+        ph_icon_badge(u->renderer, icons[i],
+                      (SDL_Rect){left, row.y + (row.h - badge) / 2, badge, badge}, 7, dark);
+        int state_x = stacked ? right - 17 - state_width : label_x + 9;
+        int label_right = stacked ? state_x - 16 : right - 12;
+        fitted_label(u, label, label_x, title_y, label_right - label_x, 12, true, u->ink);
+        int state_y = stacked ? title_y + 1 : row.y + 31;
         status_dot(u, state_x - 9, state_y + 5, active[i]);
         fitted_label(u, states[i], state_x, state_y, right - state_x - 12, 11, false,
                      active[i] ? u->positive : u->muted);
         ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
-                     (SDL_Rect){right - 8, row.y + (row.h - 11) / 2, 11, 11}, u->muted);
+                     (SDL_Rect){right - 8, row.y + (row.h - 11) / 2, 11, 11}, u->accent_line);
         hit(u, row,
             i == 2 ? PH_WORKSPACE_CLIPBOARD_OPEN : UI_SECTION + (i == 0 ? 1 : 2), 0, names[i]);
     }
 }
 
-static void drop_zone(ph_workspace *u, SDL_Rect box)
+static void device_header(ph_workspace *u, SDL_Rect box, int face_h, int features_h)
 {
-    SDL_Color edge = ph_workspace_dark(u) ? (SDL_Color){87, 101, 120, 255}
-                                          : (SDL_Color){181, 193, 210, 255};
-    rounded(u, box, 10, edge);
-    rounded(u, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2}, 9, u->background);
-    /* Paint over short intervals on the straight sides, keeping the rounded corners smooth. */
-    float sx, sy;
-    SDL_RenderGetScale(u->renderer, &sx, &sy);
-    color(u->renderer, u->background);
-    for (int vertical = 0; vertical < 2; vertical++) {
-        int length = vertical ? box.h : box.w;
-        SDL_FRect gaps[48];
-        int n = 0;
-        for (int p = 14; p + 4 <= length - 11; p += 9) {
-            for (int side = 0; side < 2; side++) {
-                int x = box.x + (vertical ? side * (box.w - 1) : p);
-                int y = box.y + (vertical ? p : side * (box.h - 1));
-                int px = (int)lroundf(x * sx), py = (int)lroundf(y * sy);
-                int pw = (int)lroundf((x + (vertical ? 1 : 4)) * sx) - px;
-                int ph = (int)lroundf((y + (vertical ? 4 : 1)) * sy) - py;
-                gaps[n++] = ph_ui_pixel_rect(px, py, pw, ph, sx, sy);
-            }
-            if (n == (int)SDL_arraysize(gaps)) {
-                SDL_RenderFillRectsF(u->renderer, gaps, n);
-                n = 0;
-            }
-        }
-        if (n)
-            SDL_RenderFillRectsF(u->renderer, gaps, n);
+    bool compact = box.w < 520;
+    bool online = u->live.connected;
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
+    card(u, box);
+    SDL_Rect face = {box.x + 1, box.y + 1, box.w - 2, face_h};
+    rounded(u, (SDL_Rect){face.x, face.y, face.w, face.h + 9}, 11, colors->raised);
+    rect(u, (SDL_Rect){face.x, face.y + face.h, face.w, 9}, u->surface);
+
+    int art_size = compact ? 68 : SDL_min(100, face_h - 24);
+    int art_x = face.x + (compact ? 13 : 24);
+    int art_y = compact ? face.y + 7 : face.y + (face.h - art_size) / 2;
+    rounded(u, (SDL_Rect){art_x, art_y, art_size, art_size}, art_size / 2, colors->badge_border);
+    rounded(u, (SDL_Rect){art_x + 1, art_y + 1, art_size - 2, art_size - 2}, art_size / 2 - 1,
+            colors->badge);
+    int phone_w = compact ? 34 : art_size / 2, phone_h = art_size - (compact ? 9 : 16);
+    SDL_Rect phone = {art_x + (art_size - phone_w) / 2, art_y + (art_size - phone_h) / 2, phone_w, phone_h};
+    rounded(u, phone, 10, u->accent_line);
+    rounded(u, (SDL_Rect){phone.x + 2, phone.y + 2, phone.w - 4, phone.h - 4}, 8, u->background);
+    int center = phone.x + phone.w / 2;
+    rounded(u, (SDL_Rect){center - 5, phone.y + 6, 10, 3}, 2, u->muted);
+    rounded(u, (SDL_Rect){center - 7, phone.y + phone.h - 7, 14, 2}, 1, u->muted);
+    ph_icon_draw(u->renderer, online ? PH_ICON_CONNECTION_WIFI : PH_ICON_PHONE,
+                 (SDL_Rect){center - 9, phone.y + (phone.h - 18) / 2, 18, 18},
+                 u->accent_line);
+
+    int x = art_x + art_size + (compact ? 13 : 24);
+    int y = compact ? face.y + 11 : face.y + (face.h - 62) / 2;
+    int right = face.x + face.w - 15;
+    SDL_Rect send = {compact ? face.x + 13 : right - 118,
+                     compact ? face.y + face.h - 39 : face.y + (face.h - 44) / 2,
+                     118, 34};
+    int width = (compact ? right : send.x - 14) - x;
+    fitted_text(u, phone_name(u), x, y, width, PH_TEXT(compact ? 27 : 36, PH_FONT_SEMIBOLD), u->ink);
+    int status_y = y + (compact ? 37 : 46);
+    const char *status = online ? "Connected via Wi-Fi"
+        : u->live.waiting_for_phone ? "Waiting for iPhone" : "Disconnected";
+    status_dot(u, x, status_y + 6, online);
+    fitted_label(u, status, x + 12, status_y, width - 12, 12, false, online ? u->positive : u->muted);
+    action_button(u, send, "Send files", PH_WORKSPACE_SEND_FILES, 0, true, true, true, PH_ICON_PAPER_PLANE);
+    int hint_x = compact ? send.x + send.w + 9 : send.x;
+    int hint_y = compact ? send.y + 10 : send.y + send.h + 5;
+    fitted_label(u, online ? "Or drop files here" : "Queues for iPhone",
+                 hint_x, hint_y, right - hint_x, 11, false, u->muted);
+    paired_features(u, (SDL_Rect){face.x, face.y + face.h, face.w, features_h});
+}
+
+static void paired_home(ph_workspace *u, bool saved)
+{
+    SDL_Rect b = u->rect;
+    int pad = b.w < 540 ? 13 : b.h < 540 ? 18 : 26;
+    int width = SDL_min(b.w - 2 * pad, 1200);
+    int x = b.x + (b.w - width) / 2;
+    bool compact = width < 520;
+    char history_name[32], open_folder[160] = "Open folder";
+    const char *folder = u->live.folder[0] ? u->live.folder : "Downloads";
+    if (!compact && strcmp(folder, "Folder unavailable"))
+        snprintf(open_folder, sizeof open_folder, "Open %s", folder);
+    const char *history_label = history_button_label(u, history_name);
+    int history_w = button_width(history_label, UI_HISTORY);
+    int folder_w = SDL_min(button_width(open_folder, PH_WORKSPACE_REVEAL), 176);
+    int change_w = compact ? 0 : button_width("Change folder", PH_WORKSPACE_FOLDER);
+    bool split = history_w + folder_w + change_w + home_settings_width(saved) + 4 > width;
+    int extra_footer = split ? 32 : 0;
+    int face_h = compact ? 115 : b.h < 510 ? 114 : 148;
+    int features_h = compact ? 93 : 58;
+    int minimum = pad + face_h + features_h + 15 + 44 + 69 + 36 + pad + extra_footer;
+    if (!u->live.connected)
+        minimum += 34;
+    if (u->live.active_file[0])
+        minimum += 38;
+    if (u->live.incoming_file[0])
+        minimum += 62;
+    else if (u->live.receiving_total)
+        minimum += 30;
+    bool page_scroll = b.h < minimum;
+    int offset = page_scroll ? u->scroll : 0;
+    int y = b.y + pad - offset;
+    int tools = b.y + b.h - pad - 31 - extra_footer;
+    int content_end = tools + SDL_max(0, minimum - b.h) - offset;
+    SDL_Rect clip = {b.x, b.y, b.w, SDL_max(0, tools - b.y - 2)};
+    SDL_RenderSetClipRect(u->renderer, &clip);
+    device_header(u, (SDL_Rect){x, y, width, face_h + features_h + 2}, face_h, features_h);
+    y += face_h + features_h + 16;
+    if (!u->live.connected) {
+        char hint[160];
+        snprintf(hint, sizeof hint, "Open Porthole on your iPhone and select %.95s to reconnect.", pc_name(u));
+        y = text(u, hint, x, y, width, 12, false, u->muted) + 9;
     }
+    y = transfer_progress(u, x, y, width);
+    if (content_end > y + 46) {
+        if (page_scroll)
+            u->scroll = 0;
+        draw_file_rows(u, (SDL_Rect){x, y, width, content_end - y - 4}, false);
+        if (page_scroll)
+            u->scroll = offset;
+    }
+    SDL_RenderSetClipRect(u->renderer, &b);
+
+    action_button(u, (SDL_Rect){x, tools, history_w, 30}, history_label,
+                  UI_HISTORY, 0, false, true, false, PH_ICON_HISTORY);
+    action_button(u, (SDL_Rect){x + history_w + 1, tools, folder_w, 30}, open_folder,
+                  PH_WORKSPACE_REVEAL, 0, false, true, false, PH_ICON_FOLDER);
+    if (!compact)
+        action_button(u, (SDL_Rect){x + history_w + folder_w + 2, tools, change_w, 30},
+                      "Change folder", PH_WORKSPACE_FOLDER, 0, false, true, false,
+                      button_icon(PH_WORKSPACE_FOLDER));
+    home_settings_links(u, x + width, tools + extra_footer, 30, saved);
+    if (page_scroll)
+        u->scroll_limit = minimum - b.h;
 }
 
 static const char *pairing_recovery(const ph_workspace *u)
@@ -1702,10 +2021,20 @@ static const char *pairing_recovery(const ph_workspace *u)
 
 static void home(ph_workspace *u)
 {
+    int saved = saved_phone_count(u);
+    if (saved && u->saved_iphones_open) {
+        pairing_saved_phones(u, saved);
+        return;
+    }
+    if (u->live.paired) {
+        paired_home(u, saved > 0);
+        return;
+    }
     SDL_Rect b = u->rect;
     int pad = b.w < 400 ? 16 : b.w < 600 ? 20 : 44;
-    int x = b.x + pad, width = b.w - 2 * pad, y = b.y + (b.h < 500 && u->live.paired ? 17 : 30);
+    int x = b.x + pad, width = b.w - 2 * pad, y = b.y + 30;
     if (!u->live.paired && !u->live.address[0] && u->live.share_checked) {
+        y -= u->scroll;
         y = text(u, "Connect your iPhone", x, y, width, 30, true, u->ink) + 18;
         int paragraph = SDL_min(width - 32, 525);
         const char *recovery = pairing_recovery(u);
@@ -1717,6 +2046,9 @@ static void home(ph_workspace *u)
                0, true, true);
         button(u, (SDL_Rect){x + 116, y, 86, 34}, "Devices", UI_SECTION + PH_SETTINGS_DEVICES,
                0, false, true);
+        int footer = SDL_max(y + 46, b.y + b.h - 41 - u->scroll);
+        home_settings_links(u, x + width, footer, 34, saved > 0);
+        u->scroll_limit = SDL_max(0, y + 87 + u->scroll - b.y - b.h);
         return;
     }
     if (!u->live.paired) {
@@ -1741,7 +2073,7 @@ static void home(ph_workspace *u)
         y = text(u, instructions, x, y, width, spacious ? 15 : 14, false, u->muted)
             + (spacious ? 34 : 26);
         if (wide) {
-            wide_pairing(u, x, y, width, spacious);
+            wide_pairing(u, x, y, width, spacious, saved > 0);
             return;
         }
         if (width < 350) {
@@ -1757,18 +2089,18 @@ static void home(ph_workspace *u)
             text(u, "Address", x + 14, y + 117, 75, 11, false, u->muted);
             fitted_label(u, u->live.address[0] ? u->live.address : "Starting…", x + 85, y + 115,
                          width - 132, 12, true, u->ink);
-            copy_button(u, (SDL_Rect){x + width - 40, y + 109, 30, 28}, PH_WORKSPACE_COPY_ADDRESS,
+            copy_button(u, (SDL_Rect){x + width - 40, y + 109, 30, 28}, "Copy address", PH_WORKSPACE_COPY_ADDRESS,
                         u->live.address[0] != 0);
             text(u, "Code", x + 14, y + 156, 75, 11, false, u->muted);
             text(u, u->live.code, x + 85, y + 152, width - 132, 15, true, u->ink);
-            copy_button(u, (SDL_Rect){x + width - 40, y + 146, 30, 28}, PH_WORKSPACE_COPY_CODE,
+            copy_button(u, (SDL_Rect){x + width - 40, y + 146, 30, 28}, "Copy connection code", PH_WORKSPACE_COPY_CODE,
                         u->live.code[0] != 0);
             y += 204;
             button(u, (SDL_Rect){x, y, width, 27}, "Certificate fingerprint", UI_FINGERPRINT, 0,
                    false, true);
             y += 38;
-            pairing_actions(u, x, y, width);
-            int end = sharing_hint(u, x, y + 51, width);
+            int hint_y = pairing_actions(u, x, y, width, saved > 0);
+            int end = sharing_hint(u, x, hint_y, width);
             u->scroll_limit = SDL_max(0, end + 16 + u->scroll - b.y - b.h);
             return;
         }
@@ -1783,11 +2115,11 @@ static void home(ph_workspace *u)
         text(u, "Address", dx, y + 84, width - q - 64, 11, false, u->muted);
         text(u, u->live.address[0] ? u->live.address : "Starting…", dx, y + 104, width - q - 94, 14,
              true, u->ink);
-        copy_button(u, (SDL_Rect){x + width - 48, y + 97, 30, 28}, PH_WORKSPACE_COPY_ADDRESS,
+        copy_button(u, (SDL_Rect){x + width - 48, y + 97, 30, 28}, "Copy address", PH_WORKSPACE_COPY_ADDRESS,
                     u->live.address[0] != 0);
         text(u, "Connection code", dx, y + 142, width - q - 64, 11, false, u->muted);
         text(u, u->live.code, dx, y + 162, width - q - 94, 17, true, u->ink);
-        copy_button(u, (SDL_Rect){x + width - 48, y + 155, 30, 28}, PH_WORKSPACE_COPY_CODE,
+        copy_button(u, (SDL_Rect){x + width - 48, y + 155, 30, 28}, "Copy connection code", PH_WORKSPACE_COPY_CODE,
                     u->live.code[0] != 0);
         button(u, (SDL_Rect){dx, y + 202, 100, 32}, "New code", PH_WORKSPACE_NEW_CODE, 0, false,
                u->live.code[0] != 0);
@@ -1795,101 +2127,13 @@ static void home(ph_workspace *u)
         button(u, (SDL_Rect){x, y, 170, 28}, "Certificate fingerprint", UI_FINGERPRINT, 0, false,
                true);
         y += 42;
-        pairing_actions(u, x, y, width);
-        int end = sharing_hint(u, x, y + 51, width);
+        int hint_y = pairing_actions(u, x, y, width, saved > 0);
+        int end = sharing_hint(u, x, hint_y, width);
         u->scroll_limit = SDL_max(0, end + 16 + u->scroll - b.y - b.h);
         return;
     }
-    width = SDL_min(width, 1200);
-    x = b.x + (b.w - width) / 2;
-    bool compact = width < 520;
-    const int settings_width = 110;
-    bool stacked_header = width < 350;
-    int head_height = stacked_header ? 106 : 78;
-    int feature_height = compact ? 117 : 52;
-    int transfer_room = b.y + b.h - y - head_height - feature_height - 18;
-    bool compact_transfers = compact || transfer_room < 335;
-    bool scroll_home = compact_transfers && transfer_room < (u->live.connected ? 195 : 235);
-    if (scroll_home)
-        y -= u->scroll;
-    card(u, (SDL_Rect){x, y, 48, 58});
-    ph_icon_draw(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 8, y + 13, 32, 32}, u->ink);
-    fitted_label(u, u->live.phone[0] ? u->live.phone : "iPhone", x + 66, y,
-                 width - 76 - (stacked_header ? 0 : settings_width), 28, true, u->ink);
-    status_dot(u, x + 66, y + 44, u->live.connected);
-    const char *status = u->live.connected ? "Connected"
-                         : u->live.waiting_for_phone ? "Waiting for iPhone" : "Disconnected";
-    text(u, status, x + 80, y + 38, 132, 12, false,
-         u->live.connected ? u->positive : u->muted);
-    if (u->live.connected)
-        text(u, "Wi-Fi", x + 154, y + 38, 55, 12, false, u->muted);
-    SDL_Rect settings = {stacked_header ? x : x + width - settings_width,
-                         y + (stacked_header ? 62 : 10), settings_width, 34};
-    action_button(u, settings, "Settings",
-                  PH_WORKSPACE_SETTINGS_OPEN, 0, false, true, true, PH_ICON_GEAR);
-    y += head_height;
-    paired_features(u, (SDL_Rect){x, y, width, feature_height});
-    y += feature_height + 18;
-    if (compact_transfers) {
-        SDL_Rect region = u->rect;
-        u->rect = (SDL_Rect){x, y, width, SDL_max(110, b.y + b.h - y)};
-        int end = files_panel(u, !scroll_home);
-        u->rect = region;
-        if (scroll_home)
-            u->scroll_limit = SDL_max(0, end + u->scroll - b.y - b.h);
-        return;
-    }
-    int available = b.y + b.h - y - 22;
-    int rows = history_row_count(u, SDL_max(1, available / 66), 0);
-    int needed = 58 + 113 + 44 + SDL_max(rows, 1) * 66 + 55;
-    if (u->live.active_file[0])
-        needed += 38;
-    if (u->live.incoming_file[0])
-        needed += 60;
-    else if (u->live.receiving_total)
-        needed += 30;
-    SDL_Rect files = {x, y, width, SDL_min(needed, available)};
-    card(u, files);
-    text(u, "File transfers", x + 20, y + 18, width - 290, 18, true, u->ink);
-    char history_name[32];
-    const char *folder = u->live.folder[0] ? u->live.folder : "Downloads";
-    char open_folder[160] = "Open folder";
-    if (strcmp(folder, "Folder unavailable"))
-        snprintf(open_folder, sizeof open_folder, "Open %s", folder);
-    int folder_width = SDL_clamp(ph_text_width(open_folder, PH_TEXT(12, PH_FONT_MEDIUM)) + 32,
-                                 115, 175);
-    action_button(u, (SDL_Rect){x + width - folder_width - 123, y + 12, 96, 32},
-                  history_button_label(u, history_name), UI_HISTORY, 0, false, true, false, -1);
-    action_button(u, (SDL_Rect){x + width - folder_width - 15, y + 12, folder_width, 32},
-                  open_folder, PH_WORKSPACE_REVEAL, 0, false, true, false, PH_ICON_FOLDER);
-    y += 58;
-    int drop_height = b.y + b.h - y >= 285 ? 94 : 74;
-    drop_zone(u, (SDL_Rect){x + 19, y, width - 38, drop_height});
-    ph_icon_draw(u->renderer, PH_ICON_SEND,
-                 (SDL_Rect){x + 39, y + (drop_height - 34) / 2, 34, 34}, u->ink);
-    text(u, "Send to iPhone", x + 90, y + drop_height / 2 - 22, width - 244,
-         15, true, u->ink);
-    const char *send_hint = u->live.connected ? "Drop files here or browse for files."
-                                            : "Files will send when you open Porthole on your iPhone.";
-    text(u, send_hint, x + 90, y + drop_height / 2 + 2,
-         width - 244, 11, false, u->muted);
-    button(u, (SDL_Rect){x + width - 133, y + (drop_height - 36) / 2, 96, 36}, "Send files",
-           PH_WORKSPACE_SEND_FILES, 0, true, true);
-    y += drop_height + 19;
-    y = transfer_progress(u, x + 22, y, width - 44);
-    if (files.y + files.h - y >= 89)
-        draw_file_rows(u, (SDL_Rect){x + 20, y, width - 40, files.y + files.h - y - 45}, false);
-    line(u, x + 1, files.y + files.h - 40, width - 2);
-    char save[160];
-    if (!strcmp(u->live.folder, "Folder unavailable"))
-        snprintf(save, sizeof save, "Receive folder unavailable");
-    else
-        snprintf(save, sizeof save, "Receive folder · %s",
-                 u->live.folder[0] ? u->live.folder : "Downloads");
-    text(u, save, x + 20, files.y + files.h - 27, width - 160, 10, false, u->muted);
-    action_button(u, (SDL_Rect){x + width - 126, files.y + files.h - 34, 106, 28},
-                  "Change folder", PH_WORKSPACE_FOLDER, 0, false, true, false, -1);
 }
+
 typedef enum { SETTING_VALUE, SETTING_TOGGLE, SETTING_BUTTON, SETTING_SEGMENTS, SETTING_VOLUME } setting_kind;
 typedef struct {
     const char *title, *detail, *value, *alternate, *third;
@@ -1941,6 +2185,7 @@ static int segments_width(const setting_row *row)
 
 static void segments(ph_workspace *u, const setting_row *row, int x, int y)
 {
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
     rounded(u, (SDL_Rect){x, y, segments_width(row), 35}, 7, u->background);
     x += 3;
     const char *names[] = {row->value, row->alternate, row->third};
@@ -1951,9 +2196,9 @@ static void segments(ph_workspace *u, const setting_row *row, int x, int y)
         int width = 24 + ph_text_width(names[i], PH_TEXT(11, PH_FONT_REGULAR));
         SDL_Rect b = {x, y + 3, width, 29};
         if (selected)
-            rounded(u, b, 5, u->surface);
+            rounded(u, b, 5, colors->badge);
         ph_text_draw(u->renderer, names[i], x + 12, y + 9, width - 12, font,
-                     selected ? u->ink : u->muted);
+                     selected ? u->accent_line : u->muted);
         if (!selected)
             hit(u, b, row->action, (uint64_t)i, names[i]);
         x += width;
@@ -1968,8 +2213,8 @@ static int row_control_width(const setting_row *row)
         return segments_width(row);
     if (row->kind == SETTING_VOLUME)
         return 116;
-    return SDL_min(210, ph_text_width(row->value, PH_TEXT(12, PH_FONT_MEDIUM)) +
-                         (row->kind == SETTING_BUTTON ? 30 : 0));
+    return SDL_min(210, row->kind == SETTING_BUTTON ? button_width(row->value, row->action)
+                                 : ph_text_width(row->value, PH_TEXT(12, PH_FONT_MEDIUM)));
 }
 
 static int setting_row_body(ph_workspace *u, SDL_Rect box, const setting_row *row, bool draw)
@@ -2003,13 +2248,15 @@ static int setting_row_body(ph_workspace *u, SDL_Rect box, const setting_row *ro
     case SETTING_SEGMENTS:
         segments(u, row, control_x, center - 17);
         break;
-    case SETTING_VOLUME:
-        button(u, (SDL_Rect){control_x, center - 15, 30, 30}, "−", PH_WORKSPACE_VOLUME_DOWN, 0,
-               false, u->live.volume > 0);
+    case SETTING_VOLUME: {
+        SDL_Rect down = {control_x, center - 15, 30, 30}, up = {control_x + 86, center - 15, 30, 30};
+        button(u, down, "−", PH_WORKSPACE_VOLUME_DOWN, 0, false, u->live.volume > 0);
+        tooltip(u, down, "Decrease output volume");
         fitted_label(u, row->value, control_x + 39, center - 9, 43, 12, true, u->muted);
-        button(u, (SDL_Rect){control_x + 86, center - 15, 30, 30}, "+", PH_WORKSPACE_VOLUME_UP, 0,
-               false, u->live.volume < 100);
+        button(u, up, "+", PH_WORKSPACE_VOLUME_UP, 0, false, u->live.volume < 100);
+        tooltip(u, up, "Increase output volume");
         break;
+    }
     }
     return height;
 }
@@ -2058,30 +2305,29 @@ static void theme_split(ph_workspace *u, SDL_Rect b, float top, float bottom, SD
 
 static void theme_thumbnail(ph_workspace *u, SDL_Rect b, int theme)
 {
-    SDL_Color light_panel = {255, 255, 255, 255}, dark_panel = {36, 42, 50, 255};
-    SDL_Color light_edge = {217, 222, 230, 255}, dark_edge = {65, 73, 86, 255};
-    SDL_Color edge = theme == 1 ? dark_edge : light_edge;
-    SDL_Color panel = theme == 1 ? dark_panel : light_panel;
-    SDL_Color dark_canvas = {21, 24, 28, 255};
+    const ph_theme_colors *colors = ph_theme(theme == 1);
+    SDL_Color edge = colors->border, panel = colors->surface;
     rounded(u, b, 5, edge);
     rounded(u, (SDL_Rect){b.x + 1, b.y + 1, b.w - 2, b.h - 2}, 4,
-            theme == 1 ? dark_canvas : (SDL_Color){240, 242, 245, 255});
+            colors->background);
     if (theme == 2)
-        theme_split(u, (SDL_Rect){b.x + 1, b.y + 4, b.w - 3, b.h - 8}, .62f, .4f, dark_canvas);
+        theme_split(u, (SDL_Rect){b.x + 1, b.y + 4, b.w - 3, b.h - 8},
+                    .62f, .4f, ph_dark_theme.background);
     rounded(u, (SDL_Rect){b.x + 1, b.y + 1, b.w - 2, 13}, 4, panel);
     if (theme == 2)
-        theme_split(u, (SDL_Rect){b.x + 1, b.y + 2, b.w - 3, 11}, .62f, .57f, dark_panel);
-    rounded(u, (SDL_Rect){b.x + 8, b.y + 5, 4, 4}, 2, (SDL_Color){50, 145, 93, 255});
+        theme_split(u, (SDL_Rect){b.x + 1, b.y + 2, b.w - 3, 11},
+                    .62f, .57f, ph_dark_theme.surface);
+    rounded(u, (SDL_Rect){b.x + 8, b.y + 5, 4, 4}, 2, colors->positive);
     rect(u, (SDL_Rect){b.x + 1, b.y + 13, b.w - 2, 1}, edge);
     rect(u, (SDL_Rect){b.x + 1, b.y + 14, b.w / 4, b.h - 17}, panel);
     rect(u, (SDL_Rect){b.x + b.w / 4, b.y + 14, 1, b.h - 16}, edge);
     SDL_Rect example = {b.x + b.w / 3, b.y + 25, b.w * 58 / 100,
                         SDL_max(15, b.h - 38)};
-    rounded(u, example, 3, theme == 2 ? (SDL_Color){119, 130, 146, 255} : edge);
+    rounded(u, example, 3, theme == 2 ? (SDL_Color){117, 117, 123, 255} : edge);
     rounded(u, (SDL_Rect){example.x + 1, example.y + 1, example.w - 2, example.h - 2}, 2, panel);
     if (theme == 2)
         theme_split(u, (SDL_Rect){example.x + 1, example.y + 1, example.w - 2, example.h - 2},
-                    .43f, .26f, dark_panel);
+                    .43f, .26f, ph_dark_theme.surface);
 }
 
 static int appearance_settings(ph_workspace *u, int x, int y, int width, bool inline_settings)
@@ -2107,13 +2353,13 @@ static int appearance_settings(ph_workspace *u, int x, int y, int width, bool in
         SDL_Rect tile = {x + padding + i * (column + gap), tile_y, column, tile_h};
         bool selected = u->theme == i;
         int edge = selected ? 2 : 1;
-        rounded(u, tile, 9, selected ? u->ink : u->border);
+        rounded(u, tile, 9, selected ? u->accent_line : u->border);
         rounded(u, (SDL_Rect){tile.x + edge, tile.y + edge, tile.w - 2 * edge, tile.h - 2 * edge},
                 9 - edge, u->surface);
         theme_thumbnail(u, (SDL_Rect){tile.x + 10, tile.y + 10, tile.w - 20, thumb_h}, i);
         text(u, themes[i], tile.x + 12, tile.y + thumb_h + 21, tile.w - 32, 12, true, u->ink);
         SDL_Rect radio = {tile.x + tile.w - 24, tile.y + thumb_h + 22, 13, 13};
-        rounded(u, radio, 7, selected ? u->ink : u->border);
+        rounded(u, radio, 7, selected ? u->accent_line : u->border);
         int dot = selected ? 4 : 1;
         rounded(u, (SDL_Rect){radio.x + dot, radio.y + dot, radio.w - 2 * dot, radio.h - 2 * dot},
                 7 - dot, u->surface);
@@ -2166,9 +2412,17 @@ static int guide_contents(ph_workspace *u, const help_guide *guide, size_t index
     return y - box.y;
 }
 
+static int help_no_results(ph_workspace *u, int x, int y, int width, const char *message)
+{
+    ph_icon_badge(u->renderer, PH_ICON_SEARCH, (SDL_Rect){x, y + 8, 28, 28}, 7, ph_workspace_dark(u));
+    int end = text(u, message, x + 38, y + 12, width - 38, 12, false, u->muted);
+    return SDL_max(end + 8, y + 44);
+}
+
 static int draw_guides(ph_workspace *u, int x, int y, int width)
 {
     bool any = false;
+    bool dark = ph_workspace_dark(u);
     for (size_t i = 0; i < SDL_arraysize(help_guides); i++) {
         const help_guide *g = &help_guides[i];
         if (!guide_matches(g, u->search))
@@ -2179,8 +2433,7 @@ static int draw_guides(ph_workspace *u, int x, int y, int width)
         if (open)
             box.h = guide_contents(u, g, i, box, false);
         card(u, box);
-        rounded(u, (SDL_Rect){x + 16, y + 20, 32, 32}, 7, u->background);
-        ph_icon_draw(u->renderer, g->icon, (SDL_Rect){x + 23, y + 27, 18, 18}, u->muted);
+        ph_icon_badge(u->renderer, g->icon, (SDL_Rect){x + 16, y + 20, 32, 32}, 8, dark);
         fitted_label(u, g->title, x + 61, y + 17, width - 98, 13, true, u->ink);
         fitted_label(u, g->summary, x + 61, y + 40, width - 98, 11, false, u->muted);
         text(u, open ? "−" : "+", x + width - 26, y + 23, 17, 17, false, u->muted);
@@ -2191,8 +2444,7 @@ static int draw_guides(ph_workspace *u, int x, int y, int width)
         y += box.h + 10;
     }
     if (!any)
-        y = text(u, "No matching guides. Try a different search.", x, y + 16, width, 12, false,
-                 u->muted) + 16;
+        y = help_no_results(u, x, y, width, "No matching guides. Try a different search.");
     return y;
 }
 
@@ -2245,31 +2497,35 @@ static int draw_shortcuts(ph_workspace *u, int x, int y, int width)
         y += 23;
     }
     if (!any)
-        y = text(u, "No matching shortcuts. Try a different search.", x, y + 16, width, 12,
-                 false, u->muted) + 16;
+        y = help_no_results(u, x, y, width, "No matching shortcuts. Try a different search.");
     return y;
 }
 
 static int help_settings(ph_workspace *u, int x, int y, int width)
 {
     entry_box(u, (SDL_Rect){x, y, width, 39}, u->search, "Search help and shortcuts", UI_SEARCH);
-    y += 54;
+    y += 47;
     const char *tabs[] = {"Guides", "Keyboard shortcuts"};
+    const ph_control_icon icons[] = {PH_ICON_BOOK, PH_ICON_KEYBOARD};
     int tab_x = x;
     line(u, x, y + 41, width);
     for (int i = 0; i < 2; i++) {
         bool active = (int)u->shortcuts == i;
         int font = PH_TEXT(12, active ? PH_FONT_MEDIUM : PH_FONT_REGULAR);
         int w = ph_text_width(tabs[i], font);
-        ph_text_draw(u->renderer, tabs[i], tab_x, y + 12, w + 2, font,
-                     active ? u->ink : u->muted);
+        SDL_Color tone = active ? u->ink : u->muted;
+        ph_icon_draw(u->renderer, icons[i], (SDL_Rect){tab_x, y + 12, 15, 15}, u->accent_line);
+        ph_text_draw(u->renderer, tabs[i], tab_x + 21, y + 12, w + 2, font, tone);
         if (active)
-            rect(u, (SDL_Rect){tab_x, y + 40, w, 2}, u->ink);
-        hit(u, (SDL_Rect){tab_x, y, w + 5, 42}, i ? UI_SHORTCUTS : UI_GUIDES, 0, tabs[i]);
-        tab_x += w + 23;
+            rect(u, (SDL_Rect){tab_x, y + 40, w + 21, 2}, u->accent_line);
+        hit(u, (SDL_Rect){tab_x, y, w + 26, 42}, i ? UI_SHORTCUTS : UI_GUIDES, 0, tabs[i]);
+        tab_x += w + 36;
     }
-    y += 62;
-    return u->shortcuts ? draw_shortcuts(u, x, y, width) : draw_guides(u, x, y, width);
+    y += 54;
+    y = u->shortcuts ? draw_shortcuts(u, x, y, width) : draw_guides(u, x, y, width);
+    action_button(u, (SDL_Rect){x, y + 3, 165, 33}, "Open Bluetooth setup", PH_WORKSPACE_SETUP,
+                  0, true, true, true, PH_ICON_BLUETOOTH);
+    return y + 42;
 }
 bool ph_workspace_set_sessions(ph_workspace *u, const ph_session_state *state)
 {
@@ -2304,52 +2560,60 @@ static int device_row(ph_workspace *u, int x, int y, int width, int index)
 {
     const ph_session_device *d = index ? &u->sessions.devices[index - 1] : NULL;
     bool companion = !d || d->companion;
-    const char *name = d ? d->name : u->live.phone;
+    const char *name = d && d->name[0] ? d->name
+                       : !d || (companion && d->active) ? phone_name(u)
+                                                       : "iPhone";
     bool connected = d ? d->connected : u->live.connected;
     bool sharing = d && d->screen_sharing;
-    int h = width < 420 ? 148 : 126;
+    const char *selection = !d ? NULL : d->active ? "Selected"
+                          : companion ? "Select iPhone"
+                          : d->usb && !connected ? "Reconnect" : "Switch view";
+    bool usb = d && d->usb;
+    struct {
+        const char *label;
+        int action;
+        bool enabled;
+        SDL_Rect box;
+    } actions[] = {
+        {d && (companion || usb || connected) ? selection : NULL, UI_SELECT_DEVICE, d && !d->active, {0}},
+        {usb ? NULL : "Rename", UI_RENAME, true, {0}},
+        {connected || (!usb && sharing) ? "Disconnect" : NULL, UI_DISCONNECT, true, {0}},
+        {usb ? NULL : "Forget", UI_FORGET, true, {0}},
+    };
+    int left = x + 12, right = x + width - 12;
+    int dx = left, dy = y + 83;
+    for (size_t i = 0; i < SDL_arraysize(actions); i++) {
+        if (!actions[i].label)
+            continue;
+        int w = SDL_min(right - left, button_width(actions[i].label, actions[i].action));
+        if (dx != left && dx + w > right) {
+            dx = left;
+            dy += 32;
+        }
+        actions[i].box = (SDL_Rect){dx, dy, w, 28};
+        dx += w + 6;
+    }
+    int h = dy - y + 43;
     card(u, (SDL_Rect){x, y, width, h});
-    text(u, *name ? name : "iPhone", x + 14, y + 10, width - 28, 15, true, u->ink);
+    ph_control_icon icon = companion ? PH_ICON_PHONE : usb ? PH_ICON_USB : PH_ICON_AIRPLAY;
+    ph_icon_badge(u->renderer, icon, (SDL_Rect){x + 14, y + 13, 36, 36}, 18, ph_workspace_dark(u));
+    int label_x = x + 62, label_width = width - 76;
+    fitted_label(u, name, label_x, y + 10, label_width, 15, true, u->ink);
     text(u,
          sharing && !connected ? "iPhone app inactive"
          : companion ? "Files and clipboard"
          : d->usb  ? "USB · Screen only"
                    : "AirPlay · Screen only",
-         x + 14, y + 35, width - 28, 12, false, u->muted);
+         label_x, y + 35, label_width, 12, false, u->muted);
     const char *status = connected ? "Connected" : sharing ? "Screen sharing"
                        : companion && d && !d->active ? "Saved"
                        : companion && u->live.waiting_for_phone ? "Waiting for iPhone"
                                                                : "Disconnected";
-    text(u, status, x + 14, y + 56, width - 28, 11, false,
+    text(u, status, label_x, y + 56, label_width, 11, false,
          connected || sharing ? u->positive : u->muted);
-    int dx = x + 12, dy = y + 83;
-    if (d && (companion || d->usb || connected)) {
-        const char *action = d->active ? "Selected" : companion ? "Select iPhone"
-                            : d->usb && !connected            ? "Reconnect"
-                                                             : "Switch view";
-        button(u, (SDL_Rect){dx, dy, 92, 28}, action, UI_SELECT_DEVICE, index, false, !d->active);
-        dx += 98;
-    }
-    if (d && d->usb) {
-        if (connected)
-            button(u, (SDL_Rect){dx, dy, 90, 28}, "Disconnect", UI_DISCONNECT, index, false, true);
-    } else {
-        button(u, (SDL_Rect){dx, dy, 66, 28}, "Rename", UI_RENAME, index, false, true);
-        dx += 72;
-        if (connected || sharing) {
-            if (dx + 94 > x + width) {
-                dx = x + 12;
-                dy += 32;
-            }
-            button(u, (SDL_Rect){dx, dy, 90, 28}, "Disconnect", UI_DISCONNECT, index, false, true);
-            dx += 96;
-        }
-        if (dx + 66 > x + width) {
-            dx = x + 12;
-            dy += 32;
-        }
-        button(u, (SDL_Rect){dx, dy, 62, 28}, "Forget", UI_FORGET, index, false, true);
-    }
+    for (size_t i = 0; i < SDL_arraysize(actions); i++)
+        if (actions[i].label)
+            button(u, actions[i].box, actions[i].label, actions[i].action, index, false, actions[i].enabled);
     return y + h + 12;
 }
 static int general_settings(ph_workspace *u, int x, int y, int width, bool inline_settings)
@@ -2402,13 +2666,12 @@ static int screen_settings(ph_workspace *u, int x, int y, int width)
     };
     y = setting_group(u, x, y, width, "AUDIO", audio, SDL_arraysize(audio));
     setting_row capture[] = {
-        button_row("Full screen", NULL, "Full screen", PH_WORKSPACE_FULLSCREEN, u->live.mirroring),
         button_row("Screenshot", NULL, "Save screenshot", PH_WORKSPACE_CAPTURE, u->live.mirroring),
         button_row("Recording", NULL, u->live.recording ? "Stop recording" : "Start recording",
                    PH_WORKSPACE_RECORD, u->live.mirroring || u->live.recording),
         button_row("Saved captures", NULL, "Open Captures folder", PH_WORKSPACE_CAPTURES, true)
     };
-    return setting_group(u, x, y, width, "CAPTURE AND DISPLAY", capture, SDL_arraysize(capture));
+    return setting_group(u, x, y, width, "CAPTURE", capture, SDL_arraysize(capture));
 }
 
 static bool verification_required(const ph_workspace *u)
@@ -2585,7 +2848,7 @@ static int check_row(ph_workspace *u, SDL_Rect box, const ph_check_row *row, int
     ph_workspace_action act = check_step_action(row->next);
     const char *step = ph_check_next_label(row->next);
     const char *detail = act ? NULL : ph_check_next_detail(row->next);
-    int button_w = act ? SDL_min(210, ph_text_width(step, PH_TEXT(12, PH_FONT_MEDIUM)) + 30) : 0;
+    int button_w = act ? SDL_min(210, button_width(step, act)) : 0;
     bool stacked = act && box.w - button_w < 300;
     int left = box.x + 40, width = box.x + box.w - 18 - left - (act && !stacked ? button_w + 18 : 0);
     int title_h = ph_text_height(row->title, width, PH_TEXT(13, PH_FONT_MEDIUM));
@@ -2600,7 +2863,7 @@ static int check_row(ph_workspace *u, SDL_Rect box, const ph_check_row *row, int
     char spoken[96 + 160];
     snprintf(spoken, sizeof spoken, "%s: %s. %s%s%s", row->title, row->status,
              check_level_label(row->level), step[0] && !act ? ". Next: " : "", act ? "" : step);
-    hit(u, (SDL_Rect){box.x + 1, box.y, box.w - 2, height}, UI_CHECK_ROW, (uint64_t)index, spoken);
+    hit(u, (SDL_Rect){box.x + 1, box.y, box.w - 2, height}, UI_STATUS_ROW, (uint64_t)index, spoken);
     check_indicator(u, box.x + 18, y + 3, row->level);
     text(u, row->title, left, y, width, 13, true, u->ink);
     y += title_h + 3;
@@ -2641,8 +2904,8 @@ static int connection_check(ph_workspace *u, int x, int y, int width)
     bool checking = u->live.check.to_phone.state == PH_CHECK_DIR_CHECKING ||
                     u->live.check.to_pc.state == PH_CHECK_DIR_CHECKING;
     const char *again = checking ? "Checking…" : "Check again";
-    int again_w = ph_text_width(again, PH_TEXT(12, PH_FONT_MEDIUM)) + 30;
-    int copy_w = ph_text_width("Copy diagnostics", PH_TEXT(12, PH_FONT_MEDIUM)) + 30;
+    int again_w = button_width(again, PH_WORKSPACE_CHECK_AGAIN);
+    int copy_w = button_width("Copy diagnostics", PH_WORKSPACE_COPY_DIAGNOSTICS);
     button(u, (SDL_Rect){x, y, again_w, 34}, again, PH_WORKSPACE_CHECK_AGAIN, 0, true, !checking);
     if (x + again_w + 10 + copy_w <= x + width)
         button(u, (SDL_Rect){x + again_w + 10, y, copy_w, 34}, "Copy diagnostics",
@@ -2729,12 +2992,14 @@ static void settings_navigation(ph_workspace *u, SDL_Rect box, bool compact, boo
         if (row.y + row.h <= box.y)
             continue;
         bool selected = u->section == (int)i;
-        if (selected)
+        if (selected) {
             rounded(u, row, 7, u->selected_bg);
+            rounded(u, (SDL_Rect){row.x + 2, row.y + (row.h - 16) / 2, 3, 16}, 2, u->accent_line);
+        }
         SDL_Color ink = selected ? u->ink : u->muted;
         int glyph = compact ? 15 : 17;
         ph_icon_draw(u->renderer, icons[i],
-                     (SDL_Rect){row.x + 12, row.y + (row.h - glyph) / 2, glyph, glyph}, ink);
+                     (SDL_Rect){row.x + 12, row.y + (row.h - glyph) / 2, glyph, glyph}, u->accent_line);
         int label_x = row.x + (compact ? 35 : 39);
         fitted_label(u, setting_sections[i], label_x, row.y + (row.h - 18) / 2,
                      row.x + row.w - label_x - 6, compact ? 11 : 12, selected, ink);
@@ -2758,11 +3023,9 @@ static int device_settings(ph_workspace *u, int x, int y, int width)
         button(u, (SDL_Rect){x + 118, y, 90, 34}, "Reject", UI_REJECT, 0, false, true);
         y += 54;
     }
-    bool registry = false;
-    for (int i = 0; i < u->sessions.count; i++)
-        registry |= u->sessions.devices[i].companion;
+    bool registry = saved_phone_count(u) > 0;
     if (u->live.address[0]) {
-        button(u, (SDL_Rect){x, y, 118, 32}, registry || u->live.paired ? "Add iPhone" : "Pair iPhone",
+        button(u, (SDL_Rect){x, y, 118, 32}, "Pair iPhone",
                PH_WORKSPACE_ADD_PHONE, 0, true, true);
         y += 44;
         if (registry)
@@ -2807,7 +3070,7 @@ static void settings(ph_workspace *u)
     close_button(u, b.x + b.w - 49, b.y + 10, PH_WORKSPACE_CLOSE);
     if (narrow) {
         ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
-                     (SDL_Rect){b.x + 91, b.y + 16, 13, 13}, u->muted);
+                     (SDL_Rect){b.x + 91, b.y + 16, 13, 13}, u->accent_line);
         hit(u, (SDL_Rect){b.x + 10, b.y + 6, 110, 34}, UI_SECTION_MENU, 0, "Settings menu");
     }
     if (!narrow || u->section_menu) {
@@ -2881,14 +3144,15 @@ static void confirmation(ph_workspace *u)
     SDL_Rect box = {b.x + (b.w - width) / 2, b.y + (b.h - 210) / 2, width, 210};
     card(u, box);
     u->hits_n = 0;
+    u->tooltips_n = 0;
     close_button(u, box.x + box.w - 42, box.y + 12, UI_CANCEL);
     if (u->confirm == 12) {
         text(u, "Clear all clipboard history?", box.x + 22, box.y + 25, box.w - 70, 20, true,
              u->ink);
         text(u, "Remove saved clipboard items for all iPhone pairings on this PC.", box.x + 22,
              box.y + 76, box.w - 44, 13, false, u->muted);
-        button(u, (SDL_Rect){box.x + 22, box.y + 153, 172, 34}, "Clear clipboard history",
-               UI_CONFIRM, 0, true, true);
+        action_button(u, (SDL_Rect){box.x + 22, box.y + 153, 172, 34}, "Clear clipboard history",
+                      UI_CONFIRM, 0, true, true, true, PH_ICON_ERASER);
         return;
     }
     if (u->confirm == 13 || u->confirm == 14 || u->confirm == 15) {
@@ -2912,7 +3176,8 @@ static void confirmation(ph_workspace *u)
             snprintf(lines, sizeof lines, "%.16s\n%.16s\n%.16s\n%.16s", pin, pin + 16, pin + 32,
                      pin + 48);
         text(u, lines, box.x + 20, box.y + 74, box.w - 40, 12, true, u->ink);
-        copy_button(u, (SDL_Rect){box.x + box.w - 56, box.y + 92, 36, 32}, UI_COPY_CODE, true);
+        copy_button(u, (SDL_Rect){box.x + box.w - 56, box.y + 92, 36, 32},
+                    "Copy certificate fingerprint", UI_COPY_CODE, true);
         return;
     }
     if (u->confirm >= 7) {
@@ -2964,12 +3229,13 @@ static void confirmation(ph_workspace *u)
     text(u, detail, box.x + 22, box.y + 69, box.w - 44, 13, false, u->muted);
     if (u->error[0])
         text(u, u->error, box.x + 22, box.y + 115, box.w - 44, 11, true, u->ink);
-    button(u, (SDL_Rect){box.x + 22, box.y + 153, 164, 34},
-           u->confirm == 6   ? "Restart transfer"
-           : u->confirm < 4  ? "Remove history"
-           : u->confirm == 4 ? "Forget device"
-                             : "New code",
-           UI_CONFIRM, 0, true, true);
+    action_button(u, (SDL_Rect){box.x + 22, box.y + 153, 164, 34},
+                  u->confirm == 6   ? "Restart transfer"
+                  : u->confirm < 4  ? "Remove history"
+                  : u->confirm == 4 ? "Forget device"
+                                    : "New code",
+                  UI_CONFIRM, 0, true, true, true,
+                  u->confirm < 3 ? PH_ICON_ERASER : u->confirm == 3 ? PH_ICON_TRASH : -1);
 }
 void ph_workspace_set_send_count(ph_workspace *u, size_t count)
 {
@@ -2989,6 +3255,7 @@ static void send_target_page(ph_workspace *u)
 
     SDL_Rect viewport = {x, y, width, SDL_max(0, b.y + b.h - y - 16)};
     SDL_RenderSetClipRect(u->renderer, &viewport);
+    bool dark = ph_workspace_dark(u);
     int row = y - u->scroll, phone_number = 0;
     for (int i = 0; i < u->sessions.count; i++) {
         const ph_session_device *device = &u->sessions.devices[i];
@@ -3007,11 +3274,12 @@ static void send_target_page(ph_workspace *u)
             else
                 snprintf(name, sizeof name, "%s", device->name);
             card(u, card_box);
-            ph_icon_draw(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 14, row + 16, 22, 22}, u->muted);
-            fitted_label(u, name, x + 48, row + 9, width - 80, 13, true, u->ink);
+            ph_icon_badge(u->renderer, PH_ICON_PHONE, (SDL_Rect){x + 12, row + 10, 36, 36}, 18, dark);
+            fitted_label(u, name, x + 58, row + 9, width - 88, 13, true, u->ink);
             text(u, device->connected ? "Connected" : "Sends when this iPhone connects",
-                 x + 48, row + 30, width - 72, 11, false, device->connected ? u->positive : u->muted);
-            ph_icon_draw(u->renderer, PH_ICON_CHEVRON, (SDL_Rect){x + width - 24, row + 20, 14, 14}, u->muted);
+                 x + 58, row + 30, width - 88, 11, false, device->connected ? u->positive : u->muted);
+            ph_icon_draw(u->renderer, PH_ICON_CHEVRON,
+                         (SDL_Rect){x + width - 24, row + 20, 14, 14}, u->accent_line);
             hit(u, card_box, PH_WORKSPACE_SEND_TO_DEVICE, i, name);
         }
         row += 64;
@@ -3038,6 +3306,8 @@ static void draw_page(ph_workspace *u)
         SDL_RenderSetClipRect(u->renderer, &b);
         home(u);
         SDL_RenderSetClipRect(u->renderer, NULL);
+        if (!u->live.paired)
+            settings_scrollbar(u, b);
     } else if (view == PH_WORKSPACE_SETTINGS)
         settings(u);
     else if (view == PH_WORKSPACE_HISTORY)
@@ -3048,6 +3318,16 @@ static void draw_page(ph_workspace *u)
         send_target_page(u);
     else
         clipboard_page(u);
+}
+
+void ph_workspace_open_pairing(ph_workspace *u)
+{
+    u->saved_iphones_open = false;
+    u->pairing_device_page = 0;
+    u->scroll = 0;
+    u->focused = (ui_hit){0};
+    u->pressed = (ui_hit){0};
+    u->revision++;
 }
 
 void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_workspace_view view,
@@ -3072,6 +3352,10 @@ void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_w
     }
     u->renderer = renderer;
     u->rect = b;
+    if (live->paired && !u->live.paired) {
+        u->saved_iphones_open = false;
+        u->pairing_device_page = 0;
+    }
     u->live = *live;
     u->view = view;
     palette(u);
@@ -3091,13 +3375,12 @@ void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_w
     int focused = focused_index(u);
     if (focused >= 0) {
         SDL_Rect box = u->hits[focused].box;
-        color(u->renderer, ph_workspace_dark(u) ? (SDL_Color){144, 197, 250, 255}
-                                               : (SDL_Color){32, 82, 171, 255});
+        color(u->renderer, u->accent_line);
         SDL_RenderDrawRect(u->renderer, &box);
         if (box.w > 2 && box.h > 2)
             SDL_RenderDrawRect(u->renderer, &(SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2});
     }
-    if (u->tip_visible && !u->confirm && b.w >= 60) {
+    if (u->tip_visible && b.w >= 60) {
         int font = PH_TEXT(12, PH_FONT_REGULAR);
         int width = SDL_min(b.w - 16, SDL_min(380, ph_text_width(u->hovered_tip, font) + 20));
         int height = ph_text_height(u->hovered_tip, width - 20, font) + 14;
@@ -3120,7 +3403,7 @@ bool ph_workspace_hover(ph_workspace *u, int x, int y, Uint64 now)
         return false;
     const char *label = "";
     SDL_Point point = {x, y};
-    for (int i = u->tooltips_n - 1; !u->confirm && i >= 0; i--)
+    for (int i = u->tooltips_n - 1; i >= 0; i--)
         if (SDL_PointInRect(&point, &u->tooltips[i].box)) {
             label = u->tooltips[i].text;
             break;
@@ -3172,8 +3455,19 @@ static void activate(ph_workspace *u, ui_hit h)
         queue(u, PH_WORKSPACE_CLIP_OPEN, h.id);
         return;
     }
-    if (a == UI_CHECK_ROW)
+    if (a == UI_STATUS_ROW)
         return; /* status only */
+    if (a == PH_WORKSPACE_SAVED_IPHONES || a == UI_PAIRED_HOME) {
+        u->saved_iphones_open = a == PH_WORKSPACE_SAVED_IPHONES;
+        u->pairing_device_page = 0;
+        u->scroll = 0;
+        u->focused = (ui_hit){0};
+        return;
+    }
+    if (a == UI_PAIRING_DEVICE_PAGE) {
+        u->pairing_device_page = (int)h.id;
+        return;
+    }
     /* Cancelling asks first. */
     if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE || a == PH_WORKSPACE_DEQUEUE) {
         u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : a == PH_WORKSPACE_CANCEL_RECEIVE ? 14 : 15;
@@ -3247,6 +3541,10 @@ static void activate(ph_workspace *u, ui_hit h)
                  : d                              ? d->id
                                                   : "");
         if (a == UI_SELECT_DEVICE) {
+            if (u->live.paired && u->saved_iphones_open) {
+                u->saved_iphones_open = false;
+                u->focused = (ui_hit){0};
+            }
             queue(u, PH_WORKSPACE_DEVICE_SELECT, 0);
             return;
         }
@@ -3534,6 +3832,11 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
         size_t capacity = u->confirm == 10 ? 5 : u->confirm ? sizeof u->edit_value : sizeof u->search;
         if (event->type == SDL_KEYDOWN)
             edit_key(u, field, capacity, &event->key);
+        return true;
+    }
+    if (event->type == SDL_KEYDOWN && symbol == SDLK_ESCAPE && !u->confirm &&
+        u->view == PH_WORKSPACE_HOME && u->saved_iphones_open) {
+        activate(u, (ui_hit){.action = UI_PAIRED_HOME});
         return true;
     }
     if (event->type == SDL_KEYDOWN && symbol == SDLK_ESCAPE &&

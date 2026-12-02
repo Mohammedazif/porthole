@@ -13,9 +13,9 @@ static const help_guide help_guides[] = {
 #ifdef _WIN32
      "If Windows Firewall prompts you, allow Porthole on private networks. Use Settings → Devices to add or select an iPhone."},
 #else
-     "To pair another iPhone, open Settings → Devices → Add iPhone. To switch back, select a saved iPhone there."},
+     "To pair another iPhone, open Settings → Devices → Pair iPhone. To switch back, select a saved iPhone there."},
 #endif
-    {PH_ICON_PHONE, "Share your screen",
+    {PH_ICON_MONITOR, "Share your screen",
      "Start or stop an iPhone broadcast.",
      {"Connect your iPhone to this PC in Porthole.",
       "On your iPhone, select Share screen, then Start Broadcast.",

@@ -22,11 +22,13 @@
 #include "files/hostclip.h"
 #include "files/thumbs.h"
 #include "files/places.h"
+#include "polish/runtime.h"
 #include "temp_path.h"
 #include "core/version.h"
 #include "ui/control_icons.h"
 #include "ui/drawing.h"
 #include "ui/text.h"
+#include "ui/theme.h"
 #include "ui/transfer_card.h"
 #include "ui/vendor/qrcodegen.h"
 #include "ui/window.h"
@@ -167,6 +169,9 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
                                   .code = "SAMPLE42", .share_available = true};
         ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &x, &y) && x < WIDTH * 2 / 3);
+        CHECK(!ph_workspace_hover(workspace, x, y, 100));
+        CHECK(ph_workspace_hover(workspace, x, y, 700));
+        CHECK(ph_workspace_hover(workspace, -1, -1, 800));
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETUP, &x, &y) && x > WIDTH / 2);
         SDL_RenderPresent(renderer);
         char label[40];
@@ -174,7 +179,18 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         screenshot_renderer(renderer, dir, label);
 
         live.paired = live.connected = live.clipboard_available = true;
-        snprintf(live.phone, sizeof live.phone, "iPhone");
+        if (percent == 100) {
+            // "Unknown" is a valid phone-reported name. It used to render as "iPhone".
+            SDL_Rect title = {175, 70, 174, 45};
+            Uint32 generic[174 * 45], named[174 * 45];
+            ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
+            CHECK(SDL_RenderReadPixels(renderer, &title, SDL_PIXELFORMAT_RGBA32, generic, 174 * 4) == 0);
+            snprintf(live.phone, sizeof live.phone, "Unknown");
+            ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
+            CHECK(SDL_RenderReadPixels(renderer, &title, SDL_PIXELFORMAT_RGBA32, named, 174 * 4) == 0);
+            CHECK(memcmp(generic, named, sizeof named) != 0);
+        }
+        snprintf(live.phone, sizeof live.phone, "Unknown");
         ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SEND_FILES, &x, &y) && x > WIDTH / 2);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIPBOARD_OPEN, &x, &y));
@@ -193,7 +209,9 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         int settings_x, settings_y;
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &settings_x, &settings_y));
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIPBOARD_OPEN, &x, &y));
-        CHECK(y > settings_y && x < compact.w);
+        CHECK(y < settings_y && x < compact.w);
+        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SEND_FILES, &x, &y));
+        CHECK(y < settings_y && x < compact.w);
         CHECK(!ph_workspace_hover(workspace, 140, 28, 100));
         CHECK(ph_workspace_hover(workspace, 140, 28, 700));
         CHECK(ph_workspace_hover(workspace, -1, -1, 800));
@@ -201,7 +219,8 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         SDL_Event end = {.key = {.type = SDL_KEYDOWN, .keysym.sym = SDLK_END}};
         CHECK(ph_workspace_event(workspace, &end, 1.0f));
         ph_workspace_draw(workspace, renderer, compact, PH_WORKSPACE_HOME, &live);
-        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SEND_FILES, &x, &y) && y < compact.h);
+        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_HISTORY_OPEN, &x, &y) && y < compact.h);
+        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &x, &y) && y < compact.h);
         ph_ui_release_drawing(renderer);
         ph_icon_release(renderer);
         ph_text_detach(renderer);
@@ -368,7 +387,7 @@ static void check_clipboard_thumbnail(SDL_Renderer *renderer)
     CHECK(colored > 100);
 }
 
-static void check_titlebar_wordmark(SDL_Window *window, bool dark)
+static void check_titlebar_brand(SDL_Window *window, bool dark, bool show_wordmark)
 {
     SDL_Renderer *renderer = SDL_GetRenderer(window);
     int width, height, pixel_width, pixel_height;
@@ -395,7 +414,22 @@ static void check_titlebar_wordmark(SDL_Window *window, bool dark)
             }
         }
     SDL_FreeSurface(pixels);
-    CHECK(visible > 12 && wordmark > 12);
+    CHECK(visible > 12);
+    CHECK(show_wordmark ? wordmark > 12 : wordmark == 0);
+}
+
+static void check_titlebar_sharing(SDL_Window *window, bool dark)
+{
+    SDL_Renderer *renderer = SDL_GetRenderer(window);
+    int width, height, pixel_width, pixel_height;
+    SDL_GetWindowSize(window, &width, &height);
+    CHECK(SDL_GetRendererOutputSize(renderer, &pixel_width, &pixel_height) == 0);
+    /* The connection dot follows the compact logo even in a wide sharing window. */
+    SDL_Rect point = {42 * pixel_width / width, 16 * pixel_height / height, 1, 1};
+    Uint8 pixel[4];
+    CHECK(SDL_RenderReadPixels(renderer, &point, SDL_PIXELFORMAT_RGBA32, pixel, sizeof pixel) == 0);
+    SDL_Color connected = ph_theme(dark)->positive;
+    CHECK(pixel[0] == connected.r && pixel[1] == connected.g && pixel[2] == connected.b);
 }
 
 static void check_live_chrome_theme(SDL_Window *window, int toolbar_x, bool dark)
@@ -412,6 +446,174 @@ static void check_live_chrome_theme(SDL_Window *window, int toolbar_x, bool dark
         CHECK(dark ? pixel[0] < 60 && pixel[1] < 60 && pixel[2] < 60
                    : pixel[0] > 230 && pixel[1] > 230 && pixel[2] > 230);
     }
+}
+
+static void check_toolbar_resize(ph_window *w, SDL_Window *window)
+{
+    int width, height, base_min, toolbar_min;
+    SDL_GetWindowMinimumSize(window, NULL, &base_min);
+    SDL_SetWindowSize(window, 420, base_min);
+    ph_window_redraw(w);
+    click_at(w, 420 - 120 - 9 - 64 + 15, 16);
+    SDL_GetWindowMinimumSize(window, NULL, &toolbar_min);
+    SDL_GetWindowSize(window, &width, &height);
+    CHECK(toolbar_min > base_min && height == toolbar_min);
+    SDL_SetWindowSize(window, width, base_min);
+    SDL_GetWindowSize(window, NULL, &height);
+    CHECK(height == toolbar_min);
+    click_at(w, width - 30, height - 24); /* Feed scrolling, the last shortcut. */
+    uint64_t shortcut = 0;
+    CHECK(ph_window_take_workspace_action(w, &shortcut) == PH_WORKSPACE_PHONE_SHORTCUT &&
+          shortcut == SDL_SCANCODE_F4);
+    click_at(w, width - 120 - 9 - 64 + 15, 16);
+    SDL_SetWindowSize(window, 420, base_min);
+    SDL_GetWindowSize(window, NULL, &height);
+    CHECK(height == base_min);
+}
+
+static void check_fullscreen_chrome(ph_window *w, SDL_Window *window)
+{
+    int width, height, restored_width, restored_height;
+    SDL_GetWindowSize(window, &width, NULL);
+    click_at(w, width - 120 - 9 - 64 + 15, 16);
+    SDL_ShowWindow(window);
+    SDL_GetWindowSize(window, &restored_width, &restored_height);
+    int toggle_y = PH_WINDOW_BAR_PX + 10 + 4 * 44 + 13 + 20;
+    click_at(w, restored_width - 30, toggle_y);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_FULLSCREEN);
+
+    ph_polish *polish = ph_polish_create(NULL);
+    CHECK(polish);
+    SDL_KeyboardEvent shortcut = {.type = SDL_KEYDOWN,
+                                  .keysym = {.scancode = SDL_SCANCODE_RETURN, .mod = KMOD_LALT}};
+    CHECK(ph_polish_key(polish, &shortcut, NULL, window, 0, 0, NULL, true));
+    CHECK(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN);
+    ph_window_redraw(w);
+    SDL_GetWindowSize(window, &width, &height);
+    const int fullscreen_width = width;
+    double before_x, before_y, after_x, after_y;
+    CHECK(ph_window_picture_point(w, width / 2, 2, &before_x, &before_y));
+    SDL_Event motion = {.motion = {.type = SDL_MOUSEMOTION, .x = width - 30, .y = toggle_y}};
+    CHECK(!ph_window_chrome_event(w, &motion));
+    motion.motion.y = 16;
+    CHECK(!ph_window_chrome_event(w, &motion));
+    motion.motion.y = 1;
+    CHECK(ph_window_chrome_event(w, &motion));
+    CHECK(!ph_window_picture_point(w, width / 2, 2, &after_x, &after_y));
+    motion.motion.y = toggle_y;
+    CHECK(ph_window_chrome_event(w, &motion));
+    motion.motion.x = width / 2;
+    CHECK(!ph_window_chrome_event(w, &motion));
+    CHECK(ph_window_picture_point(w, width / 2, 2, &after_x, &after_y));
+    CHECK(before_x == after_x && before_y == after_y);
+
+    ph_window_open_settings(w);
+    SDL_Event key = {.key = shortcut};
+    CHECK(ph_window_chrome_event(w, &key));
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_FULLSCREEN);
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+
+    motion.motion.y = 1;
+    CHECK(ph_window_chrome_event(w, &motion));
+    click_at(w, width - 30, toggle_y);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_FULLSCREEN);
+    CHECK(ph_polish_key(polish, &shortcut, NULL, window, 0, 0, NULL, true));
+    CHECK(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+    SDL_GetWindowSize(window, &width, &height);
+    CHECK(width == restored_width && height == restored_height);
+    CHECK(ph_polish_key(polish, &shortcut, NULL, window, 0, 0, NULL, true));
+    CHECK(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN);
+    ph_window_redraw(w);
+    motion.motion.x = fullscreen_width - 60;
+    CHECK(ph_window_chrome_event(w, &motion));
+    click_at(w, fullscreen_width - 20, 16);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_HIDE);
+    click_at(w, fullscreen_width - 60, 16);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_FULLSCREEN);
+    CHECK(ph_polish_key(polish, &shortcut, NULL, window, 0, 0, NULL, true));
+    CHECK(!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+    SDL_GetWindowSize(window, &width, &height);
+    CHECK(width == restored_width && height == restored_height);
+    click_at(w, width - 120 - 9 - 64 + 15, 16);
+    SDL_HideWindow(window);
+    ph_polish_destroy(polish);
+}
+
+static void check_restore_toolbar(ph_window *w, SDL_Window *window)
+{
+    SDL_SetWindowSize(window, 360, 700);
+    SDL_ShowWindow(window);
+    ph_window_redraw(w);
+    double original_x, original_y;
+    CHECK(ph_window_picture_point(w, 180, 360, &original_x, &original_y));
+    const int restored_widths[] = {420, 420, 360, 360};
+    for (size_t pass = 0; pass < SDL_arraysize(restored_widths); pass++) {
+        CHECK(SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+        ph_window_redraw(w);
+        int fullscreen_width;
+        SDL_GetWindowSize(window, &fullscreen_width, NULL);
+        SDL_Event motion = {.motion = {.type = SDL_MOUSEMOTION, .x = fullscreen_width - 178, .y = 1}};
+        CHECK(ph_window_chrome_event(w, &motion));
+        click_at(w, fullscreen_width - 178, 16);
+        if (pass == 1)
+            click_at(w, fullscreen_width - 178, 16);
+        ph_window_tick(w);
+        int width, height;
+        SDL_GetWindowSize(window, &width, NULL);
+        CHECK(width == fullscreen_width);
+        CHECK(SDL_SetWindowFullscreen(window, 0) == 0);
+        if (pass == 3)
+            click_at(w, 360 - 178, 16); /* Switch it back before the restored size is reconciled. */
+        ph_window_tick(w);
+        ph_window_tick(w);
+        SDL_GetWindowSize(window, &width, &height);
+        CHECK(width == restored_widths[pass] && height == 700);
+        double x, y;
+        CHECK(ph_window_picture_point(w, 180, 360, &x, &y));
+        CHECK(x == original_x && y == original_y);
+    }
+    SDL_HideWindow(window);
+}
+
+static void check_restore_side_panes(ph_window *w, SDL_Window *window)
+{
+    SDL_SetWindowSize(window, 360, 700);
+    SDL_ShowWindow(window);
+    for (int pass = 0; pass < 4; pass++) {
+        CHECK(SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+        ph_window_redraw(w);
+        int fullscreen_width;
+        SDL_GetWindowSize(window, &fullscreen_width, NULL);
+        SDL_Event motion = {.motion = {.type = SDL_MOUSEMOTION, .x = fullscreen_width - 210, .y = 1}};
+        CHECK(ph_window_chrome_event(w, &motion));
+        if (pass == 0) {
+            click_at(w, fullscreen_width - 178, 16); /* Toolbar */
+            click_at(w, fullscreen_width - 210, 16); /* Settings */
+        } else if (pass == 1) {
+            click_at(w, fullscreen_width - 146, 16); /* File History replaces Settings. */
+        } else if (pass == 2) {
+            click_at(w, fullscreen_width - 146, 16); /* Back to Settings. */
+            click_at(w, fullscreen_width - 210, 16); /* Close Settings. */
+            click_at(w, fullscreen_width - 178, 16); /* Close the toolbar. */
+        } else {
+            ph_window_open_received_history(w);
+        }
+        ph_window_tick(w);
+        int width, height;
+        SDL_GetWindowSize(window, &width, NULL);
+        CHECK(width == fullscreen_width);
+        CHECK(SDL_SetWindowFullscreen(window, 0) == 0);
+        ph_window_tick(w);
+        ph_window_tick(w);
+        SDL_GetWindowSize(window, &width, &height);
+        const int expected[] = {800, 800, 360, 740};
+        CHECK(width == expected[pass] && height == 700);
+    }
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+    int width;
+    SDL_GetWindowSize(window, &width, NULL);
+    CHECK(width == 360);
+    SDL_HideWindow(window);
 }
 
 static void check_caption_hover_reset(ph_window *w, SDL_Window *window)
@@ -620,6 +822,32 @@ static LRESULT windows_hit_at(HWND window, POINT point)
     return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
 }
 
+static RECT windows_work_area(HWND window)
+{
+    MONITORINFO monitor = {.cbSize = sizeof monitor};
+    CHECK(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor));
+    return monitor.rcWork;
+}
+
+static void check_windows_client_bounds(SDL_Window *native, HWND window, RECT expected)
+{
+    RECT client;
+    POINT origin = {0, 0};
+    CHECK(GetClientRect(window, &client) && ClientToScreen(window, &origin));
+    int pixel_w, pixel_h, output_w, output_h;
+    SDL_GetWindowSizeInPixels(native, &pixel_w, &pixel_h);
+    CHECK(SDL_GetRendererOutputSize(SDL_GetRenderer(native), &output_w, &output_h) == 0);
+    CHECK(pixel_w == client.right && pixel_h == client.bottom);
+    CHECK(output_w == pixel_w && output_h == pixel_h);
+    OffsetRect(&client, origin.x, origin.y);
+    if (!EqualRect(&client, &expected)) {
+        fprintf(stderr, "Client (%ld,%ld) to (%ld,%ld), expected (%ld,%ld) to (%ld,%ld)\n",
+                client.left, client.top, client.right, client.bottom,
+                expected.left, expected.top, expected.right, expected.bottom);
+        CHECK(EqualRect(&client, &expected));
+    }
+}
+
 static void test_caption_pixels(SDL_Window *native, int center)
 {
     SDL_Renderer *renderer = SDL_GetRenderer(native);
@@ -675,6 +903,7 @@ static void test_windows_caption(SDL_Window *native, HWND window)
     check_windows_caption(native, window, points);
     click_windows_caption(window, HTMAXBUTTON, points[1]);
     CHECK(IsZoomed(window));
+    check_windows_client_bounds(native, window, windows_work_area(window));
     SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
     CHECK(!IsZoomed(window));
     click_windows_caption(window, HTMINBUTTON, points[0]);
@@ -692,7 +921,7 @@ static void test_windows_caption(SDL_Window *native, HWND window)
     puts("Windows caption pixels, hit targets, maximize, minimize, restore and close passed");
 }
 
-static void test_windows_mirror_sizing(ph_window *w, SDL_Window *native, HWND hwnd, const AVFrame *frame)
+static void test_windows_mirror_edges(ph_window *w, SDL_Window *native, HWND hwnd, const AVFrame *frame)
 {
     ph_rect square = {0, 0, frame->width, frame->width};
     CHECK(frame->height >= frame->width);
@@ -716,18 +945,77 @@ static void test_windows_mirror_sizing(ph_window *w, SDL_Window *native, HWND hw
     CHECK(windows_hit_at(hwnd, (POINT){client.right - 1, client.bottom - 1}) == HTBOTTOMRIGHT);
 
     int dpi = (int)GetDpiForWindow(hwnd);
-    int bar = MulDiv(PH_WINDOW_BAR_PX, dpi, 96);
     RECT proposed = {0, 0, MulDiv(430, dpi, 96), MulDiv(405, dpi, 96)};
     const WPARAM edges[] = {WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_BOTTOM};
     for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
         RECT drag = proposed;
-        CHECK(SendMessageW(hwnd, WM_SIZING, edges[i], (LPARAM)&drag) == TRUE);
-        CHECK(drag.bottom - drag.top == drag.right - drag.left + bar);
-        CHECK(edges[i] == WMSZ_LEFT ? drag.right == proposed.right : drag.left == proposed.left);
-        CHECK(edges[i] == WMSZ_TOP ? drag.bottom == proposed.bottom : drag.top == proposed.top);
+        SendMessageW(hwnd, WM_SIZING, edges[i], (LPARAM)&drag);
+        CHECK(EqualRect(&drag, &proposed));
     }
     ph_window_clear(w);
-    puts("Windows mirror preserves OS placements and resizes from all edges");
+    puts("Windows mirror exposes all resize edges and leaves non-interactive sizing alone");
+}
+
+static void test_windows_mirror_placement(ph_window *w, SDL_Window *native)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    CHECK(SDL_GetWindowWMInfo(native, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
+    HWND hwnd = info.info.win.window;
+    AVFrame *frame = av_frame_alloc();
+    CHECK(frame);
+    frame->width = 360;
+    frame->height = 780;
+    frame->format = AV_PIX_FMT_YUV420P;
+    CHECK(av_frame_get_buffer(frame, 32) == 0);
+    for (int plane = 0; plane < 3; plane++)
+        memset(frame->data[plane], plane ? 128 : 100,
+               (size_t)frame->linesize[plane] * (plane ? frame->height / 2 : frame->height));
+    ph_rect portrait = {0, 0, frame->width, frame->height};
+    ph_window_set_status(w, true, true, "on");
+    ph_window_show(w);
+    ph_window_present(w, frame, &portrait);
+
+    RECT restored;
+    CHECK(GetWindowRect(hwnd, &restored));
+    int caption_offset = MulDiv(69, (int)GetDpiForWindow(hwnd), 96);
+    int caption_y = MulDiv(PH_WINDOW_BAR_PX / 2, (int)GetDpiForWindow(hwnd), 96);
+    RECT work = windows_work_area(hwnd);
+    click_windows_caption(hwnd, HTMAXBUTTON, (POINT){restored.right - restored.left - caption_offset, caption_y});
+    CHECK(IsZoomed(hwnd));
+    check_windows_client_bounds(native, hwnd, work);
+
+    /* A video size change while maximized must leave the maximized client area alone. */
+    ph_rect square = {0, 0, frame->width, frame->width};
+    ph_window_present(w, frame, &square);
+    SDL_Delay(500);
+    ph_window_tick(w);
+    check_windows_client_bounds(native, hwnd, work);
+    ph_window_present(w, frame, &portrait);
+    click_windows_caption(hwnd, HTMAXBUTTON, (POINT){work.right - work.left - caption_offset, caption_y});
+    CHECK(!IsZoomed(hwnd));
+    check_windows_client_bounds(native, hwnd, restored);
+
+    /* Use two real HWND rectangles to exercise placement without invoking the Windows 11 shell. */
+    int width = work.right - work.left, height = work.bottom - work.top;
+    const RECT placements[] = {
+        {work.left, work.top, work.left + width / 2, work.bottom},
+        {work.left + width / 3, work.top, work.right, work.top + 2 * height / 3},
+    };
+    for (size_t i = 0; i < SDL_arraysize(placements); i++) {
+        RECT rect = placements[i];
+        CHECK(SetWindowPos(hwnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                           SWP_NOACTIVATE | SWP_NOZORDER));
+        SDL_PumpEvents();
+        ph_window_keep_aspect(w);
+        ph_window_present(w, frame, &portrait);
+        ph_window_tick(w);
+        check_windows_client_bounds(native, hwnd, rect);
+    }
+    SDL_RendererInfo renderer;
+    CHECK(SDL_GetRendererInfo(SDL_GetRenderer(native), &renderer) == 0);
+    printf("Windows mirror maximize, restore and two native placements passed with %s\n", renderer.name);
+    av_frame_free(&frame);
 }
 
 static void windows_visual_review(ph_window *w, SDL_Window *native, const char *dir)
@@ -961,7 +1249,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     }
     ph_rect screen = {0, 0, 360, 780};
     ph_window_set_status(w, true, true, "on");
-    test_windows_mirror_sizing(w, native, info.info.win.window, frame);
+    test_windows_mirror_edges(w, native, info.info.win.window, frame);
     ph_window_present(w, frame, &screen);
     screenshot(w, dir, "sharing");
     ph_window_open_settings(w);
@@ -1142,8 +1430,10 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     bool test_accessibility = argc == 2 && !strcmp(argv[1], "--accessibility");
     bool native_review = argc == 3 && !strcmp(argv[1], "--windows-visual-review");
-    if (native_review) {
+    bool placement_review = argc == 2 && !strcmp(argv[1], "--windows-placement-review");
+    if (native_review)
         dir = argv[2];
+    if (native_review || placement_review) {
         SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
         SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
         SDL_setenv("SDL_VIDEODRIVER", "windows", 1);
@@ -1151,6 +1441,7 @@ int main(int argc, char **argv)
 #else
     const bool test_accessibility = false;
     const bool native_review = false;
+    const bool placement_review = false;
 #endif
     char config[1024];
     CHECK(ph_test_temp_dir(config, sizeof config));
@@ -1159,13 +1450,23 @@ int main(int argc, char **argv)
 #else
     SDL_setenv("XDG_CONFIG_HOME", config, 1);
 #endif
-    if (!test_accessibility && !native_review)
+    if (!test_accessibility && !native_review && !placement_review)
         SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
-    SDL_setenv("SDL_RENDER_DRIVER", "software", 1);
+    if (!placement_review)
+        SDL_setenv("SDL_RENDER_DRIVER", "software", 1);
     CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0);
     ph_window *w = ph_window_create("Porthole v" PORTHOLE_VERSION);
     CHECK(w);
     SDL_Window *native = SDL_GetWindowFromID(ph_window_id(w));
+#ifdef _WIN32
+    if (placement_review) {
+        test_windows_mirror_placement(w, native);
+        ph_thumbs_stop();
+        ph_window_destroy(w);
+        SDL_Quit();
+        return 0;
+    }
+#endif
     SDL_SetWindowSize(native, 460, 740);
     ph_window_set_pull_hint(w, "192.0.2.42:47731  SAMPLE42");
     ph_window_set_pc_name(w, "Porthole Windows");
@@ -1173,7 +1474,7 @@ int main(int argc, char **argv)
     ph_window_redraw(w);
     if (!native_review && !test_accessibility) {
         check_caption_hover_reset(w, native);
-        check_titlebar_wordmark(native, false);
+        check_titlebar_brand(native, false, true);
     }
 #ifdef _WIN32
     if (native_review || test_accessibility) {
@@ -1347,6 +1648,7 @@ int main(int argc, char **argv)
     CHECK(ph_workspace_dark(workspace));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
+    check_titlebar_brand(native, true, true);
     screenshot(w, dir, "15-connected-dark");
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &tx, &ty));
     click_at(w, tx, ty);
@@ -1375,6 +1677,15 @@ int main(int argc, char **argv)
     CHECK(!ph_workspace_dark(workspace));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
+
+    int saved_link_x, saved_link_y, settings_link_x, settings_link_y;
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SAVED_IPHONES, &saved_link_x, &saved_link_y));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &settings_link_x, &settings_link_y));
+    CHECK(saved_link_x < settings_link_x && saved_link_y == settings_link_y);
+    click_at(w, saved_link_x, saved_link_y);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SEND_FILES, &tx, &ty));
 
     /* Connection check: four rows, one next step each, Check again and Copy diagnostics. */
     ph_check_snapshot check = {.now_ms = 50000, .paired = true, .connected = true, .saved_phones = 1,
@@ -1449,7 +1760,19 @@ int main(int argc, char **argv)
     CHECK(ph_history_add_clip(history, 'P', clipboard_image, sizeof clipboard_image, false));
     ph_window_redraw(w);
     check_clipboard_thumbnail(SDL_GetRenderer(native));
+    int send_x, send_y;
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIP_COPY, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIP_SEND, &send_x, &send_y) && send_y == ty);
+    CHECK(!ph_workspace_hover(workspace, tx, ty, 100));
+    CHECK(ph_workspace_hover(workspace, tx, ty, 700));
+    int delete_x = 2 * send_x - tx;
+    CHECK(ph_workspace_hover(workspace, delete_x, ty, 800));
+    CHECK(ph_workspace_hover(workspace, delete_x, ty, 1400));
+    CHECK(ph_workspace_hover(workspace, -1, -1, 1500));
     screenshot(w, dir, "13-clipboard");
+    click_at(w, 56, ty);
+    screenshot(w, dir, "13-clipboard-selected");
+    click_at(w, 56, ty);
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     workspace_key(w, SDL_SCANCODE_TAB, KMOD_NONE);
     CHECK(ph_workspace_owns_keyboard(workspace));
@@ -1493,11 +1816,15 @@ int main(int argc, char **argv)
     SDL_RenderSetScale(renderer, 1, 1);
 
     SDL_SetWindowSize(native, 320, 480);
-    ph_window_redraw(w); screenshot(w, dir, "02-compact");
+    ph_window_redraw(w);
+    check_titlebar_brand(native, false, false);
+    screenshot(w, dir, "02-compact");
     SDL_SetWindowSize(native, 352, 796);
     ph_window_redraw(w); screenshot(w, dir, "02b-phone-sized-connect");
     SDL_SetWindowSize(native, 960, 640);
-    ph_window_redraw(w); screenshot(w, dir, "03-wide");
+    ph_window_redraw(w);
+    check_titlebar_brand(native, false, true);
+    screenshot(w, dir, "03-wide");
     SDL_SetWindowSize(native, 1280, 800);
     ph_window_redraw(w); screenshot(w, dir, "connect");
     SDL_SetWindowSize(native, 460, 740);
@@ -1548,6 +1875,7 @@ int main(int argc, char **argv)
     ph_window_set_status(w, true, true, "on");
     ph_window_present(w, frame, &screen);
     SDL_SetWindowSize(native, 460, 740); ph_window_redraw(w);
+    check_titlebar_sharing(native, false);
     double vx, vy;
     CHECK(ph_window_to_video(w, 230, 386, &vx, &vy));
     CHECK(vx > .49 && vx < .51 && vy > .49 && vy < .51);
@@ -1601,6 +1929,29 @@ int main(int argc, char **argv)
     ph_window_redraw(w);
 
     ph_window_open_pairing(w);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
+    click_workspace(w, PH_WORKSPACE_SAVED_IPHONES);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
+    workspace_key(w, SDL_SCANCODE_PAGEDOWN, KMOD_NONE);
+    int saved_x, saved_y;
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &saved_x, &saved_y));
+    CHECK(saved_x == tx && saved_y == ty);
+    click_at(w, saved_x, saved_y);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_DEVICE_SELECT);
+    CHECK(!strcmp(ph_workspace_device(workspace), "phone:one"));
+    click_workspace(w, PH_WORKSPACE_ADD_PHONE);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_ADD_PHONE);
+    ph_window_open_pairing(w);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SAVED_IPHONES, &saved_link_x, &saved_link_y));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &settings_link_x, &settings_link_y));
+    CHECK(saved_link_x < settings_link_x && saved_link_y == settings_link_y);
+    click_at(w, saved_link_x, saved_link_y);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
+    workspace_key(w, SDL_SCANCODE_TAB, KMOD_NONE);
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
     CHECK(!ph_window_picture_point(w, 230, 390, &vx, &vy));
     ph_window_set_code_open(w, false);
@@ -1681,6 +2032,10 @@ int main(int argc, char **argv)
     click_workspace(w, PH_WORKSPACE_CLOSE);
     SDL_GetWindowSize(native, &without_settings, NULL);
     CHECK(with_settings - without_settings >= 380);
+    check_toolbar_resize(w, native);
+    check_fullscreen_chrome(w, native);
+    check_restore_toolbar(w, native);
+    check_restore_side_panes(w, native);
     av_frame_free(&frame);
     ph_window_clear(w);
     ph_session_state picker_devices = {.count = 2, .devices = {

@@ -201,6 +201,8 @@ jobs:
           mkdir -p out/windows-ui-review
           build/windows-release/tests/test_window_ui.exe --windows-visual-review out/windows-ui-review \
             2>&1 | tee out/windows-ui-review/validation.log
+          build/windows-release/tests/test_window_ui.exe --windows-placement-review \
+            2>&1 | tee -a out/windows-ui-review/validation.log
 
       - name: Upload Windows visual review
         if: ${{ always() && github.event_name == 'workflow_dispatch' }}

@@ -898,13 +898,16 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     close_peer(fd);
     reject_credential(second_key);
 
+    /* Starting and abandoning a new pairing preserves the last phone that connected. */
+    CHECK(ph_origin_add_phone(origin, hint, sizeof hint) && ph_origin_code_open(origin));
     ph_origin_stop(origin);
     origin = ph_origin_start(hint, sizeof hint, NULL);
     CHECK(origin && !ph_origin_code_open(origin));
     ph_session_state state = {0};
     ph_origin_sessions(origin, &state);
-    CHECK(state.count == 2 && state.devices[0].active && !state.devices[1].active);
+    CHECK(state.count == 2 && !state.devices[0].active && state.devices[1].active);
     CHECK(!strcmp(state.devices[0].name, "Saved test phone"));
+    CHECK(ph_origin_choose_phone(origin, first_id));
     /* Saved PCs: every phone saved here keeps its own upload grant, even while
      * another phone is selected, and its records stay its own. */
     char grant_first[65], grant_second[65], owner[65], profile_first[65], profile_second[65];

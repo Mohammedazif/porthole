@@ -176,6 +176,8 @@ static const glyph_point snip_points[] = {
     {64,256},{64,320},{128,320},{-1,-1},{256,320},{320,320},{320,256},{-1,-1},
     {136,168},{248,168},{-1,-1},{136,216},{208,216}
 };
+#include "ui/generated/desktop_design_paths.h"
+
 static const struct {const glyph_point *p; size_t n;} shapes[] = {
     [PH_ICON_HOME]={home_points, SDL_arraysize(home_points)},
     [PH_ICON_APPS]={apps_points, SDL_arraysize(apps_points)},
@@ -208,4 +210,19 @@ static const struct {const glyph_point *p; size_t n;} shapes[] = {
     [PH_ICON_DOWN]={down_points, SDL_arraysize(down_points)},
     [PH_ICON_DEVICES]={devices_points, SDL_arraysize(devices_points)},
     [PH_ICON_SNIP]={snip_points, SDL_arraysize(snip_points)},
+    [PH_ICON_PAPER_PLANE]={paper_plane_points, SDL_arraysize(paper_plane_points)},
+    [PH_ICON_CONNECTION_WIFI]={connection_wifi_points, SDL_arraysize(connection_wifi_points)},
+    [PH_ICON_MONITOR]={monitor_points, SDL_arraysize(monitor_points)},
+    [PH_ICON_TRASH]={trash_points, SDL_arraysize(trash_points)},
+    [PH_ICON_BOOK]={book_points, SDL_arraysize(book_points)},
+    [PH_ICON_KEYBOARD]={keyboard_points, SDL_arraysize(keyboard_points)},
+    [PH_ICON_HISTORY]={history_points, SDL_arraysize(history_points)},
+    [PH_ICON_PENCIL]={pencil_points, SDL_arraysize(pencil_points)},
+    [PH_ICON_POWER]={power_points, SDL_arraysize(power_points)},
+    [PH_ICON_PLUS]={plus_points, SDL_arraysize(plus_points)},
+    [PH_ICON_RECORD]={record_points, SDL_arraysize(record_points)},
+    [PH_ICON_ERASER]={eraser_points, SDL_arraysize(eraser_points)},
+    [PH_ICON_USB]={usb_points, SDL_arraysize(usb_points)},
+    [PH_ICON_AIRPLAY]={airplay_points, SDL_arraysize(airplay_points)},
+    [PH_ICON_BLUETOOTH]={bluetooth_points, SDL_arraysize(bluetooth_points)},
 };

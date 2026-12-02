@@ -1,5 +1,6 @@
 #include "ui/control_icons.h"
 #include "ui/drawing.h"
+#include "ui/theme.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -85,6 +86,18 @@ void ph_icon_draw(SDL_Renderer *renderer, ph_control_icon kind, SDL_Rect box, SD
     SDL_FRect dest = ph_ui_pixel_rect(px, py, size, size, sx, sy);
     SDL_RenderCopyF(renderer, entry->texture, NULL, &dest);
 }
+
+void ph_icon_badge(SDL_Renderer *renderer, ph_control_icon kind, SDL_Rect box, int radius, bool dark)
+{
+    const ph_theme_colors *theme = ph_theme(dark);
+    int size = SDL_min(box.w, box.h) * 9 / 16;
+    SDL_Rect glyph = {box.x + (box.w - size) / 2, box.y + (box.h - size) / 2, size, size};
+    ph_ui_round_rect(renderer, box, radius, theme->badge_border);
+    ph_ui_round_rect(renderer, (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2},
+                     radius - 1, theme->badge);
+    ph_icon_draw(renderer, kind, glyph, theme->accent_line);
+}
+
 void ph_icon_release(SDL_Renderer *renderer)
 {
     glyph_cache **slot = &cache;

@@ -42,7 +42,7 @@ def main():
                     package.write(path, relative)
         archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
         resource = work / "payload.rc"
-        icon = source.parents[1] / "branding/porthole/app-icons/dark/porthole.ico"
+        icon = source.parents[1] / "branding/porthole/app-icons/desktop/porthole.ico"
         archive_name, icon_name = archive.as_posix(), icon.as_posix()
         if any(character in name for name in (archive_name, icon_name) for character in '"\n\r'):
             raise ValueError("Resource paths cannot contain quotes or newlines")

@@ -411,6 +411,7 @@ static bool save_phone_key(ph_origin *o, const char *key)
     memcpy(phone->seed, o->token, sizeof phone->seed);
     snprintf(phone->remote, sizeof phone->remote, "%s", o->phone_name);
     next.selected = next.count++;
+    memcpy(next.last_connected, phone->id, sizeof next.last_connected);
     if (!ph_paired_phones_save(&next))
         return false;
     o->phones = next;
@@ -1516,6 +1517,17 @@ static void serve_client(ph_origin *o, int fd)
                  encoded);
     if (!send_all(fd, welcome, (size_t)welcome_len))
         goto done;
+    pthread_mutex_lock(&o->lock);
+    const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
+    if (paired_client(o) && phone && strcmp(o->phones.last_connected, phone->id)) {
+        ph_paired_phones next = o->phones;
+        memcpy(next.last_connected, phone->id, sizeof next.last_connected);
+        if (ph_paired_phones_save(&next))
+            o->phones = next;
+        else
+            PH_LOGW("couldn't save the last connected iPhone");
+    }
+    pthread_mutex_unlock(&o->lock);
     PH_LOGI("photo pull: iPhone connected");
     while (!o->stop) {
         uint64_t hash;
@@ -2133,6 +2145,7 @@ ph_origin *ph_origin_start(char *hint, size_t hint_len, ph_origin_start_status *
     o->apns_enabled = ph_apns_load(&o->apns);
     atomic_init(&o->stop, false);
     ph_paired_phones_load(&o->phones);
+    o->phones.selected = ph_paired_phones_find(&o->phones, o->phones.last_connected);
     use_selected_phone(o);
     if (o->phones.selected < 0) {
         if (!make_token(o->token, sizeof o->token)) {
@@ -2231,6 +2244,8 @@ static void invalidate_session(ph_origin *o)
 
 static void remove_phone(ph_paired_phones *phones, int i)
 {
+    if (!strcmp(phones->last_connected, phones->items[i].id))
+        phones->last_connected[0] = 0;
     ph_paired_phones_revoke(phones, phones->items[i].id);
     memmove(phones->items + i, phones->items + i + 1,
             (size_t)(phones->count - i - 1) * sizeof phones->items[0]);
