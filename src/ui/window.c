@@ -35,7 +35,7 @@
 #define WAITING_H 680
 #define MIN_WINDOW_W 320
 #define MIN_WINDOW_H 320
-#define RESIZE_EDGE_PX 12
+#define RESIZE_EDGE_PX 6
 #define RAIL_W 60
 #define TRANSFERS_W 300
 /* Settings beside a short (landscape) picture makes the window at least this tall. */
@@ -52,6 +52,7 @@ struct ph_window {
     HWND hwnd;
     BOOL (WINAPI *is_arranged)(HWND);
     bool native_buttons;
+    int caption_hover, caption_press;
 #endif
     ph_workspace_action workspace_action;
     ph_workspace_view page;
@@ -169,8 +170,7 @@ static int caption_reserve(const ph_window *w)
     if (w->native_buttons && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))
         return 0;
 #endif
-    /* DWM's three buttons take up to 138 points, plus the resize border. */
-    return native_caption(w) ? 152 : 120;
+    return native_caption(w) ? 3 * 46 : 3 * 40;
 }
 
 enum {
@@ -1324,9 +1324,9 @@ static int bar_output_px(int layout_h, int out_h)
     return bar;
 }
 
-static void chrome_buttons(int win_w, SDL_Rect buttons[3])
+static void chrome_buttons(const ph_window *w, int win_w, SDL_Rect buttons[3])
 {
-    int btn = 40;
+    int btn = caption_reserve(w) / 3;
     for (int i = 0; i < 3; i++)
         buttons[i] = (SDL_Rect){win_w - (3 - i) * btn, 0, btn, PH_WINDOW_BAR_PX};
 }
@@ -1421,13 +1421,9 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
     if (x < 0 || x >= win_w || y < 0 || y >= win_h) return CHROME_NONE;
     int top = PH_WINDOW_BAR_PX;
     if (y < top) {
-        if (native_caption(w) && x >= win_w - caption_reserve(w))
-            return CHROME_PANEL;
-        if (!native_caption(w)) {
-            chrome_buttons(win_w, buttons);
-            for (int i = 0; caption_reserve(w) && i < 3; i++)
-                if (SDL_PointInRect(&point, &buttons[i])) return CHROME_MIN + i;
-        }
+        chrome_buttons(w, win_w, buttons);
+        for (int i = 0; i < 3; i++)
+            if (SDL_PointInRect(&point, &buttons[i])) return CHROME_MIN + i;
         if (mirror_chrome(w)) {
             SDL_Rect record = {live_settings_box(w, win_w).x - 32, 3, 28, 26};
             if (w->recording && SDL_PointInRect(&point, &record))
@@ -1783,7 +1779,6 @@ static void draw_bar(ph_window *w, int width, int height)
     bool live = mirror_chrome(w);
     (void)height;
     bool dark = ph_workspace_dark(w->workspace);
-    bool system_caption = native_caption(w);
     chrome_colors ui = chrome_theme(dark);
     rounded(w->renderer, (SDL_Rect){0, 0, width, PH_WINDOW_BAR_PX}, 0, ui.bar);
     const int logo_height = PH_WINDOW_BAR_PX - 8;
@@ -1864,13 +1859,20 @@ static void draw_bar(ph_window *w, int width, int height)
             rounded(w->renderer, buttons[1], 0, ui.hover);
         draw_text(w->renderer, "?", buttons[1].x + 12, 6, 20, 1, ui.muted);
     }
-    if (!system_caption && caption_reserve(w)) {
+    if (caption_reserve(w)) {
         SDL_Rect buttons[3];
-        chrome_buttons(width, buttons);
+        chrome_buttons(w, width, buttons);
+        int hover = w->chrome_hover;
         bool maximized = (SDL_GetWindowFlags(w->window) & SDL_WINDOW_MAXIMIZED) != 0;
+#ifdef _WIN32
+        if (native_caption(w)) {
+            hover = w->caption_hover;
+            maximized = IsZoomed(w->hwnd) != 0;
+        }
+#endif
         for (int i = 0; i < 3; i++) {
             int kind = i + CHROME_MIN;
-            draw_caption_button(w->renderer, kind, buttons[i], w->chrome_hover == kind,
+            draw_caption_button(w->renderer, kind, buttons[i], hover == kind,
                                 maximized, ui.ink, ui.hover);
         }
     }
@@ -2884,6 +2886,12 @@ void ph_window_keep_aspect(ph_window *w)
     int ww, wh, panels, content_w, content_h;
     bool width_moved;
 
+    /* Native Windows drag sizing runs in WM_SIZING. SIZE_CHANGED also arrives
+     * for Snap and cannot distinguish it from a border drag. */
+#ifdef _WIN32
+    if (w && w->native_buttons)
+        return;
+#endif
     if (!w || !w->has_picture || w->pairing_visible || !w->texture ||
         w->screen.w < 2 || w->screen.h < 2 || system_placed(w))
         return;
@@ -2924,9 +2932,7 @@ void ph_window_keep_aspect(ph_window *w)
     w->sized_h = wh;
 }
 
-/* While the phone picture is showing, only the right edge and bottom-right corner
- * resize. The left and bottom edges stay free for Back and Home. The connect screen
- * resizes from every edge. */
+/* Leave a narrow window border so the inner edges of the phone remain usable. */
 static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void *data)
 {
     const ph_window *w = data;
@@ -2937,12 +2943,12 @@ static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void 
                (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)))
         return SDL_HITTEST_NORMAL;
     SDL_GetWindowSize(window, &ww, &wh);
-    if (ww < 1 || wh < 1)
+    if (p->x < 0 || p->y < 0 || p->x >= ww || p->y >= wh)
         return SDL_HITTEST_NORMAL;
-    int edge = ph_display_units(RESIZE_EDGE_PX, w->content_scale);
+    int edge = ph_display_units(native_caption(w) ? RESIZE_EDGE_PX : 12, w->content_scale);
     right = p->x >= ww - edge;
     bottom = p->y >= wh - edge;
-    if (mirror_chrome(w)) {
+    if (!native_caption(w) && mirror_chrome(w)) {
         if (right && bottom)
             return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
         if (right && p->y >= ph_display_units(PH_WINDOW_BAR_PX, w->content_scale))
@@ -4122,10 +4128,95 @@ static void dispatch_workspace_action(ph_window *w)
 #ifdef _WIN32
 #define CAPTION_STYLE (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
 
-static HRESULT extend_caption(HWND window, bool visible, UINT dpi)
+static LRESULT windows_client_hit(ph_window *w, POINT point)
 {
-    MARGINS frame = {.cyTopHeight = visible ? MulDiv(PH_WINDOW_BAR_PX, (int)dpi, 96) : 0};
-    return DwmExtendFrameIntoClientArea(window, &frame);
+    RECT client;
+    int width, height;
+    if (!GetClientRect(w->hwnd, &client) || !PtInRect(&client, point))
+        return HTNOWHERE;
+    layout_size(w, &width, &height);
+    /* Round down so the last client pixel stays inside the resize border at high DPI. */
+    int x = (int)((int64_t)point.x * width / client.right);
+    int y = (int)((int64_t)point.y * height / client.bottom);
+    SDL_Point local = {ph_display_units(x, w->content_scale), ph_display_units(y, w->content_scale)};
+    switch (hit_edges(w->window, &local, w)) {
+    case SDL_HITTEST_RESIZE_TOPLEFT: return HTTOPLEFT;
+    case SDL_HITTEST_RESIZE_TOP: return HTTOP;
+    case SDL_HITTEST_RESIZE_TOPRIGHT: return HTTOPRIGHT;
+    case SDL_HITTEST_RESIZE_RIGHT: return HTRIGHT;
+    case SDL_HITTEST_RESIZE_BOTTOMRIGHT: return HTBOTTOMRIGHT;
+    case SDL_HITTEST_RESIZE_BOTTOM: return HTBOTTOM;
+    case SDL_HITTEST_RESIZE_BOTTOMLEFT: return HTBOTTOMLEFT;
+    case SDL_HITTEST_RESIZE_LEFT: return HTLEFT;
+    default: break;
+    }
+    switch (chrome_at(w, width, height, x, y)) {
+    case CHROME_MIN: return HTMINBUTTON;
+    case CHROME_MAX: return HTMAXBUTTON; /* Windows owns the Snap flyout. */
+    case CHROME_CLOSE: return HTCLOSE;
+    case CHROME_DRAG: return HTCAPTION;
+    default: return HTCLIENT;
+    }
+}
+
+static int caption_chrome(WPARAM hit)
+{
+    switch (hit) {
+    case HTMINBUTTON: return CHROME_MIN;
+    case HTMAXBUTTON: return CHROME_MAX;
+    case HTCLOSE: return CHROME_CLOSE;
+    default: return CHROME_NONE;
+    }
+}
+
+static void caption_hover(ph_window *w, int button)
+{
+    if (w->caption_hover != button) {
+        w->caption_hover = button;
+        InvalidateRect(w->hwnd, NULL, FALSE);
+    }
+}
+
+static bool windows_size_mirror(ph_window *w, WPARAM edge, RECT *rect)
+{
+    if (!w->has_picture || !w->texture || w->pairing_visible || w->settings_height_expansion ||
+        w->screen.w < 2 || w->screen.h < 2 || !ph_workspace_keep_aspect(w->workspace) || system_placed(w))
+        return false;
+
+    UINT dpi = GetDpiForWindow(w->hwnd);
+    int bar = MulDiv(PH_WINDOW_BAR_PX, (int)dpi, 96);
+    int panels = MulDiv(side_panels_w(w), (int)dpi, 96);
+    int width = rect->right - rect->left, height = rect->bottom - rect->top;
+    if (width <= panels || height <= bar)
+        return false;
+
+    /* Size the orthogonal side during an edge drag. On a corner drag, fit
+     * inside both requested sides while keeping the opposite corner fixed. */
+    bool width_drives = edge == WMSZ_LEFT || edge == WMSZ_RIGHT;
+    if (edge != WMSZ_LEFT && edge != WMSZ_RIGHT && edge != WMSZ_TOP && edge != WMSZ_BOTTOM)
+        width_drives = (int64_t)(width - panels) * w->screen.h <= (int64_t)(height - bar) * w->screen.w;
+    if (width_drives)
+        height = MulDiv(width - panels, w->screen.h, w->screen.w) + bar;
+    else
+        width = MulDiv(height - bar, w->screen.w, w->screen.h) + panels;
+
+    int min_w, min_h;
+    SDL_GetWindowMinimumSize(w->window, &min_w, &min_h);
+    MONITORINFO monitor = {.cbSize = sizeof monitor};
+    if (width < MulDiv(min_w, (int)dpi, 96) || height < MulDiv(min_h, (int)dpi, 96) ||
+        (GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &monitor) &&
+         (width > monitor.rcWork.right - monitor.rcWork.left || height > monitor.rcWork.bottom - monitor.rcWork.top)))
+        return false;
+
+    if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
+        rect->left = rect->right - width;
+    else
+        rect->right = rect->left + width;
+    if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT)
+        rect->top = rect->bottom - height;
+    else
+        rect->bottom = rect->top + height;
+    return true;
 }
 
 static bool install_native_caption(ph_window *w)
@@ -4133,12 +4224,8 @@ static bool install_native_caption(ph_window *w)
     HWND window = w->hwnd;
     if (!SetWindowSubclass(window, native_caption_proc, 2, (DWORD_PTR)w))
         return false;
-    if (FAILED(extend_caption(window, true, GetDpiForWindow(window)))) {
-        RemoveWindowSubclass(window, native_caption_proc, 2);
-        return false;
-    }
     LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
-    SetWindowLongPtrW(window, GWL_STYLE, style | CAPTION_STYLE);
+    SetWindowLongPtrW(window, GWL_STYLE, (style & ~(LONG_PTR)WS_POPUP) | CAPTION_STYLE);
     SetWindowPos(window, NULL, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     return true;
@@ -4154,18 +4241,13 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
         w->hwnd = NULL;
         w->native_buttons = false;
     } else if (message == WM_STYLECHANGING && wp == (WPARAM)GWL_STYLE && !fullscreen) {
-        /* SDL keeps borderless client coordinates. Restore the system button
-         * styles on this window when SDL returns from full screen. */
-        ((STYLESTRUCT *)lp)->styleNew |= CAPTION_STYLE;
-    } else if (message == WM_STYLECHANGED && wp == (WPARAM)GWL_STYLE) {
-        const STYLESTRUCT *styles = (const STYLESTRUCT *)lp;
-        if ((styles->styleOld ^ styles->styleNew) & WS_CAPTION)
-            extend_caption(window, !fullscreen, GetDpiForWindow(window));
-    } else if (message == WM_DPICHANGED || message == WM_DWMCOMPOSITIONCHANGED) {
-        extend_caption(window, !fullscreen, message == WM_DPICHANGED ? HIWORD(wp) : GetDpiForWindow(window));
+        /* Keep SDL's borderless client coordinates and Windows' ordinary
+         * top-level window behavior when leaving full screen. */
+        STYLESTRUCT *style = (STYLESTRUCT *)lp;
+        style->styleNew = (style->styleNew & ~(DWORD)WS_POPUP) | CAPTION_STYLE;
     } else if (!fullscreen && message == WM_NCCALCSIZE && wp) {
-        /* Keep the standard buttons over the extended client. On maximize,
-         * keep the client inside the work area, including the in-app controls. */
+        /* Draw the entire bar in SDL. A Direct3D backbuffer covers the system
+         * glyphs in an extended frame, even when they are still clickable. */
         NCCALCSIZE_PARAMS *params = (NCCALCSIZE_PARAMS *)lp;
         if (IsZoomed(window)) {
             MONITORINFO monitor = {.cbSize = sizeof monitor};
@@ -4176,25 +4258,53 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
                 params->rgrc[0] = visible;
         }
         return 0;
-    } else if (!fullscreen) {
-        LRESULT result;
-        if (DwmDefWindowProc(window, message, wp, lp, &result))
-            return result;
-        if (message == WM_NCHITTEST) {
-            POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            RECT client;
-            int width, height;
-            layout_size(w, &width, &height);
-            if (width > 0 && height > 0 && ScreenToClient(window, &point) &&
-                GetClientRect(window, &client) && PtInRect(&client, point)) {
-                int x = (int)((int64_t)point.x * width / client.right);
-                int y = (int)((int64_t)point.y * height / client.bottom);
-                SDL_Point edge = {ph_display_units(x, w->content_scale),
-                                  ph_display_units(y, w->content_scale)};
-                if (y < PH_WINDOW_BAR_PX && hit_edges(w->window, &edge, w) == SDL_HITTEST_NORMAL)
-                    return chrome_at(w, width, height, x, y) == CHROME_DRAG ? HTCAPTION : HTCLIENT;
-            }
+    } else if (!fullscreen && message == WM_NCHITTEST) {
+        POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (ScreenToClient(window, &point)) {
+            LRESULT hit = windows_client_hit(w, point);
+            if (hit != HTNOWHERE)
+                return hit;
         }
+    } else if (!fullscreen && message == WM_SIZING && windows_size_mirror(w, wp, (RECT *)lp)) {
+        return TRUE;
+    } else if (!fullscreen && message == WM_NCMOUSEMOVE) {
+        TRACKMOUSEEVENT track = {sizeof track, TME_NONCLIENT | TME_LEAVE, window, 0};
+        int button = caption_chrome(wp);
+        if (button && !w->caption_hover)
+            TrackMouseEvent(&track);
+        caption_hover(w, button);
+    } else if (!fullscreen && message == WM_NCLBUTTONDOWN && caption_chrome(wp)) {
+        w->caption_press = caption_chrome(wp);
+        caption_hover(w, w->caption_press);
+        SetCapture(window);
+        return 0;
+    } else if (w->caption_press && (message == WM_MOUSEMOVE || message == WM_LBUTTONUP ||
+                                    message == WM_NCLBUTTONUP)) {
+        POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (message == WM_NCLBUTTONUP)
+            ScreenToClient(window, &point);
+        int hit = caption_chrome(windows_client_hit(w, point));
+        int button = hit == w->caption_press ? hit : CHROME_NONE;
+        caption_hover(w, button);
+        if (message != WM_MOUSEMOVE) {
+            w->caption_press = CHROME_NONE;
+            if (GetCapture() == window)
+                ReleaseCapture();
+            UINT command = button == CHROME_MIN ? SC_MINIMIZE : button == CHROME_CLOSE ? SC_CLOSE :
+                           button == CHROME_MAX ? (IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE) : 0;
+            if (command)
+                PostMessageW(window, WM_SYSCOMMAND, command, 0);
+        }
+        return 0;
+    } else if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED ||
+               (message == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE)) {
+        bool pressed = w->caption_press != CHROME_NONE;
+        w->caption_press = CHROME_NONE;
+        caption_hover(w, CHROME_NONE);
+        if (pressed && message != WM_CAPTURECHANGED && GetCapture() == window)
+            ReleaseCapture();
+    } else if (message == WM_NCMOUSELEAVE) {
+        caption_hover(w, CHROME_NONE);
     }
     return DefSubclassProc(window, message, wp, lp);
 }

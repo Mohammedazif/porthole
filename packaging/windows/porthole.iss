@@ -53,14 +53,14 @@ Source: "{#BuildDir}\explorer-assets\*.png"; DestDir: "{app}\explorer-assets"; F
 [Icons]
 Name: "{group}\Porthole"; Filename: "{app}\porthole.exe"; WorkingDir: "{app}"
 Name: "{group}\Uninstall Porthole"; Filename: "{uninstallexe}"
-Name: "{commonstartup}\Porthole"; Filename: "{app}\porthole.exe"; WorkingDir: "{app}"; Tasks: startwithwindows
+Name: "{commonstartup}\Porthole"; Filename: "{app}\porthole.exe"; Parameters: "--start-in-tray"; WorkingDir: "{app}"; Tasks: startwithwindows
 
 [Tasks]
 Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"
 
 [Messages]
 WizardSelectTasks=Installation options
-SelectTasksDesc=Choose whether to open the app automatically at sign-in.
+SelectTasksDesc=Choose whether Porthole starts in the system tray at sign-in.
 ReadyMemoTasks=Installation options
 FinishedHeadingLabel=Porthole is installed
 FinishedLabel=Porthole is ready to pair with your iPhone.
@@ -223,7 +223,7 @@ begin
   WizardForm.TasksList.Visible := False;
   WizardForm.SelectTasksLabel.Visible := False;
   StartupSwitch := AddOption(StartupTitle,
-    'Opens the app automatically when anyone signs in to this PC.', ScaleY(14));
+    'Starts in the system tray when anyone signs in to this PC.', ScaleY(14));
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

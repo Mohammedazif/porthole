@@ -2362,9 +2362,13 @@ static int general_settings(ph_workspace *u, int x, int y, int width, bool inlin
                    "Keep transfers available when you close the window.",
 #endif
                    UI_TRAY, u->tray),
-        toggle_row("Launch at sign-in", u->launch_managed
-                       ? "Managed by the Windows installer for all users."
-                       : "Start Porthole automatically when you sign in.",
+        toggle_row("Launch at sign-in",
+#ifdef _WIN32
+                   u->launch_managed ? "Starts in the system tray. Managed by the Windows installer for all users."
+                                     : "Start in the system tray when you sign in.",
+#else
+                   "Start Porthole automatically when you sign in.",
+#endif
                    UI_SIGN_IN, u->launch_at_sign_in || u->launch_managed)
     };
     rows[1].enabled = !u->launch_managed;

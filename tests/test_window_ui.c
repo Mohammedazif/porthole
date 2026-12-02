@@ -614,41 +614,126 @@ static void test_multiformat_clipboard(HWND window)
     ph_hostclip_shutdown();
 }
 
-static void test_windows_caption(SDL_Window *native, HWND window)
+static LRESULT windows_hit_at(HWND window, POINT point)
+{
+    CHECK(ClientToScreen(window, &point));
+    return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
+}
+
+static void test_caption_pixels(SDL_Window *native, int center)
+{
+    SDL_Renderer *renderer = SDL_GetRenderer(native);
+    int width, height, output_w, output_h;
+    SDL_GetWindowSize(native, &width, &height);
+    CHECK(SDL_GetRendererOutputSize(renderer, &output_w, &output_h) == 0);
+    SDL_Rect box = {(width - center - 9) * output_w / width, 7 * output_h / height,
+                    18 * output_w / width, 18 * output_h / height};
+    SDL_Surface *pixels = SDL_CreateRGBSurfaceWithFormat(0, box.w, box.h, 32, SDL_PIXELFORMAT_RGBA32);
+    CHECK(pixels && SDL_RenderReadPixels(renderer, &box, pixels->format->format,
+                                        pixels->pixels, pixels->pitch) == 0);
+    Uint8 low = 255, high = 0;
+    for (int y = 0; y < pixels->h; y++) {
+        for (int x = 0; x < pixels->w; x++) {
+            Uint8 red = pixel_red(pixels, x, y);
+            low = SDL_min(low, red);
+            high = SDL_max(high, red);
+        }
+    }
+    SDL_FreeSurface(pixels);
+    CHECK(high - low > 100);
+}
+
+static void click_windows_caption(HWND window, WPARAM button, POINT point)
+{
+    POINT screen = point;
+    CHECK(ClientToScreen(window, &screen));
+    SendMessageW(window, WM_NCLBUTTONDOWN, button, MAKELPARAM(screen.x, screen.y));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+    SDL_PumpEvents();
+}
+
+static void check_windows_caption(SDL_Window *native, HWND window, POINT points[3])
 {
     RECT client;
-    POINT origin = {0, 0};
-    CHECK(GetClientRect(window, &client) && ClientToScreen(window, &origin));
+    CHECK(GetClientRect(window, &client));
     int width, height;
     SDL_GetWindowSize(native, &width, &height);
     CHECK(width > 170 && height > PH_WINDOW_BAR_PX);
-    bool minimize = false, maximize = false, close = false;
-    int right = origin.x + client.right;
-    int left = right - client.right * 152 / width;
-    int y = origin.y + client.bottom * (PH_WINDOW_BAR_PX / 2) / height;
-    for (int x = left; x < right; x += 3) {
-        LRESULT hit = SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(x, y));
-        minimize |= hit == HTMINBUTTON;
-        maximize |= hit == HTMAXBUTTON;
-        close |= hit == HTCLOSE;
+    const int offsets[] = {115, 69, 23};
+    const LRESULT buttons[] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
+    for (int i = 0; i < 3; i++) {
+        points[i] = (POINT){client.right * (width - offsets[i]) / width,
+                            client.bottom * (PH_WINDOW_BAR_PX / 2) / height};
+        CHECK(windows_hit_at(window, points[i]) == buttons[i]);
+        test_caption_pixels(native, offsets[i]);
     }
-    CHECK(minimize && maximize && close);
+}
 
-    SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+static void test_windows_caption(SDL_Window *native, HWND window)
+{
+    POINT points[3];
+    check_windows_caption(native, window, points);
+    click_windows_caption(window, HTMAXBUTTON, points[1]);
     CHECK(IsZoomed(window));
     SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
     CHECK(!IsZoomed(window));
-    SendMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    click_windows_caption(window, HTMINBUTTON, points[0]);
     CHECK(IsIconic(window));
     SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
     CHECK(!IsIconic(window) && !IsZoomed(window));
-    SDL_PumpEvents();
-    puts("Native Windows caption maximize, minimize and restore passed");
+
+    click_windows_caption(window, HTCLOSE, points[2]);
+    SDL_Event event;
+    bool closed = false;
+    while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_WINDOWEVENT, SDL_WINDOWEVENT) == 1)
+        if (event.window.windowID == SDL_GetWindowID(native) && event.window.event == SDL_WINDOWEVENT_CLOSE)
+            closed = true;
+    CHECK(closed);
+    puts("Windows caption pixels, hit targets, maximize, minimize, restore and close passed");
+}
+
+static void test_windows_mirror_sizing(ph_window *w, SDL_Window *native, HWND hwnd, const AVFrame *frame)
+{
+    ph_rect square = {0, 0, frame->width, frame->width};
+    CHECK(frame->height >= frame->width);
+    ph_window_present(w, frame, &square);
+    SDL_SetWindowSize(native, 493, 420);
+    ph_window_keep_aspect(w); /* An OS placement sends SIZE_CHANGED without a border drag. */
+    int width, height;
+    SDL_GetWindowSize(native, &width, &height);
+    CHECK(width == 493 && height == 420);
+    ph_window_redraw(w);
+    POINT buttons[3];
+    check_windows_caption(native, hwnd, buttons);
+
+    RECT client;
+    CHECK(GetClientRect(hwnd, &client));
+    CHECK(windows_hit_at(hwnd, (POINT){0, client.bottom / 2}) == HTLEFT);
+    CHECK(windows_hit_at(hwnd, (POINT){client.right - 1, client.bottom / 2}) == HTRIGHT);
+    CHECK(windows_hit_at(hwnd, (POINT){client.right / 2, 0}) == HTTOP);
+    CHECK(windows_hit_at(hwnd, (POINT){client.right / 2, client.bottom - 1}) == HTBOTTOM);
+    CHECK(windows_hit_at(hwnd, (POINT){0, 0}) == HTTOPLEFT);
+    CHECK(windows_hit_at(hwnd, (POINT){client.right - 1, client.bottom - 1}) == HTBOTTOMRIGHT);
+
+    int dpi = (int)GetDpiForWindow(hwnd);
+    int bar = MulDiv(PH_WINDOW_BAR_PX, dpi, 96);
+    RECT proposed = {0, 0, MulDiv(430, dpi, 96), MulDiv(405, dpi, 96)};
+    const WPARAM edges[] = {WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_BOTTOM};
+    for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
+        RECT drag = proposed;
+        CHECK(SendMessageW(hwnd, WM_SIZING, edges[i], (LPARAM)&drag) == TRUE);
+        CHECK(drag.bottom - drag.top == drag.right - drag.left + bar);
+        CHECK(edges[i] == WMSZ_LEFT ? drag.right == proposed.right : drag.left == proposed.left);
+        CHECK(edges[i] == WMSZ_TOP ? drag.bottom == proposed.bottom : drag.top == proposed.top);
+    }
+    ph_window_clear(w);
+    puts("Windows mirror preserves OS placements and resizes from all edges");
 }
 
 static void windows_visual_review(ph_window *w, SDL_Window *native, const char *dir)
 {
     test_windows_accessibility(w, native);
+    ph_window_redraw(w);
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     CHECK(SDL_GetWindowWMInfo(native, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
@@ -876,6 +961,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     }
     ph_rect screen = {0, 0, 360, 780};
     ph_window_set_status(w, true, true, "on");
+    test_windows_mirror_sizing(w, native, info.info.win.window, frame);
     ph_window_present(w, frame, &screen);
     screenshot(w, dir, "sharing");
     ph_window_open_settings(w);

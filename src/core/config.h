@@ -22,5 +22,8 @@ bool ph_config_write_line(const char *name, const char *line);
 bool ph_config_launch_at_sign_in(void);
 bool ph_config_set_launch_at_sign_in(bool enabled);
 bool ph_config_launch_managed(void);
+#ifdef _WIN32
+void ph_config_upgrade_launch_at_sign_in(void);
+#endif
 
 #endif

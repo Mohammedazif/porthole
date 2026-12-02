@@ -13,7 +13,10 @@
 #include <wchar.h>
 
 #define TRAY_CALLBACK (WM_APP + 41)
+#define TRAY_SHOW_WINDOW (WM_APP + 42)
 #define TRAY_ID 1
+
+static const wchar_t tray_class[] = L"PortholeTray";
 
 struct ph_wintray {
     HWND hwnd;
@@ -79,6 +82,10 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             t->pending = PH_WINTRAY_SHOW_RECEIVED_FILE;
         return 0;
     }
+    if (t && msg == TRAY_SHOW_WINDOW) {
+        t->pending = PH_WINTRAY_SHOW;
+        return 0;
+    }
     /* Explorer restarted: the icon must be added again. */
     if (t && t->taskbar_created && msg == t->taskbar_created) {
         Shell_NotifyIconW(NIM_ADD, &t->icon);
@@ -88,9 +95,23 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+bool ph_wintray_activate_existing(bool show_window)
+{
+    HWND window = FindWindowW(tray_class, NULL);
+    if (!window)
+        return false;
+    if (!show_window)
+        return true;
+
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    if (process)
+        AllowSetForegroundWindow(process);
+    return PostMessageW(window, TRAY_SHOW_WINDOW, 0, 0) != 0;
+}
+
 ph_wintray *ph_wintray_create(void)
 {
-    static const wchar_t *const klass = L"PortholeTray";
     WNDCLASSW wc = {0};
     HINSTANCE inst = GetModuleHandleW(NULL);
     ph_wintray *t = calloc(1, sizeof *t);
@@ -99,10 +120,10 @@ ph_wintray *ph_wintray_create(void)
         return NULL;
     wc.lpfnWndProc = tray_proc;
     wc.hInstance = inst;
-    wc.lpszClassName = klass;
+    wc.lpszClassName = tray_class;
     RegisterClassW(&wc); /* fails harmlessly when already registered */
     /* A hidden top-level window: message-only windows miss TaskbarCreated. */
-    t->hwnd = CreateWindowExW(0, klass, L"Porthole", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
+    t->hwnd = CreateWindowExW(0, tray_class, L"Porthole", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!t->hwnd) {
         free(t);
         return NULL;

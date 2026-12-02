@@ -130,6 +130,7 @@ bool ph_config_write_line(const char *name, const char *line)
 
 #ifdef _WIN32
 static const wchar_t startup_key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+enum { STARTUP_COMMAND_SIZE = 261 };
 
 bool ph_config_launch_managed(void)
 {
@@ -143,25 +144,46 @@ bool ph_config_launch_managed(void)
            GetFileAttributesW(link) != INVALID_FILE_ATTRIBUTES;
 }
 
-static bool startup_command(wchar_t command[261])
+static bool startup_command(wchar_t command[STARTUP_COMMAND_SIZE], bool tray)
 {
-    DWORD length = GetModuleFileNameW(NULL, command + 1, 259);
-    if (!length || length >= 259)
+    const wchar_t *end = tray ? L"\" --start-in-tray" : L"\"";
+    DWORD capacity = (DWORD)(STARTUP_COMMAND_SIZE - 1 - wcslen(end));
+    DWORD length = GetModuleFileNameW(NULL, command + 1, capacity);
+    if (!length || length >= capacity)
         return false;
     command[0] = L'"';
-    command[length + 1] = L'"';
-    command[length + 2] = L'\0';
+    wcscpy(command + length + 1, end);
     return true;
+}
+
+static bool read_startup_command(wchar_t saved[STARTUP_COMMAND_SIZE])
+{
+    DWORD size = STARTUP_COMMAND_SIZE * sizeof *saved;
+    return RegGetValueW(HKEY_CURRENT_USER, startup_key, L"Porthole", RRF_RT_REG_SZ,
+                        NULL, saved, &size) == ERROR_SUCCESS;
+}
+
+static bool write_startup_command(void)
+{
+    wchar_t command[STARTUP_COMMAND_SIZE];
+    return startup_command(command, true) &&
+           RegSetKeyValueW(HKEY_CURRENT_USER, startup_key, L"Porthole", REG_SZ, command,
+                           (DWORD)((wcslen(command) + 1) * sizeof *command)) == ERROR_SUCCESS;
+}
+
+void ph_config_upgrade_launch_at_sign_in(void)
+{
+    wchar_t saved[STARTUP_COMMAND_SIZE], legacy[STARTUP_COMMAND_SIZE];
+    if (read_startup_command(saved) && startup_command(legacy, false) && _wcsicmp(saved, legacy) == 0)
+        write_startup_command();
 }
 
 bool ph_config_launch_at_sign_in(void)
 {
-    wchar_t command[261], saved[261];
-    DWORD size = sizeof saved;
-    return startup_command(command) &&
-           RegGetValueW(HKEY_CURRENT_USER, startup_key, L"Porthole", RRF_RT_REG_SZ,
-                        NULL, saved, &size) == ERROR_SUCCESS &&
-           _wcsicmp(command, saved) == 0;
+    wchar_t command[STARTUP_COMMAND_SIZE], saved[STARTUP_COMMAND_SIZE];
+    return read_startup_command(saved) &&
+           ((startup_command(command, true) && _wcsicmp(command, saved) == 0) ||
+            (startup_command(command, false) && _wcsicmp(command, saved) == 0));
 }
 
 bool ph_config_set_launch_at_sign_in(bool enabled)
@@ -172,11 +194,7 @@ bool ph_config_set_launch_at_sign_in(bool enabled)
         LSTATUS status = RegDeleteKeyValueW(HKEY_CURRENT_USER, startup_key, L"Porthole");
         return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
     }
-    wchar_t command[261];
-    if (!startup_command(command))
-        return false;
-    return RegSetKeyValueW(HKEY_CURRENT_USER, startup_key, L"Porthole", REG_SZ, command,
-                           (DWORD)((wcslen(command) + 1) * sizeof *command)) == ERROR_SUCCESS;
+    return write_startup_command();
 }
 #else
 bool ph_config_launch_managed(void)

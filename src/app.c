@@ -5003,7 +5003,7 @@ static void follow_tray(app *a, bool *running)
     case PH_WINTRAY_NONE:
         break;
     case PH_WINTRAY_SHOW:
-        SDL_ShowWindow(native);
+        ph_window_show(a->win);
         SDL_RestoreWindow(native);
         SDL_RaiseWindow(native);
         break;
@@ -5248,7 +5248,10 @@ int ph_app_run(const ph_app_options *opt)
     if (!explorer_enabled)
         PH_LOGW("could not attach the Explorer send handler");
 #endif
-    ph_window_show(a.win);
+    if (!opt->start_in_tray || !a.tray || opt->setup)
+        ph_window_show(a.win);
+    else
+        PH_LOGI("started in the system tray");
     if (opt->usb && pthread_create(&a.usb_thread, NULL, usb_thread_main, &a) == 0)
         a.usb_started = true;
     else if (opt->usb)

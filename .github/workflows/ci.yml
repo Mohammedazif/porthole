@@ -315,6 +315,7 @@ jobs:
         run: |
           $installer = Get-Item 'out\windows-installer\*-Setup.exe'
           $destination = Join-Path $env:RUNNER_TEMP 'Porthole installer test'
+          $program = Join-Path $destination 'porthole.exe'
           $startupShortcut = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Porthole.lnk'
           $firewallRules = @('Porthole Installed TCP', 'Porthole Installed UDP', 'Porthole Installed mDNS')
           $installArguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
@@ -322,6 +323,11 @@ jobs:
           $installed = Start-Process -FilePath $installer.FullName -ArgumentList $installArguments -Wait -PassThru
           if ($installed.ExitCode -ne 0) { throw "Installation failed: $($installed.ExitCode)" }
           if (!(Test-Path $startupShortcut)) { throw 'The sign-in option did not install its shortcut' }
+          $shell = New-Object -ComObject WScript.Shell
+          $startup = $shell.CreateShortcut($startupShortcut)
+          if ($startup.TargetPath -ne $program -or $startup.Arguments -ne '--start-in-tray') {
+            throw 'The sign-in shortcut does not start Porthole in the system tray'
+          }
           foreach ($name in $firewallRules) {
             if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) {
               throw "Setup created a firewall rule: $name"
@@ -333,7 +339,7 @@ jobs:
             if ($hash -ne $file.sha256) { throw "Installed file differs: $($file.path)" }
           }
           $versionLog = Join-Path $env:RUNNER_TEMP 'porthole-version.txt'
-          $app = Start-Process -FilePath (Join-Path $destination 'porthole.exe') -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionLog
+          $app = Start-Process -FilePath $program -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionLog
           $version = Get-Content $versionLog -Raw
           if ($app.ExitCode -ne 0 -or $version -notmatch '^Porthole \d+\.\d+\.\d+') {
             throw "Installed Porthole failed: $($app.ExitCode) $version"
@@ -348,14 +354,15 @@ jobs:
           $config = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'Fresh Porthole app data')).FullName
           $env:APPDATA = $config
           $startupLog = Join-Path $env:RUNNER_TEMP 'porthole-startup.txt'
-          $app = Start-Process -FilePath (Join-Path $destination 'porthole.exe') `
-            -ArgumentList '--no-bluetooth', '--no-usb', '--no-setup' -PassThru -RedirectStandardError $startupLog
+          $app = Start-Process -FilePath $program `
+            -ArgumentList $startup.Arguments, '--no-bluetooth', '--no-usb', '--no-setup' -PassThru -RedirectStandardError $startupLog
           try {
             $ready = $false
             for ($attempt = 0; $attempt -lt 40 -and !$app.HasExited; $attempt++) {
               $listener = Get-NetTCPConnection -LocalPort 47731 -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue
               $log = Get-Content $startupLog -Raw
-              if ($listener -and $log -match 'photo pull: listening on \d+\.\d+\.\d+\.\d+:47731') {
+              if ($listener -and $log -match 'photo pull: listening on \d+\.\d+\.\d+\.\d+:47731' -and
+                  $log -match 'started in the system tray') {
                 $ready = $true
                 break
               }
@@ -363,9 +370,28 @@ jobs:
             }
             if (!$ready -or !(Test-Path (Join-Path $config 'Porthole\desktop-identity.pem'))) {
               Get-Content $startupLog
-              throw 'Fresh installation did not start the LAN pairing service'
+              throw 'Tray startup did not start the LAN pairing service'
             }
-            Write-Output 'Fresh installation started the LAN pairing service'
+            $app.Refresh()
+            if ($app.MainWindowHandle -ne [IntPtr]::Zero) {
+              throw 'Porthole opened its main window at sign-in'
+            }
+            Write-Output 'Porthole started the LAN pairing service from the tray'
+            $manualLaunch = Start-Process -FilePath $program -PassThru
+            try {
+              if (!$manualLaunch.WaitForExit(5000) -or $manualLaunch.ExitCode -ne 0) {
+                throw 'Opening Porthole did not reuse the running tray instance'
+              }
+              for ($attempt = 0; $attempt -lt 20 -and $app.MainWindowHandle -eq [IntPtr]::Zero; $attempt++) {
+                Start-Sleep -Milliseconds 250
+                $app.Refresh()
+              }
+              if ($app.MainWindowHandle -eq [IntPtr]::Zero) {
+                throw 'Opening Porthole did not show the existing main window'
+              }
+            } finally {
+              if (!$manualLaunch.HasExited) { Stop-Process -Id $manualLaunch.Id -Force }
+            }
             $upgrade = Start-Process -FilePath $installer.FullName -ArgumentList @(
               '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010',
               '/CLOSEAPPLICATIONS', '/NOFORCECLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS',
@@ -381,6 +407,9 @@ jobs:
             $app.WaitForExit()
           }
           if (!(Test-Path $startupShortcut)) { throw 'An older installation did not pick up the new sign-in default' }
+          if ($shell.CreateShortcut($startupShortcut).Arguments -ne '--start-in-tray') {
+            throw 'The upgrade did not update the sign-in shortcut'
+          }
           $optOut = Start-Process -FilePath $installer.FullName -ArgumentList (
             $installArguments + '/MERGETASKS=!startwithwindows'
           ) -Wait -PassThru

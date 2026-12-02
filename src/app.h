@@ -15,6 +15,7 @@ typedef struct ph_app_options {
     bool pin_required;      /* unknown devices must enter a PIN before mirroring */
     bool four_k;            /* advertise 3840x2160 instead of 1920x1080 */
     bool autostart;         /* write an XDG autostart entry on Linux */
+    bool start_in_tray;    /* keep the main window hidden at Windows sign-in */
     int audio_delay_ms;     /* positive delays PC audio relative to the picture */
     const char *precise_touch; /* host:port of WebDriverAgent, or NULL */
     const char *exe_path;

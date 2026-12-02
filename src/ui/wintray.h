@@ -21,6 +21,10 @@ typedef enum ph_wintray_command {
 
 typedef struct ph_wintray ph_wintray;
 
+#ifdef _WIN32
+/* A standard launch reuses an existing tray instance and can show its window. */
+bool ph_wintray_activate_existing(bool show_window);
+#endif
 ph_wintray *ph_wintray_create(void);
 void ph_wintray_destroy(ph_wintray *tray);
 

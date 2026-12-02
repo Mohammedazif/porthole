@@ -18,6 +18,7 @@
 #endif
 #if defined(_WIN32) && defined(PORTHOLE_HAVE_AIRPLAY)
 #include "files/explorer_share.h"
+#include "ui/wintray.h"
 #endif
 
 static void print_usage(FILE *out, const char *argv0)
@@ -44,6 +45,9 @@ static void print_usage(FILE *out, const char *argv0)
             "      --audio-delay MS  Shift PC audio relative to the picture (-500..500)\n"
             "      --precise-touch HOST:PORT  Optional WebDriverAgent taps (off by default)\n"
             "      --autostart    Write a Linux autostart entry for this executable\n"
+#ifdef _WIN32
+            "      --start-in-tray  Start in the Windows notification area\n"
+#endif
             "      --no-usb       Leave a plugged-in iPhone on its normal USB driver\n"
             "      --ble-helper PATH  Bluetooth helper (Windows executable or Linux Python script)\n"
             "      --send FILE...  Send files to the iPhone through the Porthole already open\n"
@@ -111,6 +115,9 @@ int main(int argc, char **argv)
     int explorer_exit_code;
     if (ph_explorer_command_line(&explorer_exit_code))
         return explorer_exit_code;
+    bool tray_shortcut = argc == 2 && !strcmp(argv[1], "--start-in-tray");
+    if ((argc == 1 || tray_shortcut) && ph_wintray_activate_existing(!tray_shortcut))
+        return 0;
 #endif
 #ifdef _WIN32
     keep_log_file();
@@ -126,6 +133,7 @@ int main(int argc, char **argv)
     bool audio = true;
     bool diagnostics = false, setup = false, auto_setup = false;
     bool pin_required = false, four_k = false, autostart = false, usb = true;
+    bool start_in_tray = false;
     bool absolute_pointer = true; /* both Bluetooth helpers publish the absolute mouse */
     bool pointer_chosen = false;
     int audio_delay_ms = 0;
@@ -175,6 +183,10 @@ int main(int argc, char **argv)
             four_k = true;
         } else if (!strcmp(arg, "--autostart")) {
             autostart = true;
+#ifdef _WIN32
+        } else if (!strcmp(arg, "--start-in-tray")) {
+            start_in_tray = true;
+#endif
         } else if (!strcmp(arg, "--no-usb")) {
             usb = false;
         } else if (!strcmp(arg, "--audio-delay")) {
@@ -231,6 +243,9 @@ int main(int argc, char **argv)
     PH_LOGI("%s %s, receiver name \"%s\"", PORTHOLE_NAME, PORTHOLE_VERSION, name);
 #ifdef PORTHOLE_HAVE_AIRPLAY
     {
+#ifdef _WIN32
+        ph_config_upgrade_launch_at_sign_in();
+#endif
         char *bundled_helper = NULL;
 #if defined(_WIN32) || defined(PORTHOLE_INSTALLED_BLE_HELPER)
         if (!ble_helper) {
@@ -269,6 +284,7 @@ int main(int argc, char **argv)
                               .pin_required = pin_required,
                               .four_k = four_k,
                               .autostart = autostart,
+                              .start_in_tray = start_in_tray,
                               .audio_delay_ms = audio_delay_ms,
                               .precise_touch = precise_touch,
                               .exe_path = argv[0],
@@ -290,6 +306,7 @@ int main(int argc, char **argv)
     (void)pin_required;
     (void)four_k;
     (void)autostart;
+    (void)start_in_tray;
     (void)audio_delay_ms;
     (void)precise_touch;
     (void)ble_helper;
