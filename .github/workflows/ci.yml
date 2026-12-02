@@ -391,6 +391,22 @@ jobs:
               if ($app.MainWindowHandle -eq [IntPtr]::Zero) {
                 throw 'Opening Porthole did not show the existing main window'
               }
+              Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PortholeWindowIcon {
+              [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+              public static extern IntPtr Read(IntPtr window, uint message, UIntPtr kind,
+                  IntPtr unused, uint flags, uint timeout, out UIntPtr result);
+          }
+          '@
+              $smallIcon = $largeIcon = [UIntPtr]::Zero
+              $gotSmall = [PortholeWindowIcon]::Read($app.MainWindowHandle, 0x7f, [UIntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$smallIcon)
+              $gotLarge = [PortholeWindowIcon]::Read($app.MainWindowHandle, 0x7f, [UIntPtr]::new([uint32]1), [IntPtr]::Zero, 2, 2000, [ref]$largeIcon)
+              if ($gotSmall -eq [IntPtr]::Zero -or $gotLarge -eq [IntPtr]::Zero -or $smallIcon -eq [UIntPtr]::Zero -or
+                  $largeIcon -eq [UIntPtr]::Zero -or $smallIcon -eq $largeIcon) {
+                throw 'Porthole did not set separate small and large Windows app icons'
+              }
             } finally {
               if (!$manualLaunch.HasExited) { Stop-Process -Id $manualLaunch.Id -Force }
             }

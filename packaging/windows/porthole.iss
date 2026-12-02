@@ -52,7 +52,7 @@ Source: "{#BuildDir}\explorer-assets\*.png"; DestDir: "{app}\explorer-assets"; F
 
 [Icons]
 Name: "{group}\Porthole"; Filename: "{app}\porthole.exe"; WorkingDir: "{app}"
-Name: "{group}\Uninstall Porthole"; Filename: "{uninstallexe}"
+Name: "{group}\Uninstall Porthole"; Filename: "{uninstallexe}"; IconFilename: "{app}\porthole.exe"
 Name: "{commonstartup}\Porthole"; Filename: "{app}\porthole.exe"; Parameters: "--start-in-tray"; WorkingDir: "{app}"; Tasks: startwithwindows
 
 [Tasks]

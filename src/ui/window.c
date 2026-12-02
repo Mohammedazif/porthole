@@ -61,6 +61,7 @@ struct ph_window {
 #ifdef _WIN32
     ph_accessibility *accessibility;
     HWND hwnd;
+    HICON small_icon, large_icon;
     BOOL (WINAPI *is_arranged)(HWND);
     bool native_buttons, native_sizing;
     int caption_hover, caption_press;
@@ -1312,41 +1313,34 @@ static void draw_diagnostics(ph_window *w, int width, int height, int top)
     dismiss_icon(w->renderer, (SDL_Rect){width - 58, top + 20, 28, 28}, ui.accent_line);
 }
 
-static SDL_Texture *texture_from_rgba(SDL_Renderer *renderer, const unsigned char *pixels,
-                                      int width, int height)
+#ifdef _WIN32
+static bool set_native_window_icons(ph_window *w, UINT dpi)
 {
-    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormatFrom((void *)pixels, width, height, 32,
-                                                             width * 4, SDL_PIXELFORMAT_RGBA32);
-    SDL_Texture *texture;
-
-    if (!surface)
-        return NULL;
-    texture = SDL_CreateTextureFromSurface(renderer, surface);
-    SDL_FreeSurface(surface);
-    if (texture) {
-        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(texture, SDL_ScaleModeLinear);
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    HICON small = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                                   GetSystemMetricsForDpi(SM_CYSMICON, dpi), 0);
+    HICON large = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetricsForDpi(SM_CXICON, dpi),
+                                   GetSystemMetricsForDpi(SM_CYICON, dpi), 0);
+    if (!small || !large) {
+        if (small)
+            DestroyIcon(small);
+        if (large)
+            DestroyIcon(large);
+        return false;
     }
-    return texture;
+    SendMessageW(w->hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    SendMessageW(w->hwnd, WM_SETICON, ICON_BIG, (LPARAM)large);
+    if (w->small_icon)
+        DestroyIcon(w->small_icon);
+    if (w->large_icon)
+        DestroyIcon(w->large_icon);
+    w->small_icon = small;
+    w->large_icon = large;
+    return true;
 }
-
-static SDL_Texture *brand_on_dark(SDL_Renderer *renderer, const unsigned char *pixels,
-                                 int width, int height)
-{
-    size_t size = (size_t)width * (size_t)height * 4;
-    unsigned char *light = malloc(size);
-    if (!light)
-        return NULL;
-    for (size_t i = 0; i < size; i += 4) {
-        /* Map brand ink and reflection to their on-dark colors, preserving edge alpha. */
-        int tint = 255 - SDL_clamp(((int)pixels[i] - 17) * 92 / 167, 0, 92);
-        light[i] = light[i + 1] = light[i + 2] = (unsigned char)tint;
-        light[i + 3] = pixels[i + 3];
-    }
-    SDL_Texture *texture = texture_from_rgba(renderer, light, width, height);
-    free(light);
-    return texture;
-}
+#endif
 
 static void layout_size(const ph_window *w, int *width, int *height)
 {
@@ -2280,13 +2274,17 @@ ph_window *ph_window_create(const char *title)
     load_save_place(w);
     if (!ph_text_attach(w->renderer))
         goto fail;
-    w->lockup = texture_from_rgba(w->renderer, ph_brand_lockup, ph_brand_lockup_w, ph_brand_lockup_h);
-    w->mark = texture_from_rgba(w->renderer, ph_titlebar_mark_light,
-                                  PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
-    w->mark_on_dark = texture_from_rgba(w->renderer, ph_titlebar_mark_dark,
-                                          PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
-    w->lockup_on_dark = brand_on_dark(w->renderer, ph_brand_lockup, ph_brand_lockup_w,
-                                      ph_brand_lockup_h);
+    w->lockup = ph_ui_texture_from_rgba(w->renderer, ph_brand_lockup_light,
+                                       ph_brand_lockup_w, ph_brand_lockup_h);
+    w->lockup_on_dark = ph_ui_texture_from_rgba(w->renderer, ph_brand_lockup_dark,
+                                               ph_brand_lockup_w, ph_brand_lockup_h);
+    w->mark = ph_ui_texture_from_rgba(w->renderer, ph_titlebar_mark_light,
+                                     PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
+    w->mark_on_dark = ph_ui_texture_from_rgba(w->renderer, ph_titlebar_mark_dark,
+                                             PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
+#ifdef _WIN32
+    if (!w->hwnd || !set_native_window_icons(w, GetDpiForWindow(w->hwnd)))
+#endif
     {
         SDL_Surface *icon = SDL_CreateRGBSurfaceWithFormatFrom(
             (void *)ph_app_icon, ph_app_icon_size, ph_app_icon_size, 32, ph_app_icon_size * 4,
@@ -4573,6 +4571,8 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
         RemoveWindowSubclass(window, native_caption_proc, id);
         w->hwnd = NULL;
         w->native_buttons = false;
+    } else if (message == WM_DPICHANGED) {
+        set_native_window_icons(w, LOWORD(wp));
     } else if (message == WM_STYLECHANGING && wp == (WPARAM)GWL_STYLE && !fullscreen) {
         /* Keep SDL's borderless client coordinates and Windows' ordinary
          * top-level window behavior when leaving full screen. */
@@ -5109,5 +5109,11 @@ void ph_window_destroy(ph_window *w)
         SDL_DestroyRenderer(w->renderer);
     if (w->window)
         SDL_DestroyWindow(w->window);
+#ifdef _WIN32
+    if (w->small_icon)
+        DestroyIcon(w->small_icon);
+    if (w->large_icon)
+        DestroyIcon(w->large_icon);
+#endif
     free(w);
 }

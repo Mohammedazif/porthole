@@ -11,6 +11,22 @@ typedef struct {
 static rounded_mask masks[32];
 static unsigned next_mask;
 
+SDL_Texture *ph_ui_texture_from_rgba(SDL_Renderer *renderer, const unsigned char *pixels,
+                                     int width, int height)
+{
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormatFrom((void *)pixels, width, height, 32,
+                                                             width * 4, SDL_PIXELFORMAT_RGBA32);
+    if (!surface)
+        return NULL;
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
+    SDL_FreeSurface(surface);
+    if (texture) {
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(texture, SDL_ScaleModeLinear);
+    }
+    return texture;
+}
+
 static SDL_Texture *corner_mask(SDL_Renderer *renderer, int rx, int ry)
 {
     for (size_t i = 0; i < SDL_arraysize(masks); i++)

@@ -36,7 +36,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'SignTool could not sign the Explorer package.' }
 
     Add-Type -AssemblyName System.Drawing
-    $art = Join-Path (Split-Path $PSScriptRoot) 'branding\porthole\png\on-dark\porthole-icon-256.png'
+    $art = Join-Path (Split-Path $PSScriptRoot) 'branding\porthole\app-icons\desktop\porthole-app-256.png'
     $image = [Drawing.Image]::FromFile($art)
     try {
         $assets = (New-Item -ItemType Directory -Force -Path (Join-Path $payloadPath 'explorer-assets')).FullName

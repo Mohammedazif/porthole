@@ -138,13 +138,14 @@ ph_wintray *ph_wintray_create(void)
     t->icon.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                       GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     if (!t->icon.hIcon)
-        t->icon.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+        t->icon.hIcon = CopyIcon(LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION));
+    t->icon.hBalloonIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
     wcscpy(t->icon.szTip, L"Porthole");
     t->icon.uVersion = NOTIFYICON_VERSION_4;
     t->sound_on = true;
     if (!Shell_NotifyIconW(NIM_ADD, &t->icon)) {
-        DestroyWindow(t->hwnd);
-        free(t);
+        ph_wintray_destroy(t);
         return NULL;
     }
     Shell_NotifyIconW(NIM_SETVERSION, &t->icon);
@@ -158,6 +159,8 @@ void ph_wintray_destroy(ph_wintray *t)
     Shell_NotifyIconW(NIM_DELETE, &t->icon);
     if (t->icon.hIcon)
         DestroyIcon(t->icon.hIcon);
+    if (t->icon.hBalloonIcon)
+        DestroyIcon(t->icon.hBalloonIcon);
     DestroyWindow(t->hwnd);
     free(t);
 }
@@ -191,7 +194,7 @@ bool ph_wintray_notify(ph_wintray *t, const char *title, const char *text)
         return false;
     n = t->icon;
     n.uFlags = NIF_INFO;
-    n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    n.dwInfoFlags = (n.hBalloonIcon ? NIIF_USER : NIIF_INFO) | NIIF_RESPECT_QUIET_TIME;
     if (!MultiByteToWideChar(CP_UTF8, 0, title ? title : "Porthole", -1, n.szInfoTitle,
                              (int)(sizeof n.szInfoTitle / sizeof n.szInfoTitle[0])))
         n.szInfoTitle[0] = 0;

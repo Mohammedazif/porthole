@@ -11,10 +11,10 @@
 #include "core/upath.h"
 #include "files/places.h"
 #include "files/thumbs.h"
-#include "ui/brand_art.h"
 #include "ui/control_icons.h"
 #include "ui/display_scale.h"
 #include "ui/drawing.h"
+#include "ui/generated/titlebar_marks.h"
 #include "ui/text.h"
 #include "ui/theme.h"
 
@@ -55,7 +55,7 @@ struct ph_transfer_card {
     SDL_Window *window;
     SDL_Renderer *renderer;
     float content_scale;
-    SDL_Texture *logo, *light_logo;
+    SDL_Texture *logo, *logo_on_dark;
     int shaped_w; /* pixel width the Windows corner region was cut for */
     SDL_Cursor *hand;
     SDL_Cursor *arrow;
@@ -453,7 +453,7 @@ static void paint(ph_transfer_card *c, Uint64 now)
     int title_font = PH_TEXT(13, PH_FONT_MEDIUM);
     int secondary_font = PH_TEXT(12, PH_FONT_REGULAR);
     SDL_Rect mark = {PAD, 17, 18, 18};
-    SDL_Texture *logo = c->dark && c->light_logo ? c->light_logo : c->logo;
+    SDL_Texture *logo = c->dark && c->logo_on_dark ? c->logo_on_dark : c->logo;
     if (logo)
         SDL_RenderCopy(r, logo, NULL, &mark);
     ph_text_draw(r, "Porthole", PAD + 25, 17, 180, secondary_font, muted);
@@ -674,26 +674,10 @@ ph_transfer_card *ph_transfer_card_create(void)
     c->renderer = SDL_CreateRenderer(c->window, -1, SDL_RENDERER_SOFTWARE);
     if (!c->renderer || !ph_text_attach(c->renderer))
         goto fail;
-    SDL_Surface *mark = SDL_CreateRGBSurfaceWithFormat(
-        0, ph_brand_icon_w, ph_brand_icon_h, 32, SDL_PIXELFORMAT_RGBA32);
-    if (mark) {
-        for (int y = 0; y < mark->h; y++)
-            memcpy((unsigned char *)mark->pixels + y * mark->pitch,
-                   ph_brand_icon + y * mark->w * 4, (size_t)mark->w * 4);
-        c->logo = SDL_CreateTextureFromSurface(c->renderer, mark);
-        if (c->logo)
-            SDL_SetTextureScaleMode(c->logo, SDL_ScaleModeLinear);
-        for (int y = 0; y < mark->h; y++) {
-            unsigned char *row = (unsigned char *)mark->pixels + y * mark->pitch;
-            for (int x = 0; x < mark->w; x++, row += 4)
-                for (int channel = 0; channel < 3; channel++)
-                    row[channel] = (unsigned char)(255 - row[channel]);
-        }
-        c->light_logo = SDL_CreateTextureFromSurface(c->renderer, mark);
-        if (c->light_logo)
-            SDL_SetTextureScaleMode(c->light_logo, SDL_ScaleModeLinear);
-        SDL_FreeSurface(mark);
-    }
+    c->logo = ph_ui_texture_from_rgba(c->renderer, ph_titlebar_mark_light,
+                                     PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
+    c->logo_on_dark = ph_ui_texture_from_rgba(c->renderer, ph_titlebar_mark_dark,
+                                             PH_TITLEBAR_MARK_SIZE, PH_TITLEBAR_MARK_SIZE);
     c->hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
     c->arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
     c->opacity_ok = true;
@@ -716,8 +700,8 @@ void ph_transfer_card_destroy(ph_transfer_card *c)
         ph_ui_release_drawing(c->renderer);
         if (c->logo)
             SDL_DestroyTexture(c->logo);
-        if (c->light_logo)
-            SDL_DestroyTexture(c->light_logo);
+        if (c->logo_on_dark)
+            SDL_DestroyTexture(c->logo_on_dark);
         if (c->thumbnail)
             SDL_DestroyTexture(c->thumbnail);
         SDL_DestroyRenderer(c->renderer);
