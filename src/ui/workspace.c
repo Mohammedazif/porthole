@@ -56,7 +56,6 @@ enum {
     UI_EDIT_DEVICE,
     UI_SECTION_MENU,
     UI_FINGERPRINT,
-    UI_CLEAR_ALL_CLIPBOARD,
     UI_HELP_GUIDE,
     UI_SIGN_IN,
     UI_KEEP_ASPECT,
@@ -320,8 +319,7 @@ static int button_icon(int action)
     case UI_FORGET: return PH_ICON_TRASH;
     case PH_WORKSPACE_CANCEL_SEND:
     case PH_WORKSPACE_CANCEL_RECEIVE: return PH_ICON_CLOSE;
-    case UI_CLEAR:
-    case UI_CLEAR_ALL_CLIPBOARD: return PH_ICON_ERASER;
+    case UI_CLEAR: return PH_ICON_ERASER;
     case UI_RENAME: return PH_ICON_PENCIL;
     case UI_DISCONNECT: return PH_ICON_POWER;
     case UI_SELECT_DEVICE: return PH_ICON_CHECK;
@@ -344,7 +342,6 @@ static void button(ph_workspace *u, SDL_Rect b, const char *label, int action, u
     switch (action) {
     case UI_CLIP_CHECK:
     case UI_CLEAR:
-    case UI_CLEAR_ALL_CLIPBOARD:
     case UI_CLIP_REMOVE:
     case UI_HISTORY:
     case UI_RENAME:
@@ -2685,9 +2682,7 @@ static int transfer_settings(ph_workspace *u, int x, int y, int width)
     y = setting_group(u, x, y, width, "CLIPBOARD", clipboard, SDL_arraysize(clipboard));
     setting_row history[] = {
         button_row("File history", NULL, "Open file history", UI_HISTORY, true),
-        button_row("Clipboard history", NULL, "Open clipboard history", PH_WORKSPACE_CLIPBOARD_OPEN, true),
-        button_row("Clear clipboard history", "Remove saved clipboard items from this PC.",
-                   "Clear clipboard history", UI_CLEAR_ALL_CLIPBOARD, true)
+        button_row("Clipboard history", NULL, "Open clipboard history", PH_WORKSPACE_CLIPBOARD_OPEN, true)
     };
     return setting_group(u, x, y, width, "HISTORY", history, SDL_arraysize(history));
 }
@@ -3063,15 +3058,6 @@ static void confirmation(ph_workspace *u)
     u->hits_n = 0;
     u->tooltips_n = 0;
     close_button(u, box.x + box.w - 42, box.y + 12, UI_CANCEL);
-    if (u->confirm == 12) {
-        text(u, "Clear all clipboard history?", box.x + 22, box.y + 25, box.w - 70, 20, true,
-             u->ink);
-        text(u, "Remove saved clipboard items for all iPhone pairings on this PC.", box.x + 22,
-             box.y + 76, box.w - 44, 13, false, u->muted);
-        action_button(u, (SDL_Rect){box.x + 22, box.y + 153, 172, 34}, "Clear clipboard history",
-                      UI_CONFIRM, 0, true, true, true, PH_ICON_ERASER);
-        return;
-    }
     if (u->confirm == 13 || u->confirm == 14 || u->confirm == 15) {
         bool sending = u->confirm == 13, queued = u->confirm == 15;
         text(u, queued ? "Remove from the queue?" : sending ? "Cancel sending?" : "Stop receiving?", box.x + 22,
@@ -3406,10 +3392,6 @@ static void activate(ph_workspace *u, ui_hit h)
         u->confirm = 11;
         return;
     }
-    if (a == UI_CLEAR_ALL_CLIPBOARD) {
-        u->confirm = 12;
-        return;
-    }
     if (a == UI_SECTION_MENU) {
         u->section_menu = !u->section_menu;
         u->scroll = 0;
@@ -3567,11 +3549,6 @@ static void activate(ph_workspace *u, ui_hit h)
             u->clip_selected_n = 0;
         } else
             history_save_error(u);
-        return;
-    }
-    if (a == UI_CONFIRM && u->confirm == 12) {
-        queue(u, PH_WORKSPACE_CLEAR_ALL_CLIPBOARD, 0);
-        u->confirm = 0;
         return;
     }
     if (a == UI_CONFIRM && u->confirm >= 7) {
