@@ -9,7 +9,7 @@ int main(void)
 {
     ph_setup s;
     double x, y;
-    ph_setup_open(&s, true);
+    ph_setup_open(&s, true, true);
     CHECK(s.visible && !s.prepared && s.step == PH_SETUP_PREPARE);
     CHECK(!ph_setup_start_calibration(&s, 100));
     CHECK(ph_setup_next(&s) && s.prepared && s.step == PH_SETUP_BLUETOOTH);
@@ -50,8 +50,24 @@ int main(void)
         ph_setup_observe(&s, true, false, 13100 + (unsigned int)i);
     CHECK(ph_setup_next(&s) && ph_setup_next(&s) && s.completed && !s.visible);
 
+    /* Absolute controls require a working connection and skip alignment. */
+    ph_setup_open(&s, true, false);
+    CHECK(ph_setup_next(&s) && s.step == PH_SETUP_BLUETOOTH && !ph_setup_next(&s));
+    ph_setup_update(&s, true, false);
+    CHECK(ph_setup_next(&s) && s.step == PH_SETUP_MIRROR && !ph_setup_next(&s));
+    ph_setup_update(&s, true, true);
+    CHECK(ph_setup_next(&s) && s.step == PH_SETUP_FINISH && !ph_setup_start_calibration(&s, 14000));
+    ph_setup_back(&s);
+    CHECK(s.step == PH_SETUP_MIRROR);
+    CHECK(ph_setup_next(&s) && s.step == PH_SETUP_FINISH);
+    ph_setup_update(&s, false, true);
+    CHECK(s.step == PH_SETUP_MIRROR && !ph_setup_next(&s));
+    ph_setup_update(&s, true, true);
+    CHECK(ph_setup_next(&s) && s.step == PH_SETUP_FINISH);
+    CHECK(ph_setup_next(&s) && s.completed && !s.visible);
+
     /* Viewing-only builds never require an unavailable Bluetooth backend. */
-    ph_setup_open(&s, false);
+    ph_setup_open(&s, false, true);
     CHECK(s.step == PH_SETUP_MIRROR && !ph_setup_next(&s));
     ph_setup_update(&s, false, true);
     CHECK(ph_setup_next(&s) && s.step == PH_SETUP_FINISH);
@@ -60,10 +76,10 @@ int main(void)
     ph_setup_update(&s, false, true);
     CHECK(ph_setup_next(&s) && s.step == PH_SETUP_FINISH);
     CHECK(ph_setup_next(&s) && s.completed && !s.visible);
-    ph_setup_open(&s, true);
+    ph_setup_open(&s, true, true);
     ph_setup_close(&s);
     CHECK(!s.visible && !s.completed);
-    ph_setup_open(&s, true);
+    ph_setup_open(&s, true, true);
     ph_setup_update(&s, true, true);
     CHECK(ph_setup_next(&s) && ph_setup_next(&s) && ph_setup_next(&s));
     CHECK(ph_setup_start_calibration(&s, 20000));

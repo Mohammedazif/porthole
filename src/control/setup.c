@@ -2,11 +2,12 @@
 
 #include <string.h>
 
-void ph_setup_open(ph_setup *s, bool controls)
+void ph_setup_open(ph_setup *s, bool controls, bool relative_pointer)
 {
     memset(s, 0, sizeof *s);
     s->visible = true;
     s->controls = controls;
+    s->needs_calibration = controls && relative_pointer;
     s->step = controls ? PH_SETUP_PREPARE : PH_SETUP_MIRROR;
 }
 
@@ -24,11 +25,16 @@ void ph_setup_abort(ph_setup *s, ph_setup_error error)
     s->error = error;
 }
 
+static bool screen_ready(const ph_setup *s)
+{
+    return s->mirroring && (!s->controls || s->bluetooth_ready);
+}
+
 void ph_setup_update(ph_setup *s, bool bluetooth_ready, bool mirroring)
 {
     s->bluetooth_ready = bluetooth_ready;
     s->mirroring = mirroring;
-    if (s->visible && !s->controls && s->step == PH_SETUP_FINISH && !mirroring)
+    if (s->visible && !s->needs_calibration && s->step == PH_SETUP_FINISH && !screen_ready(s))
         s->step = PH_SETUP_MIRROR;
     if (s->controls && s->calibrated && (!bluetooth_ready || !mirroring)) {
         s->calibrated = false;
@@ -55,9 +61,9 @@ bool ph_setup_next(ph_setup *s)
         s->step = PH_SETUP_MIRROR;
         break;
     case PH_SETUP_MIRROR:
-        if (!s->mirroring || (s->controls && !s->bluetooth_ready))
+        if (!screen_ready(s))
             return false;
-        s->step = s->controls ? PH_SETUP_CALIBRATE : PH_SETUP_FINISH;
+        s->step = s->needs_calibration ? PH_SETUP_CALIBRATE : PH_SETUP_FINISH;
         break;
     case PH_SETUP_CALIBRATE:
         if (!s->calibrated || !s->bluetooth_ready || !s->mirroring)
@@ -65,7 +71,7 @@ bool ph_setup_next(ph_setup *s)
         s->step = PH_SETUP_FINISH;
         break;
     case PH_SETUP_FINISH:
-        if (!s->mirroring || (s->controls && !s->calibrated))
+        if (!screen_ready(s) || (s->needs_calibration && !s->calibrated))
             return false;
         s->completed = true;
         s->visible = false;
@@ -81,7 +87,7 @@ void ph_setup_back(ph_setup *s)
     if (s->calibrating)
         ph_setup_abort(s, PH_SETUP_CANCELED);
     if (s->step == PH_SETUP_FINISH)
-        s->step = s->controls ? PH_SETUP_CALIBRATE : PH_SETUP_MIRROR;
+        s->step = s->needs_calibration ? PH_SETUP_CALIBRATE : PH_SETUP_MIRROR;
     else if (s->controls && s->step > PH_SETUP_PREPARE)
         s->step--;
     else
@@ -91,8 +97,8 @@ void ph_setup_back(ph_setup *s)
 
 bool ph_setup_start_calibration(ph_setup *s, uint64_t now_ms)
 {
-    if (!s->visible || s->calibrating || s->step != PH_SETUP_CALIBRATE || !s->controls
-        || !s->prepared || !s->bluetooth_ready || !s->mirroring)
+    if (!s->visible || s->calibrating || s->step != PH_SETUP_CALIBRATE || !s->needs_calibration
+        || !s->prepared || !screen_ready(s))
         return false;
     s->calibrating = true;
     s->calibrated = false;

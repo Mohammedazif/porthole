@@ -35,14 +35,14 @@ typedef enum ph_setup_action {
  * mirroring gates use actual connection state, and calibration requires video. */
 typedef struct ph_setup {
     bool visible, controls, prepared, bluetooth_ready, mirroring;
-    bool calibrating, calibrated, completed;
+    bool needs_calibration, calibrating, calibrated, completed;
     ph_setup_step step;
     ph_setup_error error;
     unsigned int target;
     uint64_t target_since;
 } ph_setup;
 
-void ph_setup_open(ph_setup *setup, bool controls);
+void ph_setup_open(ph_setup *setup, bool controls, bool relative_pointer);
 void ph_setup_close(ph_setup *setup);
 void ph_setup_update(ph_setup *setup, bool bluetooth_ready, bool mirroring);
 bool ph_setup_next(ph_setup *setup);

@@ -340,7 +340,6 @@ static void click_workspace(ph_window *window, ph_workspace_action action)
     click_at(window, x, y);
 }
 
-#ifdef _WIN32
 static void click_role(ph_window *w, const char *name)
 {
     ph_workspace *workspace = ph_window_workspace(w);
@@ -352,10 +351,9 @@ static void click_role(ph_window *w, const char *name)
                  control.bounds.y + control.bounds.h / 2);
         return;
     }
-    fprintf(stderr, "Missing Windows UI control: %s\n", name);
+    fprintf(stderr, "Missing UI control: %s\n", name);
     exit(1);
 }
-#endif
 
 static void click_shortcut(ph_window *w, int x, int y, SDL_Scancode expected);
 
@@ -1150,7 +1148,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     click_shortcut(w, setup_x, setup_y, SDL_SCANCODE_F2);
     screenshot(w, dir, "controls-with-setup-button");
     ph_setup setup;
-    ph_setup_open(&setup, true);
+    ph_setup_open(&setup, true, false);
     ph_window_set_setup(w, &setup);
     screenshot(w, dir, "setup-from-settings");
     int client_width;
@@ -1644,7 +1642,7 @@ int main(int argc, char **argv)
     click_at(w, tx, ty);
     ph_workspace_open_section(workspace, 0);
     ph_window_redraw(w);
-    click_at(w, 550, 326);
+    click_role(w, "Dark");
     CHECK(ph_workspace_dark(workspace));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
@@ -1673,12 +1671,14 @@ int main(int argc, char **argv)
     screenshot(w, dir, "16-devices-dark");
     ph_workspace_open_section(workspace, 0);
     ph_window_redraw(w);
-    click_at(w, 330, 326);
+    click_role(w, "Light");
     CHECK(!ph_workspace_dark(workspace));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
 
     int saved_link_x, saved_link_y, settings_link_x, settings_link_y;
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &tx, &ty));
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_FOLDER, &tx, &ty));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SAVED_IPHONES, &saved_link_x, &saved_link_y));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &settings_link_x, &settings_link_y));
     CHECK(saved_link_x < settings_link_x && saved_link_y == settings_link_y);
@@ -1829,7 +1829,7 @@ int main(int argc, char **argv)
     ph_window_redraw(w); screenshot(w, dir, "connect");
     SDL_SetWindowSize(native, 460, 740);
     ph_setup setup;
-    ph_setup_open(&setup, true);
+    ph_setup_open(&setup, true, false);
     ph_window_set_setup(w, &setup);
     assert_setup_instructions(native);
     screenshot(w, dir, "04-setup");
@@ -1839,7 +1839,7 @@ int main(int argc, char **argv)
     CHECK(ph_window_setup_click(w, 220, 694) == PH_SETUP_ACTION_BACK);
     ph_setup_back(&setup);
     CHECK(!setup.visible);
-    ph_setup_open(&setup, true);
+    ph_setup_open(&setup, true, false);
     ph_window_set_setup(w, &setup);
     CHECK(ph_window_setup_click(w, 370, 694) == PH_SETUP_ACTION_NEXT);
     setup.step = PH_SETUP_BLUETOOTH;

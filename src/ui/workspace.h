@@ -101,7 +101,6 @@ typedef struct ph_workspace_live {
     ph_check_snapshot check;
 } ph_workspace_live;
 
-#ifdef _WIN32
 typedef struct ph_workspace_control {
     SDL_Rect bounds;
     int action;
@@ -113,6 +112,7 @@ typedef struct ph_workspace_control {
 
 int ph_workspace_accessible_count(const ph_workspace *ui);
 bool ph_workspace_accessible_control(const ph_workspace *ui, int index, ph_workspace_control *out);
+#ifdef _WIN32
 bool ph_workspace_accessible_invoke(ph_workspace *ui, const ph_workspace_control *control,
                                     bool focus_only, const char *value);
 #endif

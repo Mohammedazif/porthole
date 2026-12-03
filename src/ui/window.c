@@ -1073,14 +1073,26 @@ static void draw_setup(ph_window *w, int width, int height, int top)
     rounded(w->renderer, (SDL_Rect){0, top, width, height - top}, 0, ui.bg);
     SDL_Rect buttons[3];
     setup_buttons(width, height, top, buttons);
-    int step = s->controls ? (int)s->step : s->step == PH_SETUP_MIRROR ? 0 : 1;
-    int steps = s->controls ? 5 : 2;
+    const char *const step_names[] = {
+        [PH_SETUP_PREPARE] = "Prepare your iPhone",
+        [PH_SETUP_BLUETOOTH] = "Pair over Bluetooth",
+        [PH_SETUP_MIRROR] = "Share your screen",
+        [PH_SETUP_CALIBRATE] = "Check pointer alignment",
+        [PH_SETUP_FINISH] = "Ready to use"
+    };
+    const char *visible_steps[SDL_arraysize(step_names)];
+    int step = 0, steps = 0;
+    for (ph_setup_step item = s->controls ? PH_SETUP_PREPARE : PH_SETUP_MIRROR;
+         item <= PH_SETUP_FINISH; item++) {
+        if (item == PH_SETUP_CALIBRATE && !s->needs_calibration)
+            continue;
+        if (item == s->step)
+            step = steps;
+        visible_steps[steps++] = step_names[item];
+    }
     char heading[80];
     snprintf(heading, sizeof heading, "STEP %d OF %d", step + 1, steps);
     if (frame.wide) {
-        static const char *const all[5] = {"Prepare your iPhone", "Pair over Bluetooth", "Share your screen",
-                                           "Check pointer alignment", "Ready to use"};
-        static const char *const view[2] = {"Share your screen", "Ready to use"};
         for (int i = 0; i < steps; i++) {
             SDL_Rect dot = {frame.rail.x, frame.rail.y + i * 56, 28, 28};
             bool done = i < step, now = i == step;
@@ -1103,7 +1115,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                           dot.y + 5, 20, PH_TEXT(13, PH_FONT_MEDIUM),
                           now ? colors->accent_text : ui.muted);
             }
-            draw_text(w->renderer, s->controls ? all[i] : view[i], dot.x + 40, dot.y + 5,
+            draw_text(w->renderer, visible_steps[i], dot.x + 40, dot.y + 5,
                       frame.rail.w - 40, PH_TEXT(14, now ? PH_FONT_SEMIBOLD : PH_FONT_REGULAR),
                       now || done ? ui.ink : ui.muted);
         }
@@ -1117,17 +1129,19 @@ static void draw_setup(ph_window *w, int width, int height, int top)
             rounded(w->renderer, (SDL_Rect){margin + i * (segment + 6), top + 46, segment, 4}, 2,
                     i <= step ? colors->accent_line : ui.edge);
     }
-    const char *title = "", *body = "";
+    const char *title = step_names[s->step], *body = "";
+    char instructions[700];
     ph_control_icon step_icon = PH_ICON_PHONE;
     switch (s->step) {
     case PH_SETUP_PREPARE:
-        title = "Prepare your iPhone";
-        body = "Settings > Accessibility > Touch > AssistiveTouch.\n"
-               "Turn AssistiveTouch on.\nTurn Dwell Control off.\n"
-               "Leave Show Onscreen Keyboard off.\n\n"
-               "Alt+K shows or hides the iPhone keyboard.\n"
-               "PC keys use Bluetooth.\n"
-               "Leave Tracking Sensitivity as it is.\nPress Next when that is done.";
+        snprintf(instructions, sizeof instructions,
+                 "Settings > Accessibility > Touch > AssistiveTouch.\n"
+                 "Turn AssistiveTouch on.\nTurn Dwell Control off.\n"
+                 "Leave Show Onscreen Keyboard off.\n\n"
+                 "Alt+K shows or hides the iPhone keyboard.\n"
+                 "PC keys use Bluetooth.\n%sPress Next when that is done.",
+                 s->needs_calibration ? "Leave Tracking Sensitivity as it is.\n" : "");
+        body = instructions;
         break;
     case PH_SETUP_BLUETOOTH:
         title = "Connect Bluetooth";
@@ -1140,24 +1154,27 @@ static void draw_setup(ph_window *w, int width, int height, int top)
 #endif
         break;
     case PH_SETUP_MIRROR:
-        title = "Share your screen";
         step_icon = PH_ICON_MONITOR;
         break;
     case PH_SETUP_CALIBRATE:
-        title = "Check pointer alignment";
         step_icon = PH_ICON_MOUSE;
         body = "Leave the iPhone on a still page, such as Calculator.\n"
                "The pointer moves to three targets. No taps are sent.\n\n"
                "Do not touch the phone during the check. The result is saved only after all three targets match.";
         break;
     case PH_SETUP_FINISH:
-        title = "Ready to use";
         step_icon = PH_ICON_CHECK;
-        body = s->controls
-                   ? "Point, click, drag, and type in the shared screen.\n"
-                     "Find keyboard shortcuts in Settings > Help and shortcuts.\n\n"
-                     "Optional: assign AssistiveTouch buttons 3 to 6 to App Switcher, Control Center, Notifications, and Screenshot."
-                   : "Your iPhone screen is shared.";
+        if (s->controls) {
+            snprintf(instructions, sizeof instructions,
+                     "Point, click, drag, and type in the shared screen.\n"
+                     "Find keyboard shortcuts in Settings > Help and shortcuts.%s",
+                     s->needs_calibration
+                         ? "\n\nOptional: assign AssistiveTouch buttons 3 to 6 to App Switcher, Control Center, Notifications, and Screenshot."
+                         : "");
+            body = instructions;
+        } else {
+            body = "Your iPhone screen is shared.";
+        }
         break;
     }
     int title_y = top + (frame.wide ? 52 : 64);
@@ -1167,10 +1184,8 @@ static void draw_setup(ph_window *w, int width, int height, int top)
     int label_y = title_y + SDL_max(0, (badge - ph_text_line_height(title_font)) / 2);
     int y = draw_text(w->renderer, title, margin + badge + 10, label_y, content_width - badge - 10,
                       title_font, ui.ink);
-    y = SDL_max(y, title_y + badge);
-    SDL_Rect card = {margin, y + 14, content_width, buttons[1].y - y - 34};
-    SDL_Rect viewport = {card.x + 20, card.y + 18, card.w - 40, card.h - 36};
-    if (viewport.h < 1) viewport.h = 1;
+    y = SDL_max(y, title_y + badge) + 20;
+    SDL_Rect viewport = {margin, y, content_width, SDL_max(1, buttons[1].y - y - 20)};
     char status[160] = "";
     if (s->step == PH_SETUP_BLUETOOTH)
         snprintf(status, sizeof status, "Bluetooth: %s", s->bluetooth_ready ? "connected" :
@@ -1186,26 +1201,25 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                        : s->error == PH_SETUP_CANCELED ? "Check paused. Press Start to retry."
                        : s->error == PH_SETUP_SAVE_FAILED ? "Could not save calibration. Check the configuration folder, then retry."
                        : "Pointer not confirmed. Check AssistiveTouch and Tracking Sensitivity, then retry.";
-    char pairing_body[700];
     const char *pc = w->pc_name[0] ? w->pc_name : "Porthole";
     if (s->step == PH_SETUP_MIRROR) {
-        snprintf(pairing_body, sizeof pairing_body,
+        snprintf(instructions, sizeof instructions,
                  "Open Porthole on your iPhone. Scan this PC’s QR code or select it if it’s saved.\n\n%s"
                  "Select Share screen, then Start Broadcast. Keep both devices on the same Wi-Fi network.",
                  s->controls ? "Under Settings > Mouse and keyboard, select Verify Bluetooth.\n\n" : "");
         if (w->code_open && w->pull_hint[0]) {
-            size_t used = strlen(pairing_body);
-            snprintf(pairing_body + used, sizeof pairing_body - used, "\n\n%s · %s",
+            size_t used = strlen(instructions);
+            snprintf(instructions + used, sizeof instructions - used, "\n\n%s · %s",
                      pc, w->pull_hint);
         }
-        body = pairing_body;
+        body = instructions;
     } else if (s->step == PH_SETUP_BLUETOOTH) {
 #ifdef _WIN32
-        snprintf(pairing_body, sizeof pairing_body,
+        snprintf(instructions, sizeof instructions,
                  "On iPhone: Settings > Bluetooth.\n"
                  "Select %s under Other Devices and accept the Windows pairing prompt.\n\n"
                  "If pairing fails, remove the old entry on both devices and pair again.", pc);
-        body = pairing_body;
+        body = instructions;
 #endif
     }
     int body_h = text_height(body, viewport.w, PH_TEXT(15, PH_FONT_REGULAR));
@@ -1214,13 +1228,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
     bool good = (s->step == PH_SETUP_BLUETOOTH && s->bluetooth_ready)
                 || (s->step == PH_SETUP_MIRROR && s->mirroring)
                 || (s->step == PH_SETUP_CALIBRATE && s->calibrated);
-    int content_height = body_h + status_h + error_h;
-    viewport.h = SDL_min(viewport.h, content_height + 4);
-    card.h = viewport.h + 36;
-    rounded(w->renderer, card, 14, ui.edge);
-    rounded(w->renderer, (SDL_Rect){card.x + 1, card.y + 1, card.w - 2, card.h - 2}, 13,
-            ui.surface);
-    modal_range(w, content_height, viewport.h);
+    modal_range(w, body_h + status_h + error_h, viewport.h);
     SDL_RenderSetClipRect(w->renderer, &viewport);
     y = draw_text(w->renderer, body, viewport.x, viewport.y - w->modal_scroll, viewport.w,
                   PH_TEXT(15, PH_FONT_REGULAR), ui.ink);
@@ -1239,8 +1247,6 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                        : s->step == PH_SETUP_CALIBRATE && !s->calibrated
                              ? s->error != PH_SETUP_OK ? "Retry" : "Start" : "Next";
     const char *labels[] = {NULL, "Back", next};
-    rounded(w->renderer, buttons[0], 7, ui.edge);
-    rounded(w->renderer, (SDL_Rect){buttons[0].x + 1, buttons[0].y + 1, 30, 30}, 6, ui.surface);
     dismiss_icon(w->renderer, buttons[0], ui.accent_line);
     for (int i = 1; i < 3; i++)
         draw_button(w, buttons[i], labels[i], i == 2,

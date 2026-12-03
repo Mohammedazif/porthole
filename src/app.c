@@ -2332,7 +2332,7 @@ static void open_setup(app *a)
     ph_pointer_cancel(&a->pointer, SDL_GetTicks64());
     ph_scroll_cancel(&a->wheel);
     SDL_CaptureMouse(SDL_FALSE);
-    ph_setup_open(&a->setup, a->opt->bluetooth && a->opt->ble_helper);
+    ph_setup_open(&a->setup, a->opt->bluetooth && a->opt->ble_helper, !a->absolute);
     update_title(a);
 }
 

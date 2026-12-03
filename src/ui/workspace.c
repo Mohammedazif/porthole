@@ -1951,8 +1951,7 @@ static void paired_home(ph_workspace *u, bool saved)
     const char *history_label = history_button_label(u, history_name);
     int history_w = button_width(history_label, UI_HISTORY);
     int folder_w = SDL_min(button_width(open_folder, PH_WORKSPACE_REVEAL), 176);
-    int change_w = compact ? 0 : button_width("Change folder", PH_WORKSPACE_FOLDER);
-    bool split = history_w + folder_w + change_w + home_settings_width(saved) + 4 > width;
+    bool split = history_w + folder_w + home_settings_width(saved) + 4 > width;
     int extra_footer = split ? 32 : 0;
     int face_h = compact ? 115 : b.h < 510 ? 114 : 148;
     int features_h = compact ? 93 : 58;
@@ -1993,10 +1992,6 @@ static void paired_home(ph_workspace *u, bool saved)
                   UI_HISTORY, 0, false, true, false, PH_ICON_HISTORY);
     action_button(u, (SDL_Rect){x + history_w + 1, tools, folder_w, 30}, open_folder,
                   PH_WORKSPACE_REVEAL, 0, false, true, false, PH_ICON_FOLDER);
-    if (!compact)
-        action_button(u, (SDL_Rect){x + history_w + folder_w + 2, tools, change_w, 30},
-                      "Change folder", PH_WORKSPACE_FOLDER, 0, false, true, false,
-                      button_icon(PH_WORKSPACE_FOLDER));
     home_settings_links(u, x + width, tools + extra_footer, 30, saved);
     if (page_scroll)
         u->scroll_limit = minimum - b.h;
@@ -2199,7 +2194,7 @@ static void segments(ph_workspace *u, const setting_row *row, int x, int y)
             rounded(u, b, 5, colors->badge);
         ph_text_draw(u->renderer, names[i], x + 12, y + 9, width - 12, font,
                      selected ? u->accent_line : u->muted);
-        if (!selected)
+        if (!selected || row->action == UI_THEME)
             hit(u, b, row->action, (uint64_t)i, names[i]);
         x += width;
     }
@@ -2288,85 +2283,6 @@ static int settings_heading(ph_workspace *u, int x, int y, int width, bool inlin
     if (subtitle)
         y = text(u, subtitle, x, y, width, inline_settings ? 11 : 12, false, u->muted);
     return y + 24;
-}
-
-/* The System thumbnail uses the same diagonal split as the preview. */
-static void theme_split(ph_workspace *u, SDL_Rect b, float top, float bottom, SDL_Color dark)
-{
-    SDL_Vertex polygon[] = {
-        {.position = {b.x + top * b.w, b.y}, .color = dark},
-        {.position = {b.x + b.w, b.y}, .color = dark},
-        {.position = {b.x + b.w, b.y + b.h}, .color = dark},
-        {.position = {b.x + bottom * b.w, b.y + b.h}, .color = dark}
-    };
-    const int triangles[] = {0, 1, 2, 0, 2, 3};
-    SDL_RenderGeometry(u->renderer, NULL, polygon, 4, triangles, 6);
-}
-
-static void theme_thumbnail(ph_workspace *u, SDL_Rect b, int theme)
-{
-    const ph_theme_colors *colors = ph_theme(theme == 1);
-    SDL_Color edge = colors->border, panel = colors->surface;
-    rounded(u, b, 5, edge);
-    rounded(u, (SDL_Rect){b.x + 1, b.y + 1, b.w - 2, b.h - 2}, 4,
-            colors->background);
-    if (theme == 2)
-        theme_split(u, (SDL_Rect){b.x + 1, b.y + 4, b.w - 3, b.h - 8},
-                    .62f, .4f, ph_dark_theme.background);
-    rounded(u, (SDL_Rect){b.x + 1, b.y + 1, b.w - 2, 13}, 4, panel);
-    if (theme == 2)
-        theme_split(u, (SDL_Rect){b.x + 1, b.y + 2, b.w - 3, 11},
-                    .62f, .57f, ph_dark_theme.surface);
-    rounded(u, (SDL_Rect){b.x + 8, b.y + 5, 4, 4}, 2, colors->positive);
-    rect(u, (SDL_Rect){b.x + 1, b.y + 13, b.w - 2, 1}, edge);
-    rect(u, (SDL_Rect){b.x + 1, b.y + 14, b.w / 4, b.h - 17}, panel);
-    rect(u, (SDL_Rect){b.x + b.w / 4, b.y + 14, 1, b.h - 16}, edge);
-    SDL_Rect example = {b.x + b.w / 3, b.y + 25, b.w * 58 / 100,
-                        SDL_max(15, b.h - 38)};
-    rounded(u, example, 3, theme == 2 ? (SDL_Color){117, 117, 123, 255} : edge);
-    rounded(u, (SDL_Rect){example.x + 1, example.y + 1, example.w - 2, example.h - 2}, 2, panel);
-    if (theme == 2)
-        theme_split(u, (SDL_Rect){example.x + 1, example.y + 1, example.w - 2, example.h - 2},
-                    .43f, .26f, ph_dark_theme.surface);
-}
-
-static int appearance_settings(ph_workspace *u, int x, int y, int width, bool inline_settings)
-{
-    text(u, "APPEARANCE", x, y, width, 10, true, u->muted);
-    y += 23;
-    int thumb_h = inline_settings || width < 450 ? 54 : 73;
-    int gap = width < 450 ? 9 : 13, padding = width < 450 ? 13 : 18;
-    int column = (width - 2 * padding - 2 * gap) / 3;
-    int tile_h = thumb_h + 48;
-    int copy_width = width - 2 * padding;
-    const char *subtitle = "Choose how the app looks.";
-    const char *note = "System follows your light or dark appearance setting.";
-    int subtitle_h = ph_text_height(subtitle, copy_width, PH_TEXT(12, PH_FONT_REGULAR));
-    int note_h = ph_text_height(note, copy_width, PH_TEXT(11, PH_FONT_REGULAR));
-    int tile_y = y + 58 + subtitle_h;
-    int height = tile_y - y + tile_h + 13 + note_h + 20;
-    card(u, (SDL_Rect){x, y, width, height});
-    text(u, "Theme", x + padding, y + 18, copy_width, 13, true, u->ink);
-    text(u, subtitle, x + padding, y + 40, copy_width, 12, false, u->muted);
-    const char *themes[] = {"Light", "Dark", "System"};
-    for (int i = 0; i < 3; i++) {
-        SDL_Rect tile = {x + padding + i * (column + gap), tile_y, column, tile_h};
-        bool selected = u->theme == i;
-        int edge = selected ? 2 : 1;
-        rounded(u, tile, 9, selected ? u->accent_line : u->border);
-        rounded(u, (SDL_Rect){tile.x + edge, tile.y + edge, tile.w - 2 * edge, tile.h - 2 * edge},
-                9 - edge, u->surface);
-        theme_thumbnail(u, (SDL_Rect){tile.x + 10, tile.y + 10, tile.w - 20, thumb_h}, i);
-        text(u, themes[i], tile.x + 12, tile.y + thumb_h + 21, tile.w - 32, 12, true, u->ink);
-        SDL_Rect radio = {tile.x + tile.w - 24, tile.y + thumb_h + 22, 13, 13};
-        rounded(u, radio, 7, selected ? u->accent_line : u->border);
-        int dot = selected ? 4 : 1;
-        rounded(u, (SDL_Rect){radio.x + dot, radio.y + dot, radio.w - 2 * dot, radio.h - 2 * dot},
-                7 - dot, u->surface);
-        hit(u, tile, UI_THEME + i, 0, themes[i]);
-    }
-    text(u, note, x + padding, tile_y + tile_h + 13, copy_width, 11, false, u->muted);
-    return y + height + 23;
 }
 
 static bool guide_matches(const help_guide *guide, const char *query)
@@ -2616,8 +2532,9 @@ static int device_row(ph_workspace *u, int x, int y, int width, int index)
             button(u, actions[i].box, actions[i].label, actions[i].action, index, false, actions[i].enabled);
     return y + h + 12;
 }
-static int general_settings(ph_workspace *u, int x, int y, int width, bool inline_settings)
+static int general_settings(ph_workspace *u, int x, int y, int width)
 {
+    setting_row theme = segment3_row("Theme", NULL, "Light", "Dark", "System", UI_THEME, u->theme);
     setting_row rows[] = {
         toggle_row("Keep Porthole available in the system tray",
 #ifdef _WIN32
@@ -2636,7 +2553,7 @@ static int general_settings(ph_workspace *u, int x, int y, int width, bool inlin
                    UI_SIGN_IN, u->launch_at_sign_in || u->launch_managed)
     };
     rows[1].enabled = !u->launch_managed;
-    y = appearance_settings(u, x, y, width, inline_settings);
+    y = setting_group(u, x, y, width, "APPEARANCE", &theme, 1);
     return setting_group(u, x, y, width, "APPLICATION", rows, SDL_arraysize(rows));
 }
 
@@ -3093,7 +3010,7 @@ static void settings(ph_workspace *u)
                                    NULL, "Version and license"};
         y = settings_heading(u, x, y, width, inline_settings, titles[section], subtitles[section]);
         switch (section) {
-        case 0: y = general_settings(u, x, y, width, inline_settings); break;
+        case 0: y = general_settings(u, x, y, width); break;
         case 1: y = screen_settings(u, x, y, width); break;
         case PH_SETTINGS_CONTROLS:
             status_dot(u, x, y - 17, u->live.controls);
@@ -3520,9 +3437,11 @@ static void activate(ph_workspace *u, ui_hit h)
             queue(u, PH_WORKSPACE_SETTINGS_OPEN, 0);
         return;
     }
-    if (a >= UI_THEME && a < UI_THEME + 3) {
-        u->theme = a - UI_THEME;
-        save_preferences(u);
+    if (a == UI_THEME && h.id < 3) {
+        if (u->theme != (int)h.id) {
+            u->theme = (int)h.id;
+            save_preferences(u);
+        }
         return;
     }
     if (a >= UI_FILTER && a < UI_FILTER + 3) {
@@ -3953,7 +3872,6 @@ bool ph_workspace_owns_keyboard(const ph_workspace *u)
     return u && (u->editing || u->confirm || u->focused.action);
 }
 
-#ifdef _WIN32
 int ph_workspace_accessible_count(const ph_workspace *u)
 {
     return u ? u->hits_n : 0;
@@ -3984,6 +3902,7 @@ bool ph_workspace_accessible_control(const ph_workspace *u, int index, ph_worksp
     return true;
 }
 
+#ifdef _WIN32
 bool ph_workspace_accessible_invoke(ph_workspace *u, const ph_workspace_control *control,
                                     bool focus_only, const char *value)
 {
