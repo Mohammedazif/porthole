@@ -22,6 +22,7 @@
 #include "files/hostclip.h"
 #include "files/thumbs.h"
 #include "files/places.h"
+#include "media/ocr.h"
 #include "polish/runtime.h"
 #include "temp_path.h"
 #include "core/version.h"
@@ -1356,7 +1357,7 @@ static void test_snip_ui(ph_window *w, const AVFrame *frame, const ph_rect *scre
     CHECK(snip_key(w, SDL_SCANCODE_RIGHT, KMOD_LSHIFT));
     CHECK(snip_key(w, SDL_SCANCODE_DOWN, KMOD_LCTRL));
     CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL | KMOD_LSHIFT));
-    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_COPY_TEXT);
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_COPY_ALL_TEXT);
     CHECK(moved.x >= area.x + PH_SNIP_BIG_STEP - 2 && moved.h >= area.h);
     ph_window_snip_note(w, NULL, true);
     screenshot(w, dir, "snip-reading");
@@ -1373,6 +1374,52 @@ static void test_snip_ui(ph_window *w, const AVFrame *frame, const ph_rect *scre
     CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
     CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
     CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_CANCEL);
+    /* Read the full visible frame, then copy a dragged word range or all text. */
+    CHECK(snip_key(w, SDL_SCANCODE_A, KMOD_LCTRL));
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(ph_window_take_snip(w, &moved, &serial) == PH_SNIP_READ_TEXT);
+    ph_ocr_word words[] = {
+        {{50, 218, 110, 60}, "Choose", 1, 1},
+        {{185, 218, 105, 60}, "words", 1, 1},
+        {{60, 330, 140, 65}, "Next line", 2, 1},
+    };
+    ph_ocr_result *result = calloc(1, sizeof *result);
+    CHECK(result && (result->words = malloc(sizeof words)));
+    result->count = SDL_arraysize(words);
+    memcpy(result->words, words, sizeof words);
+    ph_window_snip_show_text(w, moved, result);
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_NONE);
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_NONE);
+    snip_mouse(w, SDL_MOUSEBUTTONDOWN, 270, 225);
+    snip_mouse(w, SDL_MOUSEMOTION, 160, 225);
+    snip_mouse(w, SDL_MOUSEBUTTONUP, 160, 225);
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_COPY_SELECTED_TEXT);
+    char *copied = ph_window_snip_selected_text(w);
+    CHECK(copied && !strcmp(copied, "Choose words"));
+    free(copied);
+    screenshot(w, dir, "snip-text-selection");
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE)); /* Select all */
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_COPY_SELECTED_TEXT);
+    copied = ph_window_snip_selected_text(w);
+    CHECK(copied && !strcmp(copied, "Choose words\nNext line"));
+    free(copied);
+    CHECK(snip_key(w, SDL_SCANCODE_LEFT, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_A, KMOD_LCTRL));
+    CHECK(snip_key(w, SDL_SCANCODE_C, KMOD_LCTRL));
+    CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_COPY_SELECTED_TEXT);
+    copied = ph_window_snip_selected_text(w);
+    CHECK(copied && !strcmp(copied, "Choose words\nNext line"));
+    free(copied);
+    CHECK(snip_key(w, SDL_SCANCODE_TAB, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(!ph_window_snip_selected_text(w));
     /* A disconnect while choosing keeps the frozen picture until the snip closes. */
     ph_window_clear(w);
     CHECK(ph_window_snip_active(w));

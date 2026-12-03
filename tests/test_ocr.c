@@ -49,7 +49,7 @@ static AVFrame *text_frame(const char *const *lines, int count, int width, int h
     return frame;
 }
 
-static ph_ocr_state read_text(const AVFrame *frame, int x, int y, int w, int h, char **text)
+static ph_ocr_state read_text(const AVFrame *frame, int x, int y, int w, int h, ph_ocr_result **result)
 {
     uint8_t *png = NULL;
     size_t len = 0;
@@ -59,26 +59,16 @@ static ph_ocr_state read_text(const AVFrame *frame, int x, int y, int w, int h, 
     CHECK(ocr);
     ph_ocr_state state;
     Uint64 deadline = SDL_GetTicks64() + PH_OCR_TIMEOUT_MS + 5000;
-    while ((state = ph_ocr_poll(ocr, text)) == PH_OCR_RUNNING && SDL_GetTicks64() < deadline)
+    while ((state = ph_ocr_poll(ocr, result)) == PH_OCR_RUNNING && SDL_GetTicks64() < deadline)
         SDL_Delay(10);
     ph_ocr_cancel(ocr);
     return state;
-}
-
-static void test_tidy(void)
-{
-    char text[] = "  Tracking number  \n\n\n\n1Z999AA10123456784 \r\n\n\f";
-    CHECK(ph_ocr_tidy(text) == strlen("Tracking number\n\n1Z999AA10123456784"));
-    CHECK(!strcmp(text, "Tracking number\n\n1Z999AA10123456784"));
-    char blank[] = " \n\n \f\n";
-    CHECK(ph_ocr_tidy(blank) == 0 && !blank[0]);
 }
 
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    test_tidy();
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
     CHECK(SDL_Init(SDL_INIT_VIDEO) == 0);
     /* Too big, or nothing: never started. */
@@ -95,21 +85,33 @@ int main(int argc, char **argv)
     const char *const lines[] = {"Tracking number", "1Z999AA10123456784", "Delivered Quietly",
                                  "Settings  Wi-Fi  Bluetooth"};
     AVFrame *frame = text_frame(lines, 4, 900, 260);
-    char *text = NULL;
-    CHECK(read_text(frame, 0, 0, 900, 260, &text) == PH_OCR_DONE && text);
+    ph_ocr_result *result = NULL;
+    CHECK(read_text(frame, 0, 0, 900, 260, &result) == PH_OCR_DONE && result && result->count > 2);
+    char *text = ph_ocr_result_text(result, 0, result->count);
+    CHECK(text);
     printf("ocr: read \"%s\"\n", text);
     CHECK(strstr(text, "Tracking number") && strstr(text, "1Z999AA10123456784") &&
           strstr(text, "Delivered Quietly") && strstr(text, "Bluetooth") && strchr(text, '\n'));
     free(text);
-    /* Only the chosen part is read. */
-    CHECK(read_text(frame, 0, 60, 900, 52, &text) == PH_OCR_DONE && text);
-    CHECK(strstr(text, "1Z999AA10123456784") && !strstr(text, "Tracking") && !strstr(text, "Delivered"));
+    CHECK(!strcmp(result->words[0].text, "Tracking") && !strcmp(result->words[1].text, "number"));
+    CHECK(result->words[0].box.x >= 20 && result->words[0].box.x < result->words[1].box.x);
+    CHECK(result->words[0].line == result->words[1].line);
+    text = ph_ocr_result_text(result, 1, 2);
+    CHECK(text && !strcmp(text, "number"));
     free(text);
+    CHECK(!ph_ocr_result_text(result, 1, 1));
+    CHECK(!ph_ocr_result_text(result, 0, result->count + 1));
+    ph_ocr_result_free(result);
+    /* Only the chosen part is read. */
+    CHECK(read_text(frame, 0, 60, 900, 52, &result) == PH_OCR_DONE && result && result->count == 1);
+    CHECK(!strcmp(result->words[0].text, "1Z999AA10123456784"));
+    CHECK(result->words[0].box.y >= 0 && result->words[0].box.y + result->words[0].box.h <= 52);
+    ph_ocr_result_free(result);
     /* No text: done, and empty. */
     const char *const none[] = {""};
     AVFrame *blank = text_frame(none, 1, 400, 200);
-    CHECK(read_text(blank, 0, 0, 400, 200, &text) == PH_OCR_DONE && text && !text[0]);
-    free(text);
+    CHECK(read_text(blank, 0, 0, 400, 200, &result) == PH_OCR_DONE && result && !result->count);
+    ph_ocr_result_free(result);
     av_frame_free(&blank);
 
     /* Cancelled while it reads: stops at once, nothing leaks out. */
@@ -147,9 +149,9 @@ int main(int argc, char **argv)
         ph_ocr *ocr = ph_ocr_start(png, len);
         CHECK(ocr);
         ph_ocr_state state;
-        while ((state = ph_ocr_poll(ocr, &text)) == PH_OCR_RUNNING)
+        while ((state = ph_ocr_poll(ocr, &result)) == PH_OCR_RUNNING)
             SDL_Delay(10);
-        CHECK(state == PH_OCR_NO_MODEL && !text);
+        CHECK(state == PH_OCR_NO_MODEL && !result);
         ph_ocr_cancel(ocr);
         SDL_setenv("PORTHOLE_TESSERACT", "", 1);
         SDL_setenv("PORTHOLE_TESSDATA", "", 1);

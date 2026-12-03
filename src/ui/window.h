@@ -130,7 +130,9 @@ void ph_window_toggle_statistics(ph_window *w);
 typedef enum ph_snip_request {
     PH_SNIP_NONE,
     PH_SNIP_COPY_IMAGE,
-    PH_SNIP_COPY_TEXT,
+    PH_SNIP_READ_TEXT,
+    PH_SNIP_COPY_ALL_TEXT,
+    PH_SNIP_COPY_SELECTED_TEXT,
     PH_SNIP_CANCEL
 } ph_snip_request;
 /* Opens on this frame; screen is the part of it the window shows. The caller keeps
@@ -144,6 +146,11 @@ bool ph_window_snip_active(const ph_window *w);
 ph_snip_request ph_window_take_snip(ph_window *w, ph_rect *area, unsigned *serial);
 /* Changes whenever the selection does; text read for an older one is discarded. */
 unsigned ph_window_snip_serial(const ph_window *w);
+struct ph_ocr_result;
+/* Takes ownership of the word positions for this crop. */
+void ph_window_snip_show_text(ph_window *w, ph_rect area, struct ph_ocr_result *result);
+/* Allocates the text selected when the copy action was requested. */
+char *ph_window_snip_selected_text(const ph_window *w);
 /* A short line beside the buttons ("No text found"); reading: text recognition runs. */
 void ph_window_snip_note(ph_window *w, const char *note, bool reading);
 

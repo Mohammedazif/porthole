@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "video/crop.h"
+
 /* Bounds: the picture handed over, the text taken back, and the time allowed. */
 #define PH_OCR_MAX_INPUT (24u * 1024u * 1024u)
 #define PH_OCR_MAX_TEXT (64u * 1024u)
@@ -28,19 +30,30 @@ typedef enum ph_ocr_state {
 
 typedef struct ph_ocr ph_ocr;
 
+typedef struct ph_ocr_word {
+    ph_rect box; /* In pixels relative to the PNG sent to Tesseract. */
+    const char *text;
+    unsigned line, paragraph;
+} ph_ocr_word;
+
+typedef struct ph_ocr_result {
+    ph_ocr_word *words; /* Reading order. */
+    size_t count;
+    char *storage;
+} ph_ocr_result;
+
 /* Whether Tesseract can be found. Looks at files only; starts no process. */
 bool ph_ocr_available(void);
 
 /* Starts recognizing a PNG (copied). NULL when OCR is unavailable or the input is too big. */
 ph_ocr *ph_ocr_start(const uint8_t *png, size_t len);
-/* Non-blocking. When DONE, *text (if given) receives the recognized text once: the
- * caller frees it. Trailing blank lines are removed. */
-ph_ocr_state ph_ocr_poll(ph_ocr *ocr, char **text);
+/* Non-blocking. When DONE, *result (if given) receives the result once. */
+ph_ocr_state ph_ocr_poll(ph_ocr *ocr, ph_ocr_result **result);
 /* Stops recognition if it is still running, discards its result, and frees it. */
 void ph_ocr_cancel(ph_ocr *ocr);
 
-/* Tidies Tesseract's output in place: trims trailing spaces and page breaks and
- * keeps at most one blank line between paragraphs. Returns the new length. */
-size_t ph_ocr_tidy(char *text);
+void ph_ocr_result_free(ph_ocr_result *result);
+/* Allocates the text of the half-open word range [first, end). */
+char *ph_ocr_result_text(const ph_ocr_result *result, size_t first, size_t end);
 
 #endif

@@ -1,6 +1,7 @@
 #include "media/ocr.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -11,6 +12,9 @@
 
 #include "core/log.h"
 #include "core/upath.h"
+
+#define PH_OCR_MAX_TSV (1024u * 1024u)
+#define PH_OCR_MAX_WORDS 8192u
 
 #ifdef _WIN32
 #include <windows.h>
@@ -33,7 +37,7 @@ struct ph_ocr {
     size_t len;
     atomic_bool cancel, finished;
     ph_ocr_state state; /* written by the worker before finished */
-    char *text;
+    ph_ocr_result *result;
 };
 
 typedef struct ocr_tool {
@@ -109,45 +113,109 @@ bool ph_ocr_available(void)
     return find_tool(&tool);
 }
 
-size_t ph_ocr_tidy(char *text)
+void ph_ocr_result_free(ph_ocr_result *result)
 {
-    size_t in = 0, out = 0, blank = 0;
-    bool line_start = true;
-    while (text[in]) {
-        char c = text[in++];
-        if (c == '\f' || c == '\r')
-            continue;
-        if (c == '\n') {
-            while (out && (text[out - 1] == ' ' || text[out - 1] == '\t'))
-                out--;
-            if (line_start) {
-                if (++blank > 1)
-                    continue;
-            } else {
-                blank = 0;
-            }
-            text[out++] = '\n';
-            line_start = true;
-            continue;
-        }
-        if (line_start && out == 0 && (c == ' ' || c == '\t'))
-            continue;
-        line_start = false;
-        text[out++] = c;
+    if (result) {
+        free(result->words);
+        free(result->storage);
+        free(result);
     }
-    /* No leading or trailing blank lines. */
-    while (out && (text[out - 1] == '\n' || text[out - 1] == ' ' || text[out - 1] == '\t'))
-        out--;
-    text[out] = 0;
-    size_t lead = 0;
-    while (text[lead] == '\n')
-        lead++;
-    if (lead)
-        memmove(text, text + lead, out - lead + 1);
-    return out - lead;
 }
 
-/* ---- running Tesseract as a filter: PNG on stdin, text on stdout */
+char *ph_ocr_result_text(const ph_ocr_result *result, size_t first, size_t end)
+{
+    if (!result || first >= end || end > result->count)
+        return NULL;
+    char *text = malloc(PH_OCR_MAX_TEXT + 1);
+    if (!text)
+        return NULL;
+    size_t len = 0;
+    for (size_t i = first; i < end; i++) {
+        const ph_ocr_word *word = &result->words[i];
+        const ph_ocr_word *previous = i > first ? word - 1 : word;
+        const char *separator = i == first ? "" : previous->paragraph != word->paragraph ? "\n\n"
+                                  : previous->line != word->line ? "\n" : " ";
+        size_t gap = strlen(separator), bytes = strlen(word->text);
+        if (gap + bytes > PH_OCR_MAX_TEXT - len) {
+            free(text);
+            return NULL;
+        }
+        memcpy(text + len, separator, gap);
+        len += gap;
+        memcpy(text + len, word->text, bytes);
+        len += bytes;
+    }
+    text[len] = 0;
+    return text;
+}
+
+/* Read word rows from Tesseract's TSV, keeping the word boxes and reading order. */
+static ph_ocr_result *parse_tsv(char *data)
+{
+    const char header[] = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
+    if (!data || strncmp(data, header, sizeof header - 1))
+        return NULL;
+    char *row = strchr(data, '\n');
+    if (!row)
+        return NULL;
+    ph_ocr_result *result = calloc(1, sizeof *result);
+    if (!result)
+        return NULL;
+    int previous[4] = {0};
+    unsigned line = 0, paragraph = 0;
+    size_t capacity = 0, text_bytes = 0;
+    for (char *entry = row + 1; *entry;) {
+        char *cursor = entry;
+        entry += strcspn(entry, "\r\n");
+        if (*entry) {
+            *entry++ = 0;
+            entry += strspn(entry, "\r\n");
+        }
+        if (cursor[0] != '5' || cursor[1] != '\t')
+            continue;
+        int field[10]; /* level, page, block, paragraph, line, word, x, y, w, h */
+        for (size_t i = 0; i < SDL_arraysize(field); i++) {
+            char *end;
+            errno = 0;
+            long value = strtol(cursor, &end, 10);
+            if (end == cursor || *end != '\t' || errno == ERANGE || value < 0 || value > INT_MAX)
+                goto fail;
+            field[i] = (int)value;
+            cursor = end + 1;
+        }
+        char *word = strchr(cursor, '\t'); /* Skip confidence. */
+        if (!word || !word[1] || !field[8] || !field[9])
+            continue;
+        word++;
+        bool new_paragraph = memcmp(previous, field + 1, 3 * sizeof *previous) != 0;
+        bool new_line = new_paragraph || previous[3] != field[4];
+        size_t word_bytes = strlen(word) + (result->count ? (new_paragraph ? 2 : 1) : 0);
+        if (result->count == PH_OCR_MAX_WORDS || word_bytes > PH_OCR_MAX_TEXT - text_bytes)
+            goto fail;
+        if (result->count == capacity) {
+            capacity = capacity ? capacity * 2 : 64;
+            ph_ocr_word *grown = realloc(result->words, capacity * sizeof *result->words);
+            if (!grown)
+                goto fail;
+            result->words = grown;
+        }
+        paragraph += new_paragraph;
+        line += new_line;
+        memcpy(previous, field + 1, sizeof previous);
+        result->words[result->count++] = (ph_ocr_word){
+            .box = {field[6], field[7], field[8], field[9]},
+            .text = word, .line = line, .paragraph = paragraph
+        };
+        text_bytes += word_bytes;
+    }
+    result->storage = data;
+    return result;
+fail:
+    ph_ocr_result_free(result);
+    return NULL;
+}
+
+/* ---- running Tesseract as a filter: PNG on stdin, word positions on stdout */
 
 typedef struct output {
     char *data;
@@ -157,13 +225,15 @@ typedef struct output {
 
 static bool take_output(output *o, const char *bytes, size_t n)
 {
-    if (o->len + n > PH_OCR_MAX_TEXT) {
+    if (n > PH_OCR_MAX_TSV - o->len) {
         o->overflow = true;
         return false;
     }
     char *grown = realloc(o->data, o->len + n + 1);
-    if (!grown)
+    if (!grown) {
+        o->overflow = true;
         return false;
+    }
     o->data = grown;
     memcpy(o->data + o->len, bytes, n);
     o->len += n;
@@ -208,9 +278,10 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     }
     char command[3200];
     int n = tool->data[0]
-        ? snprintf(command, sizeof command, "\"%s\" stdin stdout -l eng --psm 3 --tessdata-dir \"%s\"",
+        ? snprintf(command, sizeof command, "\"%s\" stdin stdout -l eng --psm 3 -c tessedit_create_tsv=1 --tessdata-dir \"%s\"",
                    tool->exe, tool->data)
-        : snprintf(command, sizeof command, "\"%s\" stdin stdout -l eng --psm 3", tool->exe);
+        : snprintf(command, sizeof command, "\"%s\" stdin stdout -l eng --psm 3 -c tessedit_create_tsv=1",
+                   tool->exe);
     if (n < 0 || n >= (int)sizeof command)
         goto fail;
     wchar_t *wide = ph_wide(command), *exe = ph_wide(tool->exe);
@@ -310,7 +381,7 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addclose(&actions, to_child[1]);
     posix_spawn_file_actions_addclose(&actions, from_child[0]);
-    char *argv[10];
+    char *argv[12];
     int argc = 0;
     argv[argc++] = (char *)tool->exe;
     argv[argc++] = "stdin";
@@ -319,6 +390,8 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     argv[argc++] = "eng";
     argv[argc++] = "--psm";
     argv[argc++] = "3";
+    argv[argc++] = "-c";
+    argv[argc++] = "tessedit_create_tsv=1";
     if (tool->data[0]) {
         argv[argc++] = "--tessdata-dir";
         argv[argc++] = (char *)tool->data;
@@ -403,24 +476,17 @@ static void *ocr_main(void *arg)
         if (tool.data[0] && !has_english(tool.data)) {
             state = PH_OCR_NO_MODEL;
         } else if (run_tool(&tool, ocr, &out, &code) == 0 && code == 0 && !out.overflow) {
-            state = PH_OCR_DONE;
-            if (!out.data)
-                out.data = calloc(1, 1);
-            if (out.data)
-                ph_ocr_tidy(out.data);
-            else
-                state = PH_OCR_FAILED;
+            ocr->result = parse_tsv(out.data);
+            if (ocr->result)
+                state = PH_OCR_DONE;
         } else if (code > 0 && !atomic_load(&ocr->cancel)) {
             /* Tesseract fails at once when the language data is missing. */
             state = PH_OCR_NO_MODEL;
             PH_LOGW("snip: text recognition failed (Tesseract exit %d)", code);
         }
     }
-    if (state != PH_OCR_DONE) {
+    if (state != PH_OCR_DONE)
         free(out.data);
-        out.data = NULL;
-    }
-    ocr->text = out.data;
     ocr->state = state;
     /* The picture is no longer needed. */
     free(ocr->png);
@@ -449,17 +515,17 @@ ph_ocr *ph_ocr_start(const uint8_t *png, size_t len)
     return ocr;
 }
 
-ph_ocr_state ph_ocr_poll(ph_ocr *ocr, char **text)
+ph_ocr_state ph_ocr_poll(ph_ocr *ocr, ph_ocr_result **result)
 {
-    if (text)
-        *text = NULL;
+    if (result)
+        *result = NULL;
     if (!ocr)
         return PH_OCR_FAILED;
     if (!atomic_load(&ocr->finished))
         return PH_OCR_RUNNING;
-    if (text && ocr->state == PH_OCR_DONE) {
-        *text = ocr->text;
-        ocr->text = NULL;
+    if (result && ocr->state == PH_OCR_DONE) {
+        *result = ocr->result;
+        ocr->result = NULL;
     }
     return ocr->state;
 }
@@ -470,7 +536,7 @@ void ph_ocr_cancel(ph_ocr *ocr)
         return;
     atomic_store(&ocr->cancel, true);
     pthread_join(ocr->thread, NULL);
-    free(ocr->text);
+    ph_ocr_result_free(ocr->result);
     free(ocr->png);
     free(ocr);
 }

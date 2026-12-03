@@ -335,6 +335,8 @@ typedef struct app {
     AVFrame *snip_frame;
     ph_ocr *snip_ocr;
     unsigned snip_ocr_serial;
+    ph_rect snip_ocr_area;
+    bool snip_ocr_copy_all;
 } app;
 
 static bool controls_wanted(app *a);
@@ -3688,6 +3690,20 @@ static bool snip_png(app *a, ph_rect area, uint8_t **png, size_t *len)
     return ph_shot_png_rect(a->snip_frame, area.x, area.y, area.w, area.h, png, len) == 0;
 }
 
+static void copy_snip_text(app *a, char *text)
+{
+    bool copied = text && ph_hostclip_apply('T', text, strlen(text));
+    free(text);
+    if (!copied) {
+        ph_window_snip_note(a->win, "Couldn’t copy the text to the clipboard.", false);
+        return;
+    }
+    a->remote_clipboard_pending = false;
+    ph_window_set_detail(a->win, "Text copied to the clipboard.");
+    PH_LOGI("snip: copied recognized text");
+    close_snip(a);
+}
+
 /* Copies stay on this PC: clipboard sync skips anything Porthole writes. */
 static void tick_snip(app *a)
 {
@@ -3700,7 +3716,8 @@ static void tick_snip(app *a)
     unsigned serial = 0;
     uint8_t *png = NULL;
     size_t len = 0;
-    switch (ph_window_take_snip(a->win, &area, &serial)) {
+    ph_snip_request request = ph_window_take_snip(a->win, &area, &serial);
+    switch (request) {
     case PH_SNIP_CANCEL:
         close_snip(a);
         return;
@@ -3722,7 +3739,11 @@ static void tick_snip(app *a)
         close_snip(a);
         return;
     }
-    case PH_SNIP_COPY_TEXT:
+    case PH_SNIP_COPY_SELECTED_TEXT:
+        copy_snip_text(a, ph_window_snip_selected_text(a->win));
+        return;
+    case PH_SNIP_READ_TEXT:
+    case PH_SNIP_COPY_ALL_TEXT:
         ph_ocr_cancel(a->snip_ocr);
         a->snip_ocr = NULL;
         if (snip_png(a, area, &png, &len)) {
@@ -3734,6 +3755,8 @@ static void tick_snip(app *a)
             break;
         }
         a->snip_ocr_serial = serial;
+        a->snip_ocr_area = area;
+        a->snip_ocr_copy_all = request == PH_SNIP_COPY_ALL_TEXT;
         ph_window_snip_note(a->win, NULL, true);
         break;
     case PH_SNIP_NONE:
@@ -3747,25 +3770,23 @@ static void tick_snip(app *a)
         a->snip_ocr = NULL;
         return;
     }
-    char *text = NULL;
-    ph_ocr_state state = ph_ocr_poll(a->snip_ocr, &text);
+    ph_ocr_result *result = NULL;
+    ph_ocr_state state = ph_ocr_poll(a->snip_ocr, &result);
     if (state == PH_OCR_RUNNING)
         return;
     ph_ocr_cancel(a->snip_ocr);
     a->snip_ocr = NULL;
-    if (state == PH_OCR_DONE && text && text[0]) {
-        bool copied = ph_hostclip_apply('T', text, strlen(text));
-        free(text);
-        if (copied) {
-            ph_window_set_detail(a->win, "Text copied to the clipboard.");
-            PH_LOGI("snip: copied recognized text");
-            close_snip(a);
-            return;
+    if (state == PH_OCR_DONE && result && result->count) {
+        if (a->snip_ocr_copy_all) {
+            char *text = ph_ocr_result_text(result, 0, result->count);
+            ph_ocr_result_free(result);
+            copy_snip_text(a, text);
+        } else {
+            ph_window_snip_show_text(a->win, a->snip_ocr_area, result);
         }
-        ph_window_snip_note(a->win, "Couldn’t copy the text to the clipboard.", false);
         return;
     }
-    free(text);
+    ph_ocr_result_free(result);
     ph_window_snip_note(a->win, state == PH_OCR_DONE       ? "No text found"
                                 : state == PH_OCR_NO_MODEL ? "English text recognition data is missing."
                                                            : "Couldn’t read text. Try again.",

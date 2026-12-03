@@ -22,6 +22,7 @@
 #include "core/config.h"
 #include "core/version.h"
 #include "files/places.h"
+#include "media/ocr.h"
 #include "ui/text.h"
 #include "ui/brand_art.h"
 #include "ui/generated/titlebar_marks.h"
@@ -90,6 +91,12 @@ struct ph_window {
     bool snip_open, snip_text, snip_reading, clear_after_snip;
     SDL_Texture *snip_texture;
     ph_snip snip;
+    ph_ocr_result *snip_words;
+    SDL_Cursor *snip_text_cursor;
+    ph_rect snip_text_area;
+    int snip_word_anchor, snip_word_end;
+    bool snip_word_drag;
+    size_t snip_copy_first, snip_copy_end;
     int snip_focus, snip_press; /* 0 none, else 1 + button */
     char snip_note[96];
     ph_snip_request snip_request;
@@ -3840,13 +3847,24 @@ static void draw_workspace(ph_window *w, SDL_Rect area, ph_workspace_view page)
 
 /* ---- Screen snip */
 
-enum { SNIP_COPY_IMAGE, SNIP_COPY_TEXT, SNIP_CANCEL, SNIP_BUTTONS };
-static const char *const snip_labels[SNIP_BUTTONS] = {"Copy image", "Copy text", "Cancel"};
+enum { SNIP_FIRST, SNIP_SECOND, SNIP_THIRD, SNIP_BUTTONS };
+#define SNIP_TEXT_FOOTER 86
+
+static const char *snip_button_label(const ph_window *w, int button)
+{
+    static const char *const crop[] = {"Copy image", "Select text", "Cancel"};
+    static const char *const text[] = {"Copy text", "Select all", "Back"};
+    if (w->snip_words)
+        return text[button];
+    return button == SNIP_SECOND && w->snip_reading ? "Reading text…" : crop[button];
+}
 
 static SDL_Rect snip_view(const ph_window *w, int width, int height)
 {
     int top = content_top(w);
-    SDL_Rect r = fit_rect(picture_column_w(w, width), height - top, w->snip.source.w, w->snip.source.h);
+    int footer = w->snip_words ? SNIP_TEXT_FOOTER : 0;
+    SDL_Rect r = fit_rect(picture_column_w(w, width), height - top - footer,
+                         w->snip.source.w, w->snip.source.h);
     r.y += top;
     return r;
 }
@@ -3858,7 +3876,9 @@ static ph_rect snip_ph_rect(SDL_Rect r)
 
 static bool snip_button_enabled(const ph_window *w, int button)
 {
-    return button != SNIP_COPY_TEXT || (w->snip_text && !w->snip_reading);
+    if (w->snip_words)
+        return button != SNIP_FIRST || w->snip_word_anchor >= 0;
+    return button != SNIP_SECOND || (w->snip_text && !w->snip_reading && !w->snip.dragging);
 }
 
 /* The buttons sit under the selection, above it when there is no room, and
@@ -3870,15 +3890,22 @@ static void snip_layout(const ph_window *w, int width, int height, SDL_Rect *vie
     int font = PH_TEXT(12, PH_FONT_MEDIUM), total = 12;
     int widths[SNIP_BUTTONS];
     for (int i = 0; i < SNIP_BUTTONS; i++) {
-        widths[i] = ph_text_width(i == SNIP_COPY_TEXT && w->snip_reading ? "Reading text…"
-                                                                         : snip_labels[i], font) + 26;
+        widths[i] = ph_text_width(snip_button_label(w, i), font) + 26;
         total += widths[i] + (i ? 6 : 0);
     }
     bar->w = total;
     bar->h = 44;
-    int left = view->x + 6, right = view->x + view->w - 6;
+    int column = picture_column_w(w, width);
+    int left = 6, right = column - 6;
+    if (total <= view->w - 12) {
+        left = view->x + 6;
+        right = view->x + view->w - 6;
+    }
     int top = view->y + 6, bottom = view->y + view->h - 6;
-    if (ph_snip_has_selection(&w->snip)) {
+    if (w->snip_words) {
+        bar->x = (column - bar->w) / 2;
+        bar->y = height - bar->h - 6;
+    } else if (ph_snip_has_selection(&w->snip)) {
         ph_rect sel = ph_snip_view_rect(&w->snip, snip_ph_rect(*view), w->snip.selection);
         bar->x = sel.x + sel.w - bar->w;
         bar->y = sel.y + sel.h + 8;
@@ -3905,13 +3932,51 @@ static void snip_dim(SDL_Renderer *renderer, SDL_Rect r)
         paint(renderer, r, 0, 0, 0, 120);
 }
 
+static ph_rect snip_word_box(const ph_window *w, size_t i)
+{
+    ph_rect box = w->snip_words->words[i].box;
+    ph_rect area = w->snip_text_area;
+    if (box.x < 0 || box.y < 0 || box.w <= 0 || box.h <= 0 ||
+        box.x > area.w - box.w || box.y > area.h - box.h)
+        return (ph_rect){0};
+    box.x += area.x;
+    box.y += area.y;
+    return box;
+}
+
+static void draw_snip_words(ph_window *w, SDL_Rect view)
+{
+    int first = SDL_min(w->snip_word_anchor, w->snip_word_end);
+    int last = SDL_max(w->snip_word_anchor, w->snip_word_end);
+    SDL_Color accent = ph_theme(w->dark)->accent;
+    for (size_t i = 0; i < w->snip_words->count; i++) {
+        ph_rect box = snip_word_box(w, i);
+        if (!box.w)
+            continue;
+        ph_rect r = ph_snip_view_rect(&w->snip, snip_ph_rect(view), box);
+        SDL_Rect outline = {r.x - 1, r.y - 1, r.w + 2, r.h + 2};
+        bool selected = (int)i >= first && (int)i <= last;
+        if (selected)
+            paint(w->renderer, outline, accent.r, accent.g, accent.b, 115);
+        SDL_SetRenderDrawBlendMode(w->renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(w->renderer, 20, 24, 16, 150);
+        SDL_RenderDrawRect(w->renderer, &outline);
+        SDL_SetRenderDrawColor(w->renderer, accent.r, accent.g, accent.b, selected ? 255 : 180);
+        SDL_Rect inner = {r.x, r.y, SDL_max(1, r.w), SDL_max(1, r.h)};
+        SDL_RenderDrawRect(w->renderer, &inner);
+        SDL_SetRenderDrawBlendMode(w->renderer, SDL_BLENDMODE_NONE);
+    }
+}
+
 static void draw_snip(ph_window *w, int width, int height)
 {
     SDL_Rect view, buttons[SNIP_BUTTONS], bar;
     snip_layout(w, width, height, &view, buttons, &bar);
     if (view.w <= 0 || view.h <= 0)
         return;
-    if (ph_snip_has_selection(&w->snip)) {
+    if (w->snip_words) {
+        draw_snip_words(w, view);
+    } else if (ph_snip_has_selection(&w->snip)) {
         ph_rect s = ph_snip_view_rect(&w->snip, snip_ph_rect(view), w->snip.selection);
         snip_dim(w->renderer, (SDL_Rect){view.x, view.y, view.w, s.y - view.y});
         snip_dim(w->renderer, (SDL_Rect){view.x, s.y + s.h, view.w, view.y + view.h - s.y - s.h});
@@ -3943,12 +4008,12 @@ static void draw_snip(ph_window *w, int width, int height)
     rounded(w->renderer, bar, 12, color_stage_raised);
     for (int i = 0; i < SNIP_BUTTONS; i++) {
         bool enabled = snip_button_enabled(w, i);
-        bool primary = i == SNIP_COPY_IMAGE;
+        bool primary = i == SNIP_FIRST && enabled;
         if (w->snip_focus == i + 1)
             rounded(w->renderer, (SDL_Rect){buttons[i].x - 2, buttons[i].y - 2, buttons[i].w + 4,
                                             buttons[i].h + 4}, 9, color_live);
         rounded(w->renderer, buttons[i], 7, primary ? color_on_ink : color_stage);
-        const char *label = i == SNIP_COPY_TEXT && w->snip_reading ? "Reading text…" : snip_labels[i];
+        const char *label = snip_button_label(w, i);
         int font = PH_TEXT(12, PH_FONT_MEDIUM);
         int tw = ph_text_width(label, font);
         draw_text(w->renderer, label, buttons[i].x + (buttons[i].w - tw) / 2,
@@ -3956,15 +4021,16 @@ static void draw_snip(ph_window *w, int width, int height)
                   primary ? color_stage : enabled ? color_on_ink : color_stage_muted);
     }
     const char *note = w->snip_note[0] ? w->snip_note
-                       : !w->snip_text ? "Copy text needs Tesseract text recognition on this PC."
-                                       : NULL;
+                       : !w->snip_text ? "Text selection needs Tesseract on this PC." : NULL;
     if (note) {
         int font = PH_TEXT(11, PH_FONT_MEDIUM);
-        int nw = SDL_min(view.w - 12, ph_text_width(note, font) + 24);
+        int left = w->snip_words ? 6 : view.x + 6;
+        int right = w->snip_words ? picture_column_w(w, width) - 6 : view.x + view.w - 6;
+        int nw = SDL_min(right - left, ph_text_width(note, font) + 24);
         int nh = text_height(note, nw - 24, font) + 14;
-        SDL_Rect pill = {SDL_max(view.x + 6, SDL_min(bar.x + bar.w - nw, view.x + view.w - 6 - nw)),
-                         bar.y - nh - 6, nw, nh};
-        if (pill.y < view.y + 6)
+        int x = w->snip_words ? bar.x + (bar.w - nw) / 2 : bar.x + bar.w - nw;
+        SDL_Rect pill = {SDL_max(left, SDL_min(x, right - nw)), bar.y - nh - 6, nw, nh};
+        if (!w->snip_words && pill.y < view.y + 6)
             pill.y = bar.y + bar.h + 6;
         rounded(w->renderer, pill, 8, color_stage);
         draw_text(w->renderer, note, pill.x + 12, pill.y + 7, nw - 24, font, color_on_ink);
@@ -3979,13 +4045,76 @@ static void snip_changed(ph_window *w, unsigned before)
     }
 }
 
+static void snip_text_cursor(ph_window *w, bool on_word)
+{
+    if (on_word && !w->snip_text_cursor)
+        w->snip_text_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_IBEAM);
+    if (on_word && w->snip_text_cursor)
+        SDL_SetCursor(w->snip_text_cursor);
+    else if (w->snip_text_cursor && SDL_GetCursor() == w->snip_text_cursor)
+        SDL_SetCursor(SDL_GetDefaultCursor());
+}
+
+static void snip_leave_text(ph_window *w)
+{
+    snip_text_cursor(w, false);
+    ph_ocr_result_free(w->snip_words);
+    w->snip_words = NULL;
+    w->snip_word_drag = false;
+    w->snip_word_anchor = w->snip_word_end = -1;
+    w->snip_focus = 0;
+    w->snip_note[0] = 0;
+}
+
+static int snip_pick_word(const ph_window *w, int x, int y, bool nearest)
+{
+    int pick = -1;
+    int64_t best = INT64_MAX;
+    for (size_t i = 0; i < w->snip_words->count; i++) {
+        ph_rect r = snip_word_box(w, i);
+        if (!r.w)
+            continue;
+        int dx = SDL_max(0, SDL_max(r.x - x, x - (r.x + r.w - 1)));
+        int dy = SDL_max(0, SDL_max(r.y - y, y - (r.y + r.h - 1)));
+        if (!dx && !dy)
+            return (int)i;
+        int64_t distance = (int64_t)dx * dx + (int64_t)dy * dy;
+        if (nearest && distance < best) {
+            pick = (int)i;
+            best = distance;
+        }
+    }
+    return pick;
+}
+
+static void snip_select_all_text(ph_window *w)
+{
+    w->snip_word_anchor = 0;
+    w->snip_word_end = (int)w->snip_words->count - 1;
+}
+
+static void snip_request(ph_window *w, ph_snip_request request)
+{
+    w->snip_request = request;
+    w->snip_request_serial = w->snip.serial;
+}
+
 static void snip_activate(ph_window *w, int button)
 {
     if (!snip_button_enabled(w, button))
         return;
-    w->snip_request = button == SNIP_COPY_IMAGE ? PH_SNIP_COPY_IMAGE
-                      : button == SNIP_COPY_TEXT ? PH_SNIP_COPY_TEXT : PH_SNIP_CANCEL;
-    w->snip_request_serial = w->snip.serial;
+    if (!w->snip_words) {
+        snip_request(w, button == SNIP_FIRST ? PH_SNIP_COPY_IMAGE
+                        : button == SNIP_SECOND ? PH_SNIP_READ_TEXT : PH_SNIP_CANCEL);
+    } else if (button == SNIP_FIRST) {
+        w->snip_copy_first = (size_t)SDL_min(w->snip_word_anchor, w->snip_word_end);
+        w->snip_copy_end = (size_t)SDL_max(w->snip_word_anchor, w->snip_word_end) + 1;
+        snip_request(w, PH_SNIP_COPY_SELECTED_TEXT);
+    } else if (button == SNIP_SECOND) {
+        snip_select_all_text(w);
+    } else {
+        snip_leave_text(w);
+    }
 }
 
 /* Everything inside the picture belongs to the snip: nothing reaches the iPhone. */
@@ -4007,7 +4136,7 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
         bool ctrl = (mod & (KMOD_CTRL | KMOD_GUI)) != 0, shift = (mod & KMOD_SHIFT) != 0;
         int step = shift ? PH_SNIP_BIG_STEP : PH_SNIP_STEP;
         if (key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_F7)
-            snip_activate(w, SNIP_CANCEL);
+            snip_request(w, PH_SNIP_CANCEL);
         else if (key == SDL_SCANCODE_TAB) {
             for (int tries = 0; tries < SNIP_BUTTONS; tries++) {
                 w->snip_focus = shift ? (w->snip_focus <= 1 ? SNIP_BUTTONS : w->snip_focus - 1)
@@ -4017,16 +4146,34 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
             }
         } else if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER ||
                    key == SDL_SCANCODE_SPACE)
-            snip_activate(w, w->snip_focus ? w->snip_focus - 1 : SNIP_COPY_IMAGE);
-        else if (ctrl && key == SDL_SCANCODE_C)
-            snip_activate(w, shift ? SNIP_COPY_TEXT : SNIP_COPY_IMAGE);
-        else if (ctrl && key == SDL_SCANCODE_A)
-            ph_snip_select_all(&w->snip);
-        else if (key == SDL_SCANCODE_LEFT || key == SDL_SCANCODE_RIGHT || key == SDL_SCANCODE_UP ||
-                 key == SDL_SCANCODE_DOWN) {
-            int dx = key == SDL_SCANCODE_LEFT ? -step : key == SDL_SCANCODE_RIGHT ? step : 0;
-            int dy = key == SDL_SCANCODE_UP ? -step : key == SDL_SCANCODE_DOWN ? step : 0;
-            ph_snip_nudge(&w->snip, dx, dy, ctrl);
+            snip_activate(w, w->snip_focus ? w->snip_focus - 1 : SNIP_FIRST);
+        else if (ctrl && key == SDL_SCANCODE_C) {
+            if (w->snip_words && shift)
+                snip_select_all_text(w);
+            if (!w->snip_words && shift) {
+                if (snip_button_enabled(w, SNIP_SECOND))
+                    snip_request(w, PH_SNIP_COPY_ALL_TEXT);
+            } else {
+                snip_activate(w, SNIP_FIRST);
+            }
+        } else if (ctrl && key == SDL_SCANCODE_A) {
+            if (w->snip_words)
+                snip_select_all_text(w);
+            else
+                ph_snip_select_all(&w->snip);
+        } else if (key == SDL_SCANCODE_LEFT || key == SDL_SCANCODE_RIGHT ||
+                   key == SDL_SCANCODE_UP || key == SDL_SCANCODE_DOWN) {
+            if (w->snip_words) {
+                int delta = key == SDL_SCANCODE_LEFT || key == SDL_SCANCODE_UP ? -1 : 1;
+                int end = w->snip_word_end + delta;
+                w->snip_word_end = SDL_max(0, SDL_min(end, (int)w->snip_words->count - 1));
+                if (!shift || w->snip_word_anchor < 0)
+                    w->snip_word_anchor = w->snip_word_end;
+            } else {
+                int dx = key == SDL_SCANCODE_LEFT ? -step : key == SDL_SCANCODE_RIGHT ? step : 0;
+                int dy = key == SDL_SCANCODE_UP ? -step : key == SDL_SCANCODE_DOWN ? step : 0;
+                ph_snip_nudge(&w->snip, dx, dy, ctrl);
+            }
         }
         snip_changed(w, before);
         ph_window_redraw(w);
@@ -4044,11 +4191,19 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
     int x = event->type == SDL_MOUSEMOTION ? event->motion.x : event->button.x;
     int y = event->type == SDL_MOUSEMOTION ? event->motion.y : event->button.y;
     /* The title bar and the side panels keep working. */
-    if (!w->snip.dragging && !w->snip_press &&
-        (y < content_top(w) || x >= picture_column_w(w, width)))
+    if (!w->snip.dragging && !w->snip_word_drag && !w->snip_press &&
+        (y < content_top(w) || x >= picture_column_w(w, width))) {
+        snip_text_cursor(w, false);
         return false;
+    }
     SDL_Point point = {x, y};
-    int fx, fy;
+    int fx, fy, old_word = w->snip_word_end;
+    if (w->snip_words && event->type == SDL_MOUSEMOTION) {
+        bool on_word = SDL_PointInRect(&point, &view) &&
+                       ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy) &&
+                       snip_pick_word(w, fx, fy, false) >= 0;
+        snip_text_cursor(w, w->snip_word_drag || on_word);
+    }
     if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT) {
         for (int i = 0; i < SNIP_BUTTONS; i++)
             if (SDL_PointInRect(&point, &buttons[i])) {
@@ -4057,9 +4212,21 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
             }
         if (!SDL_PointInRect(&point, &bar) &&
             ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy)) {
-            ph_snip_press(&w->snip, fx, fy);
+            if (w->snip_words) {
+                int word = SDL_PointInRect(&point, &view) ? snip_pick_word(w, fx, fy, false) : -1;
+                w->snip_word_anchor = w->snip_word_end = word;
+                w->snip_word_drag = word >= 0;
+                w->snip_note[0] = 0;
+            } else {
+                ph_snip_press(&w->snip, fx, fy);
+                if (w->snip_reading && w->snip.serial == before)
+                    w->snip.serial++;
+            }
             w->snip_focus = 0;
         }
+    } else if (event->type == SDL_MOUSEMOTION && w->snip_word_drag &&
+               ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy)) {
+        w->snip_word_end = snip_pick_word(w, fx, fy, true);
     } else if (event->type == SDL_MOUSEMOTION && w->snip.dragging &&
                ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy)) {
         ph_snip_drag(&w->snip, fx, fy);
@@ -4069,13 +4236,17 @@ static bool snip_event(ph_window *w, const SDL_Event *event)
             w->snip_press = 0;
             if (SDL_PointInRect(&point, &buttons[button]))
                 snip_activate(w, button);
+        } else if (w->snip_word_drag) {
+            if (ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy))
+                w->snip_word_end = snip_pick_word(w, fx, fy, true);
+            w->snip_word_drag = false;
         } else if (w->snip.dragging &&
                    ph_snip_frame_point(&w->snip, snip_ph_rect(view), x, y, &fx, &fy)) {
             ph_snip_release(&w->snip, fx, fy);
         }
     }
     snip_changed(w, before);
-    if (event->type != SDL_MOUSEMOTION || w->snip.serial != before)
+    if (event->type != SDL_MOUSEMOTION || w->snip.serial != before || w->snip_word_end != old_word)
         ph_window_redraw(w);
     return true;
 }
@@ -4123,7 +4294,7 @@ void ph_window_close_snip(ph_window *w)
     w->snip_open = false;
     w->snip_request = PH_SNIP_NONE;
     w->snip_reading = false;
-    w->snip_note[0] = 0;
+    snip_leave_text(w);
     if (w->snip_texture)
         SDL_DestroyTexture(w->snip_texture);
     w->snip_texture = NULL;
@@ -4150,7 +4321,8 @@ ph_snip_request ph_window_take_snip(ph_window *w, ph_rect *area, unsigned *seria
     w->snip_request = PH_SNIP_NONE;
     if (serial)
         *serial = w->snip_request_serial;
-    if ((request == PH_SNIP_COPY_IMAGE || request == PH_SNIP_COPY_TEXT) && area &&
+    if ((request == PH_SNIP_COPY_IMAGE || request == PH_SNIP_READ_TEXT ||
+         request == PH_SNIP_COPY_ALL_TEXT) && area &&
         !ph_snip_crop(&w->snip, area)) {
         ph_snip whole = w->snip;
         ph_snip_select_all(&whole);
@@ -4165,14 +4337,31 @@ unsigned ph_window_snip_serial(const ph_window *w)
     return w ? w->snip.serial : 0;
 }
 
+void ph_window_snip_show_text(ph_window *w, ph_rect area, ph_ocr_result *result)
+{
+    if (!w || !w->snip_open) {
+        ph_ocr_result_free(result);
+        return;
+    }
+    snip_leave_text(w);
+    w->snip_words = result;
+    w->snip_text_area = area;
+    ph_window_snip_note(w, "Drag over words or choose Select all", false);
+}
+
+char *ph_window_snip_selected_text(const ph_window *w)
+{
+    return w ? ph_ocr_result_text(w->snip_words, w->snip_copy_first, w->snip_copy_end) : NULL;
+}
+
 void ph_window_snip_note(ph_window *w, const char *note, bool reading)
 {
     if (!w || !w->snip_open)
         return;
     snprintf(w->snip_note, sizeof w->snip_note, "%s", note ? note : "");
     w->snip_reading = reading;
-    if (reading && w->snip_focus == SNIP_COPY_TEXT + 1)
-        w->snip_focus = SNIP_COPY_IMAGE + 1;
+    if (reading && w->snip_focus == SNIP_SECOND + 1)
+        w->snip_focus = SNIP_FIRST + 1;
     ph_window_redraw(w);
 }
 
@@ -4209,7 +4398,8 @@ void ph_window_redraw(ph_window *w)
                                                         w->snip.source.w, w->snip.source.h}
                                            : w->screen;
             SDL_Rect content = {0, top, pic_out_w, out_h - top};
-            SDL_Rect dst = fit_rect(pic_out_w, content.h, source.w, source.h);
+            int footer = w->snip_words ? bar_output_px(SNIP_TEXT_FOOTER, height, out_h) : 0;
+            SDL_Rect dst = fit_rect(pic_out_w, content.h - footer, source.w, source.h);
             paint(w->renderer, content, 11, 12, 13, 255);
             dst.y += top;
             SDL_RenderCopy(w->renderer, w->snip_open ? w->snip_texture : w->texture, &source, &dst);
@@ -4754,6 +4944,12 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
         bool cancel_press = state == SDL_WINDOWEVENT_FOCUS_LOST || state == SDL_WINDOWEVENT_MINIMIZED ||
                             state == SDL_WINDOWEVENT_HIDDEN;
         bool clear_hover = cancel_press || state == SDL_WINDOWEVENT_LEAVE;
+        if (w->snip_open && clear_hover)
+            snip_text_cursor(w, false);
+        if (w->snip_open && cancel_press) {
+            w->snip_word_drag = false;
+            w->snip_press = 0;
+        }
         if (cancel_press && w->chrome_down) {
             w->chrome_down = w->chrome_drag = false;
             w->chrome_press = CHROME_NONE;
@@ -5107,6 +5303,11 @@ void ph_window_destroy(ph_window *w)
         SDL_FreeCursor(w->pane_resize_cursor);
     }
     ph_workspace_destroy(w->workspace);
+    ph_ocr_result_free(w->snip_words);
+    if (w->snip_text_cursor) {
+        snip_text_cursor(w, false);
+        SDL_FreeCursor(w->snip_text_cursor);
+    }
     if (w->snip_texture)
         SDL_DestroyTexture(w->snip_texture);
     if (w->texture)

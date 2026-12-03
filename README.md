@@ -36,10 +36,12 @@ Settings during sharing to change preferences alongside the picture. **F8** save
 screenshot and **F9** starts or stops an H.264 recording. Open the Captures folder from
 **Screen and audio**. **Screen snip** (**F7**, or the toolbar button under Screenshot)
 freezes the picture so you can drag an area, or move and resize it with the arrow keys
-(Ctrl+arrows), then **Copy image** or **Copy text**. Esc cancels. Nothing you do in a snip
-reaches the iPhone, and clipboard sync never sends a snip to it. Copy text reads the area
-with Tesseract on this PC (English): the Windows packages include it in `ocr/`; on Linux
-install `tesseract-ocr` and `tesseract-ocr-eng`. On Wayland, images are copied through
+(Ctrl+arrows). **Copy image** copies the area. **Select text** highlights detected words.
+Drag across the words you want or choose **Select all**, then
+choose **Copy text**. **Ctrl+Shift+C** copies all detected text directly. Recognition uses
+Tesseract on this PC (English). The Windows packages include it in `ocr/`. On Linux,
+install `tesseract-ocr` and `tesseract-ocr-eng`. Esc cancels the snip. Snip input and copies
+stay on the PC. On Wayland, images are copied through
 `wl-copy` from `wl-clipboard` when it is installed. The embedded Geist and
 Geist Mono variable typefaces are rasterized by FreeType at the actual display pixel size and
 weight; Windows requests per-monitor DPI awareness to avoid OS bitmap scaling. The typeface

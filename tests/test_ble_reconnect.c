@@ -8,6 +8,7 @@
 
 #include "app.h"
 #include "airplay/receiver.h"
+#include "media/ocr.h"
 #include "ui/window.h"
 #include "ui/drag_ghost.h"
 #include "video/decoder.h"
@@ -194,6 +195,9 @@ ph_snip_request ph_window_take_snip(ph_window *w, ph_rect *area, unsigned *seria
 { (void)w; (void)area; (void)serial; return PH_SNIP_NONE; }
 unsigned ph_window_snip_serial(const ph_window *w) { (void)w; return 0; }
 void ph_window_snip_note(ph_window *w, const char *note, bool reading) { (void)w; (void)note; (void)reading; }
+void ph_window_snip_show_text(ph_window *w, ph_rect area, ph_ocr_result *result)
+{ (void)w; (void)area; ph_ocr_result_free(result); }
+char *ph_window_snip_selected_text(const ph_window *w) { (void)w; return NULL; }
 void ph_window_set_input_policy(ph_window *w, bool ready, ph_control_policy policy)
 {
     (void)w;
