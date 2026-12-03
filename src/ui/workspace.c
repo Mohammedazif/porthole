@@ -2624,7 +2624,8 @@ static int control_settings(ph_workspace *u, int x, int y, int width)
         toggle_row("Enable PC controls", "Allow this PC’s mouse and keyboard to control your iPhone.",
                    PH_WORKSPACE_CONTROLS, !u->live.paused),
         value_row("Activation", "Managed under Mouse and keyboard in the iPhone app.", activation),
-        button_row("Bluetooth and pointer setup", "Pair over Bluetooth and check pointer alignment.",
+        button_row("Bluetooth and pointer setup",
+                   u->live.relative ? "Pair over Bluetooth and check pointer alignment." : "Pair the iPhone over Bluetooth.",
                    "Set up controls", PH_WORKSPACE_SETUP, true),
         value_row("Bluetooth device", NULL, u->live.bluetooth_peer[0] ? u->live.bluetooth_peer
                                                                        : "Name unavailable")
@@ -2638,12 +2639,13 @@ static int control_settings(ph_workspace *u, int x, int y, int width)
         y = setting_group(u, x, y, width, "SHARING WINDOW", &sharing, 1);
     }
     setting_row pointer[] = {
-        segment_row("Pointer mode", "Restart Porthole on this PC and pair the iPhone again.",
-                    "Absolute", "Relative", PH_WORKSPACE_POINTER, u->live.relative),
+        button_row("Relative pointer", "Pair the iPhone again in Bluetooth settings after switching.",
+                   "Use Absolute", PH_WORKSPACE_POINTER, true),
         segment_row("Wheel scrolling", "Feed mode converts each scroll burst into a swipe. F4 toggles this mode.",
                     "Normal", "Feed", PH_WORKSPACE_FEED, u->live.feed)
     };
-    y = setting_group(u, x, y, width, "POINTER", pointer, SDL_arraysize(pointer));
+    size_t first = u->live.relative ? 0 : 1;
+    y = setting_group(u, x, y, width, "POINTER", pointer + first, SDL_arraysize(pointer) - first);
     setting_row keyboard[] = {
         toggle_row("Use Ctrl as Command", "Use familiar shortcuts such as Ctrl+C, Ctrl+V and Ctrl+A.",
                    PH_WORKSPACE_CTRL_COMMAND, u->live.ctrl_command),
@@ -3040,8 +3042,6 @@ static void settings(ph_workspace *u)
         fitted_label(u, "Screen sharing continues", b.x + 30, bottom + 10, b.w / 2 - 30,
                      10, false, u->muted);
         const char *controls = verification_required(u) ? "Bluetooth verification required"
-                               : u->live.controls && u->section == PH_SETTINGS_HELP
-                                   ? "PC controls paused in Help"
                                : u->live.controls ? "Mouse active over iPhone preview"
                                : u->live.paused ? "PC controls disabled"
                                                 : "PC controls inactive";

@@ -56,6 +56,7 @@ typedef enum ph_window_action {
     PH_WINDOW_ACTION_MUTE,
     PH_WINDOW_ACTION_QUIT,
     PH_WINDOW_ACTION_SAVE,
+    PH_WINDOW_ACTION_POINTER_MODE,
     PH_WINDOW_ACTION_PICK_FOLDER,
     PH_WINDOW_ACTION_SAVE_DOWNLOADS,
     PH_WINDOW_ACTION_SOUND_MODE /* ph_window_take_sound_mode has the choice */
@@ -64,8 +65,8 @@ typedef enum ph_window_action {
 ph_window_action ph_window_take_action(ph_window *w);
 bool ph_window_ctrl_is_command(const ph_window *w);
 bool ph_window_release_on_blur(const ph_window *w);
-bool ph_window_next_relative(const ph_window *w);
-void ph_window_set_prefs(ph_window *w, bool ctrl_command, bool release_blur, bool next_relative);
+bool ph_window_relative(const ph_window *w);
+void ph_window_set_prefs(ph_window *w, bool ctrl_command, bool release_blur, bool relative);
 
 /* A line in the Transfers panel. active is the one in progress; NULL clears it.
  * set_active returns true when the line changed. show_transfers opens that panel. */

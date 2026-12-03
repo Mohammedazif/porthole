@@ -132,7 +132,7 @@ struct ph_window {
     bool media_keys;
     bool feed_on, paused, sound_on; /* app state shown in Settings */
     int sound_mode, picked_sound_mode; /* ph_sound_mode; picked is -1 until chosen */
-    bool next_relative;
+    bool relative;
     char save_label[128];
     char save_about[256];
     bool save_custom;
@@ -464,7 +464,7 @@ static void draw_qr(SDL_Renderer *renderer, const char *text, SDL_Rect box)
  * control: a switch, a two-way choice, or a button. */
 enum { SET_SWITCH, SET_CHOICE, SET_BUTTON };
 enum {
-    SET_POINTER, SET_WHEEL, SET_PAUSE, SET_GUIDE, SET_CTRL, SET_MEDIA, SET_BLUR, SET_SOUND,
+    SET_WHEEL, SET_POINTER, SET_PAUSE, SET_GUIDE, SET_CTRL, SET_MEDIA, SET_BLUR, SET_SOUND,
     SET_SAVE, SET_COPY, SET_FORGET, SET_QUIT, SET_ROWS
 };
 
@@ -477,11 +477,10 @@ typedef struct setting_row {
 } setting_row;
 
 static const setting_row setting_rows[SET_ROWS] = {
-    [SET_POINTER] = {"CONTROLS", "Pointer", "Absolute puts the iPhone pointer where your mouse is. "
-                     "Restart Porthole on this PC and pair the iPhone again.",
-                     SET_CHOICE, "Absolute", "Relative"},
-    [SET_WHEEL] = {NULL, "Wheel scrolling", "Feed turns each wheel burst into one swipe, for Reels "
+    [SET_WHEEL] = {"CONTROLS", "Wheel scrolling", "Feed turns each wheel burst into one swipe, for Reels "
                    "and Shorts. F4 switches.", SET_CHOICE, "Normal", "Feed"},
+    [SET_POINTER] = {NULL, "Relative pointer", "Pair the iPhone again in Bluetooth settings after switching.",
+                     SET_BUTTON, "Use Absolute", NULL},
     [SET_PAUSE] = {NULL, "Pause controls", "Keep watching without sending your mouse and keyboard.",
                    SET_SWITCH, NULL, NULL},
     [SET_GUIDE] = {NULL, "Setup guide", "Pair over Bluetooth and check the pointer lines up.",
@@ -505,7 +504,6 @@ static const setting_row setting_rows[SET_ROWS] = {
 static bool setting_on(const ph_window *w, int row)
 {
     switch (row) {
-    case SET_POINTER: return w->next_relative;
     case SET_WHEEL: return w->feed_on;
     case SET_PAUSE: return w->paused;
     case SET_CTRL: return w->ctrl_command;
@@ -515,6 +513,11 @@ static bool setting_on(const ph_window *w, int row)
     case SET_SAVE: return w->save_custom;
     default: return false;
     }
+}
+
+static bool setting_visible(const ph_window *w, int row)
+{
+    return row != SET_POINTER || w->relative;
 }
 
 /* The save-folder line changes the height of that settings row, so refresh it
@@ -547,6 +550,8 @@ static int settings_column(int width, int *left)
 
 static const char *setting_about(const ph_window *w, int row)
 {
+    if (row == SET_GUIDE && !w->relative)
+        return "Pair the iPhone over Bluetooth.";
     if (row == SET_COPY)
         return w->pull_hint[0] ? w->pull_hint : "Shown once the iPhone connection starts.";
     if (row == SET_SAVE)
@@ -603,6 +608,8 @@ static int settings_hit(const ph_window *w, int width, int height, SDL_Point p)
     if (p.y < settings_top() - 8)
         return CHROME_PANEL;
     for (int row = 0; row < SET_ROWS; row++) {
+        if (!setting_visible(w, row))
+            continue;
         setting_box b = setting_layout(w, width, row, &y);
         SDL_Rect hit = b.control;
         if (b.row.y > height)
@@ -635,6 +642,8 @@ static void draw_settings(ph_window *w, int width, int height)
     paint(r, (SDL_Rect){0, PH_WINDOW_BAR_PX, width, height - PH_WINDOW_BAR_PX}, 243, 244, 246, 255);
     SDL_RenderSetClipRect(r, &clip);
     for (int row = 0; row < SET_ROWS; row++) {
+        if (!setting_visible(w, row))
+            continue;
         const setting_row *s = &setting_rows[row];
         int top_of_section = y;
         setting_box b = setting_layout(w, width, row, &y);
@@ -1158,9 +1167,9 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         break;
     case PH_SETUP_CALIBRATE:
         step_icon = PH_ICON_MOUSE;
-        body = "Leave the iPhone on a still page, such as Calculator.\n"
-               "The pointer moves to three targets. No taps are sent.\n\n"
-               "Do not touch the phone during the check. The result is saved only after all three targets match.";
+        body = "Open Calculator on your iPhone and leave it on that screen.\n"
+               "Keep the iPhone still while Porthole moves the pointer to three targets.\n\n"
+               "Porthole saves the alignment once it confirms all three targets.";
         break;
     case PH_SETUP_FINISH:
         step_icon = PH_ICON_CHECK;
@@ -1200,7 +1209,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                        : s->error == PH_SETUP_CONNECTION_LOST ? "Connection lost. Reconnect, then retry."
                        : s->error == PH_SETUP_CANCELED ? "Check paused. Press Start to retry."
                        : s->error == PH_SETUP_SAVE_FAILED ? "Could not save calibration. Check the configuration folder, then retry."
-                       : "Pointer not confirmed. Check AssistiveTouch and Tracking Sensitivity, then retry.";
+                       : "Couldn’t confirm the pointer. Open Calculator, make sure AssistiveTouch is on, then retry.";
     const char *pc = w->pc_name[0] ? w->pc_name : "Porthole";
     if (s->step == PH_SETUP_MIRROR) {
         snprintf(instructions, sizeof instructions,
@@ -2409,18 +2418,18 @@ bool ph_window_release_on_blur(const ph_window *w)
     return !w || w->release_blur;
 }
 
-bool ph_window_next_relative(const ph_window *w)
+bool ph_window_relative(const ph_window *w)
 {
-    return w && w->next_relative;
+    return w && w->relative;
 }
 
-void ph_window_set_prefs(ph_window *w, bool ctrl_command, bool release_blur, bool next_relative)
+void ph_window_set_prefs(ph_window *w, bool ctrl_command, bool release_blur, bool relative)
 {
     if (!w)
         return;
     w->ctrl_command = ctrl_command;
     w->release_blur = release_blur;
-    w->next_relative = next_relative;
+    w->relative = relative;
 }
 
 void ph_window_note_transfer(ph_window *w, const char *line)
@@ -2494,6 +2503,8 @@ bool ph_window_settings_target(ph_window *w, int row, int side, int *x, int *y)
     }
     top = settings_top() - w->modal_scroll;
     for (int i = 0; i <= row; i++) {
+        if (!setting_visible(w, i))
+            continue;
         setting_box b = setting_layout(w, width, i, &top);
         if (i == row) {
             SDL_Rect c = setting_rows[i].kind == SET_CHOICE ? (side ? b.right : b.left) : b.control;
@@ -2842,6 +2853,7 @@ bool ph_window_help_visible(const ph_window *w)
 bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint16 modifiers)
 {
     if (!w || !w->settings_visible || !mirror_chrome(w) || w->snip_open || ph_window_send_target_open(w) ||
+        ph_workspace_current_section(w->workspace) == PH_SETTINGS_HELP ||
         ph_workspace_owns_keyboard(w->workspace))
         return false;
     Uint16 held = modifiers & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI);
@@ -3782,7 +3794,7 @@ static void draw_workspace(ph_window *w, SDL_Rect area, ph_workspace_view page)
                               .ctrl_command = w->ctrl_command,
                               .media_keys = w->media_keys,
                               .release_blur = w->release_blur,
-                              .relative = w->next_relative,
+                              .relative = w->relative,
                               .sound = w->sound_on,
                               .sound_mode = w->sound_mode,
                               .recording = w->recording,
@@ -4289,8 +4301,7 @@ void ph_window_clear(ph_window *w)
 static bool settings_preview(const ph_window *w)
 {
     return w->settings_visible && w->page == PH_WORKSPACE_HOME && !w->help_visible &&
-           !w->diagnostics_visible && !w->pairing_visible &&
-           ph_workspace_current_section(w->workspace) != PH_SETTINGS_HELP;
+           !w->diagnostics_visible && !w->pairing_visible;
 }
 
 static bool picture_point(const ph_window *w, int x, int y, double *vx, double *vy,
@@ -4398,8 +4409,10 @@ static void dispatch_workspace_action(ph_window *w)
         w->pending_action = PH_WINDOW_ACTION_PICK_FOLDER;
         break;
     case PH_WORKSPACE_POINTER:
-        w->next_relative = !w->next_relative;
-        w->pending_action = PH_WINDOW_ACTION_SAVE;
+        if (w->relative) {
+            w->relative = false;
+            w->pending_action = PH_WINDOW_ACTION_POINTER_MODE;
+        }
         break;
     case PH_WORKSPACE_CTRL_COMMAND:
         w->ctrl_command = !w->ctrl_command;
@@ -4984,9 +4997,9 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
             int row = (hit - CHROME_SET) / 2, side = (hit - CHROME_SET) % 2;
             switch (row) {
             case SET_POINTER:
-                if (w->next_relative != (side == 1)) {
-                    w->next_relative = side == 1;
-                    w->pending_action = PH_WINDOW_ACTION_SAVE;
+                if (w->relative) {
+                    w->relative = false;
+                    w->pending_action = PH_WINDOW_ACTION_POINTER_MODE;
                 }
                 break;
             case SET_WHEEL:

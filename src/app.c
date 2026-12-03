@@ -172,7 +172,7 @@ typedef struct app {
     ph_polish *polish;
     ph_hid_link *link;
     bool link_stopping;
-    bool link_policy_stopped;
+    bool link_stopped_intentionally;
     Uint64 ble_reconnect_until;
     Uint32 ev_base;
     atomic_bool frame_pending; /* coalesces "new frame" events */
@@ -904,6 +904,8 @@ static void end_verification_hold(app *a, bool keep)
 
 static void handle_ble_status(app *a, const char *line)
 {
+    if (a->link_stopped_intentionally && strcmp(line, "exited"))
+        return;
     if (!strncmp(line, "peer-id ", 8)) {
         snprintf(a->ble_peer_id, sizeof a->ble_peer_id, "%s", line + 8);
         return;
@@ -949,7 +951,7 @@ static void handle_ble_status(app *a, const char *line)
     else if (!strcmp(line, "disconnected"))
         state = "waiting for iPhone";
     else if (!strcmp(line, "exited"))
-        state = a->link_policy_stopped ? "controls inactive" : "unavailable; retrying";
+        state = a->link_stopped_intentionally ? "controls inactive" : "unavailable; retrying";
     else if (!strncmp(line, "error", 5))
         state = "error (see log)";
 
@@ -965,7 +967,7 @@ static void handle_ble_status(app *a, const char *line)
         PH_LOGD("Bluetooth: %s", line);
         return; /* internal bookkeeping */
     }
-    if (!strncmp(line, "error", 5) || (!strcmp(line, "exited") && !a->link_policy_stopped))
+    if (!strncmp(line, "error", 5) || (!strcmp(line, "exited") && !a->link_stopped_intentionally))
         PH_LOGW("Bluetooth helper: %s", line);
     else
         PH_LOGI("Bluetooth: %s", line);
@@ -985,7 +987,7 @@ static void handle_ble_status(app *a, const char *line)
     if (was_on && strcmp(a->ble_status, "on")) {
 #ifdef _WIN32
         /* Windows can briefly report the adapter unavailable after a session closes. */
-        if (!a->link_policy_stopped)
+        if (!a->link_stopped_intentionally)
             a->ble_reconnect_until = SDL_GetTicks64() + BLE_RECONNECT_WINDOW_MS;
 #endif
         /* The next HID pipe starts with neutral reports. Discard pointer
@@ -1028,9 +1030,9 @@ static void handle_ble_status(app *a, const char *line)
         ph_pointer_transport_reset(&a->pointer, SDL_GetTicks64());
         ph_scroll_transport_reset(&a->wheel);
         Uint64 now = SDL_GetTicks64();
-        a->ble_retry_at = a->link_policy_stopped ? 0
+        a->ble_retry_at = a->link_stopped_intentionally ? 0
                          : now + (now < a->ble_reconnect_until ? BLE_RECONNECT_MS : BLE_RETRY_MS);
-        a->link_policy_stopped = false;
+        a->link_stopped_intentionally = false;
     }
     update_title(a);
 }
@@ -3398,16 +3400,16 @@ static void start_bluetooth(app *a)
     if (!a->opt->bluetooth || !a->opt->ble_helper || a->link)
         return;
     a->ble_retry_at = 0;
-    a->link_policy_stopped = false;
+    a->link_stopped_intentionally = false;
 #ifndef _WIN32
     setenv("PORTHOLE_BLE_NAME", a->opt->name, 1);
-    if (a->opt->absolute_pointer)
+    if (a->absolute)
         setenv("PORTHOLE_HID_ABSOLUTE", "replace", 1);
     else
         unsetenv("PORTHOLE_HID_ABSOLUTE");
 #else
     /* The WinRT helper inherits this and publishes the absolute mouse report. */
-    _putenv_s("PORTHOLE_HID_ABSOLUTE", a->opt->absolute_pointer ? "replace" : "");
+    _putenv_s("PORTHOLE_HID_ABSOLUTE", a->absolute ? "replace" : "");
 #endif
     snprintf(a->ble_status, sizeof a->ble_status, "starting");
     a->link = ph_hid_link_start(argv, on_ble_status, a);
@@ -3594,22 +3596,27 @@ static void tick_control_proof(app *a)
     a->proof_next_at = now + 24;
 }
 
+static void stop_bluetooth_controls(app *a)
+{
+    release_everything(a);
+    ph_input_set_enabled(&a->input, false);
+    ph_pointer_set_enabled(&a->pointer, false, SDL_GetTicks64());
+    a->link_stopping = true;
+    a->link_stopped_intentionally = true;
+    ph_origin_reset_control_verification(a->origin);
+    a->proof_grace_until = 0;
+    memset(a->control_proof, 0, sizeof a->control_proof);
+    ph_hid_link_request_stop(a->link);
+    snprintf(a->ble_status, sizeof a->ble_status, "controls inactive");
+}
+
 static void tick_control_connection(app *a)
 {
     if (!controls_wanted(a)) {
         a->ble_retry_at = 0;
         a->ble_reconnect_until = 0;
         if (a->link && !a->link_stopping) {
-            release_everything(a);
-            ph_input_set_enabled(&a->input, false);
-            ph_pointer_set_enabled(&a->pointer, false, SDL_GetTicks64());
-            a->link_stopping = true;
-            a->link_policy_stopped = true;
-            ph_origin_reset_control_verification(a->origin);
-            a->proof_grace_until = 0;
-            memset(a->control_proof, 0, sizeof a->control_proof);
-            ph_hid_link_request_stop(a->link);
-            snprintf(a->ble_status, sizeof a->ble_status, "controls inactive");
+            stop_bluetooth_controls(a);
             update_title(a);
         } else if (!a->link && a->opt->bluetooth && a->opt->ble_helper &&
                    strcmp(a->ble_status, "controls inactive")) {
@@ -4609,10 +4616,40 @@ static void save_window_prefs(app *a)
                                    ph_window_ctrl_is_command(a->win) ? "1" : "0")
         && ph_config_write_line("release-on-blur",
                                 ph_window_release_on_blur(a->win) ? "1" : "0")
-        && ph_config_write_line("pointer-mode",
-                                ph_window_next_relative(a->win) ? "relative" : "absolute")
         && ph_config_write_line("media-keys", ph_window_media_keys(a->win) ? "1" : "0");
     ph_window_set_detail(a->win, ok ? "Settings saved." : "Could not save these settings");
+}
+
+static void change_pointer_mode(app *a)
+{
+    bool absolute = !ph_window_relative(a->win);
+    if (absolute == a->absolute)
+        return;
+    if (!ph_config_write_line("pointer-mode", absolute ? "absolute" : "relative")) {
+        ph_window_set_prefs(a->win, ph_window_ctrl_is_command(a->win),
+                            ph_window_release_on_blur(a->win), !a->absolute);
+        ph_window_set_detail(a->win, "Could not save the pointer mode.");
+        ph_window_redraw(a->win);
+        return;
+    }
+    /* Release held input using the outgoing HID report map before changing it. */
+    if (a->link && !a->link_stopping)
+        stop_bluetooth_controls(a);
+    else if (a->link)
+        a->link_stopped_intentionally = true;
+    a->ble_retry_at = a->ble_reconnect_until = 0;
+    a->absolute = absolute;
+    ph_abs_init(&a->abs, a->abs.output);
+    a->mouse_abs_down = 0;
+    a->abs_panel = 0;
+    a->keyboard_lift_at = 0;
+    a->input_pending = false;
+    if (a->setup.visible)
+        open_setup(a);
+    else
+        update_title(a);
+    PH_LOGI("Pointer mode: %s", absolute ? "Absolute" : "Relative");
+    ph_window_set_detail(a->win, "Pointer mode changed. Pair the iPhone again in Bluetooth settings.");
 }
 
 static void do_window_action(app *a, ph_window_action action, bool *running)
@@ -4669,6 +4706,9 @@ static void do_window_action(app *a, ph_window_action action, bool *running)
         break;
     case PH_WINDOW_ACTION_SAVE:
         save_window_prefs(a);
+        break;
+    case PH_WINDOW_ACTION_POINTER_MODE:
+        change_pointer_mode(a);
         break;
     case PH_WINDOW_ACTION_PICK_FOLDER: {
         char dir[1024], label[64];
@@ -5125,16 +5165,14 @@ int ph_app_run(const ph_app_options *opt)
     a.win = ph_window_create(PORTHOLE_NAME);
     {
         char line[32];
-        bool ctrl = true, blur = true, next_relative = false;
+        bool ctrl = true, blur = true;
         if (ph_config_read_line("ctrl-command", line, sizeof line) && line[0])
             ctrl = strcmp(line, "0") != 0;
         if (ph_config_read_line("controls-paused", line, sizeof line))
             a.controls_paused = !strcmp(line, "1");
         if (ph_config_read_line("release-on-blur", line, sizeof line) && line[0])
             blur = strcmp(line, "0") != 0;
-        if (ph_config_read_line("pointer-mode", line, sizeof line))
-            next_relative = strcmp(line, "relative") == 0;
-        ph_window_set_prefs(a.win, ctrl, blur, next_relative);
+        ph_window_set_prefs(a.win, ctrl, blur, !a.absolute);
         if (ph_config_read_line("media-keys", line, sizeof line) && line[0])
             ph_window_set_media_keys(a.win, strcmp(line, "0") != 0);
     }

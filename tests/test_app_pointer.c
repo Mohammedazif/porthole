@@ -15,6 +15,7 @@
 
 #include "app.h"
 #include "airplay/receiver.h"
+#include "core/config.h"
 #include "hid/link.h"
 #include "ui/window.h"
 #include "ui/drag_ghost.h"
@@ -88,6 +89,8 @@ static unsigned int fault_stage, link_starts, stop_requests, delivered_after_can
 static bool connection_lifecycle, lifecycle_bad, lifecycle_exit;
 static unsigned int lifecycle_stage;
 static Uint64 lifecycle_at;
+static bool pointer_mode_switch, selected_relative, wizard_calibrates, wizard_calibrated;
+static ph_window_action pending_window_action;
 static unsigned int frame_delay_ms;
 static const char *fault_name;
 static ph_receiver_callbacks receiver_cb;
@@ -367,12 +370,18 @@ void ph_window_set_pairing_status(ph_window *w, ph_origin_start_status status)
     (void)status;
 }
 bool ph_window_take_new_code(ph_window *w) { (void)w; return false; }
-ph_window_action ph_window_take_action(ph_window *w) { (void)w; return PH_WINDOW_ACTION_NONE; }
+ph_window_action ph_window_take_action(ph_window *w)
+{
+    (void)w;
+    ph_window_action action = pending_window_action;
+    pending_window_action = PH_WINDOW_ACTION_NONE;
+    return action;
+}
 bool ph_window_ctrl_is_command(const ph_window *w) { (void)w; return true; }
 bool ph_window_release_on_blur(const ph_window *w) { (void)w; return true; }
-bool ph_window_next_relative(const ph_window *w) { (void)w; return false; }
+bool ph_window_relative(const ph_window *w) { (void)w; return selected_relative; }
 void ph_window_set_prefs(ph_window *w, bool ctrl, bool blur, bool relative)
-{ (void)w; (void)ctrl; (void)blur; (void)relative; }
+{ (void)w; (void)ctrl; (void)blur; selected_relative = relative; }
 void ph_window_note_transfer(ph_window *w, const char *line) { (void)w; (void)line; }
 void ph_window_copy_pairing(ph_window *w) { (void)w; }
 void ph_window_keep_aspect(ph_window *w) { (void)w; }
@@ -443,6 +452,8 @@ void ph_window_set_setup(ph_window *w, const ph_setup *setup)
     (void)w;
     setup_visible = setup->visible;
     setup_seen |= setup_visible;
+    wizard_calibrates = setup->needs_calibration;
+    wizard_calibrated = setup->calibrated && setup->target == PH_SETUP_TARGETS;
     calibration_running = setup->calibrating;
     calibration_seen |= calibration_running;
 }
@@ -893,6 +904,36 @@ void ph_window_tick(ph_window *w)
         timed_out = true;
         quit();
     }
+    if (pointer_mode_switch) {
+        if (lifecycle_stage == 0 && control_ready) {
+            lifecycle_bad |= !mirroring || selected_relative;
+            selected_relative = true;
+            pending_window_action = PH_WINDOW_ACTION_POINTER_MODE;
+            push_key(SDL_SCANCODE_F2, true, KMOD_NONE);
+            push_key(SDL_SCANCODE_F2, false, KMOD_NONE);
+            lifecycle_stage++;
+        } else if (lifecycle_stage == 1 && link_starts == 2 && control_ready) {
+            char saved[16];
+            lifecycle_bad |= !mirroring || !setup_visible || !wizard_calibrates
+                || !ph_config_read_line("pointer-mode", saved, sizeof saved) || strcmp(saved, "relative");
+            for (int i = 0; i < 4; i++) {
+                push_key(SDL_SCANCODE_RETURN, true, KMOD_NONE);
+                push_key(SDL_SCANCODE_RETURN, false, KMOD_NONE);
+            }
+            lifecycle_stage++;
+        } else if (lifecycle_stage == 2 && wizard_calibrated) {
+            selected_relative = false;
+            pending_window_action = PH_WINDOW_ACTION_POINTER_MODE;
+            lifecycle_stage++;
+        } else if (lifecycle_stage == 3 && link_starts == 3 && control_ready) {
+            char saved[16];
+            lifecycle_bad |= !mirroring || !setup_visible || wizard_calibrates
+                || !ph_config_read_line("pointer-mode", saved, sizeof saved) || strcmp(saved, "absolute");
+            lifecycle_stage++;
+            quit();
+        }
+        return;
+    }
     if (photo_mode) { tick_photo(); return; }
     if (controls_mode) { tick_controls(); return; }
     if (probe_pending) {
@@ -1192,6 +1233,11 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
 {
     (void)argv;
     link_starts++;
+    if (pointer_mode_switch) {
+        const char *mode = getenv("PORTHOLE_HID_ABSOLUTE");
+        bool absolute = mode && !strcmp(mode, "replace");
+        lifecycle_bad |= absolute != (link_starts != 2);
+    }
     link_status = on_status;
     link_user = user;
     fake_link.stopping = false;
@@ -1215,7 +1261,7 @@ void ph_hid_link_request_stop(ph_hid_link *l)
 bool ph_hid_link_poll(ph_hid_link *l)
 {
     pump_delivery();
-    if (connection_lifecycle && l && l->stopping && !lifecycle_exit) {
+    if ((connection_lifecycle || pointer_mode_switch) && l && l->stopping && !lifecycle_exit) {
         lifecycle_exit = true;
         link_status(link_user, "exited");
     }
@@ -1268,7 +1314,7 @@ bool ph_hid_link_abs_mouse(ph_hid_link *l, uint8_t buttons, double x, double y)
         photo_phone_buttons = buttons;
         return true;
     }
-    if (absolute_presentation) {
+    if (absolute_presentation || pointer_mode_switch) {
         abs_reports++;
         if (buttons & 1)
             abs_presses++;
@@ -1460,6 +1506,7 @@ static void pump_delivery(void)
 int main(int argc, char **argv)
 {
     connection_lifecycle = argc == 2 && !strcmp(argv[1], "--connection-lifecycle");
+    pointer_mode_switch = argc == 2 && !strcmp(argv[1], "--pointer-mode-switch");
     if (argc > 2)
         return 1;
     if (argc == 2) {
@@ -1520,7 +1567,7 @@ int main(int argc, char **argv)
         || !strcmp(argv[1], "--calibration-escape"));
     if (argc == 2 && !drag_mode && !modal_mode && !paced_mode && !filtered_mode &&
         !confirmation_mode && !changing_mode && !stale_mode && !stream_mode && !controls_mode &&
-        !photo_mode && !connection_lifecycle)
+        !photo_mode && !connection_lifecycle && !pointer_mode_switch)
         return 1;
     freeze_mode = argc == 2 && !strcmp(argv[1], "--freeze-drag");
     cancel_mode = argc == 2 && (!strcmp(argv[1], "--disconnect-drag")
@@ -1544,7 +1591,7 @@ int main(int argc, char **argv)
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
     ph_app_options options = {.name = "Idle-frame test", .bluetooth = true,
                               .ble_helper = "unused fake helper",
-                              .absolute_pointer = absolute_presentation || photo_mode};
+                              .absolute_pointer = absolute_presentation || photo_mode || pointer_mode_switch};
     int result = ph_app_run(&options);
     if (unexpected_abs_reports) {
         fprintf(stderr, "relative-mode run sent %u absolute reports\n", unexpected_abs_reports);
@@ -1554,10 +1601,19 @@ int main(int argc, char **argv)
     snprintf(saved_calibration, sizeof saved_calibration, "%s/porthole/pointer-scale", config);
     bool calibration_written = access(saved_calibration, F_OK) == 0;
     unlink(saved_calibration);
+    if (pointer_mode_switch && ph_config_path("pointer-mode", saved_calibration, sizeof saved_calibration))
+        unlink(saved_calibration);
     char app_config[sizeof config + 16];
     snprintf(app_config, sizeof app_config, "%s/porthole", config);
     rmdir(app_config);
     rmdir(config);
+    if (pointer_mode_switch) {
+        bool passed = !result && !timed_out && !lifecycle_bad && lifecycle_stage == 4
+                      && calibration_written && !presses && link_starts == 3 && stop_requests == 2;
+        fprintf(passed ? stdout : stderr, "pointer mode switch: pass=%d stage=%u starts=%u stops=%u\n",
+                passed, lifecycle_stage, link_starts, stop_requests);
+        return passed ? 0 : 1;
+    }
     if (connection_lifecycle) {
         bool passed = !result && !lifecycle_bad && lifecycle_stage == 4 && link_starts == 2 &&
                       stop_requests == 1;

@@ -147,15 +147,18 @@ using the system Bluetooth pairing prompt. Use `--no-bluetooth` for mirroring on
 If Bluetooth control is unavailable, the app retries every five seconds while mirroring
 continues. Input is discarded until control is ready.
 
-**Pointer modes.** On Linux Porthole uses an **absolute pointer** by default: it presents an
+**Pointer modes.** Porthole uses an **absolute pointer** by default on Linux and Windows. It presents an
 absolute HID mouse, and iOS (verified on iOS 26.6.1) places the AssistiveTouch pointer exactly
 where the PC mouse is. No calibration, video tracking or button mapping is needed. Clicks are
 sent 120 ms after the pointer reaches its spot, because iOS ignores the position in a report that
 changes a button. The HID wheel does not scroll iOS, so wheel notches become short drags (F4 feed
-mode: one swipe per wheel burst). `--relative-pointer` keeps the older relative mouse with video
-tracking, which Windows still uses until its helper publishes the absolute map. The iPhone caches
-the mouse layout: after switching modes, choose **Forget This Device** on the iPhone (and
-`bluetoothctl remove <address>` on Linux), then pair again from the iPhone.
+mode: one swipe per wheel burst). Launch with `--relative-pointer` to use the compatibility
+mode that tracks the pointer in the shared video. Use Calculator on the iPhone during
+the Relative alignment check. **Use Absolute** appears in the desktop controls settings
+when Relative is active. Changing modes restarts the Bluetooth helper. The iPhone caches
+the mouse layout. After switching, choose **Forget This Device** in iPhone Bluetooth settings,
+then pair again. If the previous pairing remains on the PC, remove it from the PC's Bluetooth
+settings before pairing again.
 
 Left Alt shortcuts: **H** Home, **F** Spotlight, **S** App Switcher, **C** Control Center,
 **N** Notification Center, **P** Screenshot, **←** Back, **↑/↓** Volume, **D** double-tap,
@@ -164,7 +167,9 @@ edge swipes and P sends ⌘⇧3, so no AssistiveTouch button assignment is neede
 buttons 3–6 must be assigned to App Switcher, Control Center, Notification Center and Screenshot
 in AssistiveTouch's device settings; check them again after re-pairing. PC Ctrl acts as Command
 on the iPhone; click a text field before using editing shortcuts such as Ctrl+A. Use Alt+H to
-return Home. **F1** opens Settings at Help and shortcuts. Local panels pause forwarded input while you interact with the PC.
+return Home. **F1** opens Settings at Help and shortcuts. While Help is open, the keyboard stays
+on the PC and the mouse can still control the iPhone over its preview. Opening Bluetooth setup
+pauses iPhone input.
 
 **F2** opens guided setup: confirm AssistiveTouch/Dwell settings on the iPhone, wait for
 Bluetooth and mirroring readiness, then check three pointer targets. The check sends no
@@ -332,7 +337,7 @@ The probe creates the real HID service and characteristics without advertising. 
 success, launch Porthole, enable AssistiveTouch and disable Dwell Control on iPhone,
 then pair **the PC's Windows Bluetooth name** in iPhone Bluetooth settings. Accept any
 Windows pairing prompt. This name can differ from the Screen Mirroring name. Open
-**Set up controls** for pairing and pointer calibration. Then verify Bluetooth in the
+**Set up controls** to pair the iPhone over Bluetooth. Then verify Bluetooth in the
 iPhone app. A probe pass still requires a live iPhone input check.
 
 See [the Windows helper guide](helpers/ble-winrt/README.md) for its protocol, diagnostics

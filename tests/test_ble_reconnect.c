@@ -105,7 +105,7 @@ bool ph_window_take_new_code(ph_window *w) { (void)w; return false; }
 ph_window_action ph_window_take_action(ph_window *w) { (void)w; return PH_WINDOW_ACTION_NONE; }
 bool ph_window_ctrl_is_command(const ph_window *w) { (void)w; return true; }
 bool ph_window_release_on_blur(const ph_window *w) { (void)w; return true; }
-bool ph_window_next_relative(const ph_window *w) { (void)w; return false; }
+bool ph_window_relative(const ph_window *w) { (void)w; return false; }
 void ph_window_set_prefs(ph_window *w, bool ctrl, bool blur, bool relative)
 { (void)w; (void)ctrl; (void)blur; (void)relative; }
 void ph_window_note_transfer(ph_window *w, const char *line) { (void)w; (void)line; }
