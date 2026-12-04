@@ -329,6 +329,15 @@ static void scheduled_queue(ph_audio *audio)
     ph_audio_pump(audio, 0);
     CHECK(ph_audio_queued_ms(audio) == 0);
 
+    /* A correction applies to sound already waiting outside the SDL queue. */
+    ph_audio_flush(audio);
+    CHECK(ph_audio_push_scheduled(audio, 4, data, size, 425000) > 0);
+    CHECK(ph_audio_queued_ms(audio) == 0);
+    ph_audio_set_sync_offset_ms(audio, -400);
+    ph_audio_pump(audio, 0);
+    CHECK(ph_audio_queued_ms(audio) > 0);
+    ph_audio_set_sync_offset_ms(audio, 0);
+
     /* Nearly due: a little silence, then the sound. */
     ph_audio_flush(audio);
     CHECK(ph_audio_push_scheduled(audio, 4, data, size, 40000) > 0);
@@ -406,6 +415,11 @@ int main(int argc, char **argv)
     /* Sound captured well before the drawn picture is skipped. */
     ph_audio_flush(audio);
     CHECK(ph_audio_push_broadcast_timed(audio, pcm, sizeof pcm, capture - 500000000ULL) == 1024);
+    CHECK(ph_audio_settings(audio, &settings) && settings.queued_ms == 0);
+    /* A new capture clock must not retime pending audio from the old one. */
+    CHECK(ph_audio_push_broadcast_timed(audio, pcm, sizeof pcm, capture + 1000000000ULL) == 1024);
+    CHECK(ph_audio_settings(audio, &settings) && settings.queued_ms >= 20);
+    ph_audio_note_broadcast_video_received(audio, capture + 70000000000ULL);
     CHECK(ph_audio_settings(audio, &settings) && settings.queued_ms == 0);
     ph_audio_note_broadcast_video(audio, 0);
     CHECK(ph_audio_push_broadcast(audio, pcm, 5) < 0);

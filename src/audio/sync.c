@@ -146,21 +146,29 @@ static int64_t capture_ms(uint64_t capture_ns)
 }
 
 /* A capture clock that runs backwards, or jumps a minute, is a new session. */
-static void follow_capture(ph_av_delay *d, uint64_t capture_ns)
+static bool follow_capture(ph_av_delay *d, ph_av_capture_clock *clock,
+                           uint64_t capture_ns, uint64_t now_ms)
 {
-    if (d->last_capture_ns &&
-        (capture_ns + 1000000000ULL < d->last_capture_ns ||
-         capture_ns > d->last_capture_ns + 60000000000ULL))
+    uint64_t elapsed = now_ms >= clock->local_ms ? now_ms - clock->local_ms : 0;
+    uint64_t advance_ms = capture_ns > clock->capture_ns
+                            ? (capture_ns - clock->capture_ns) / 1000000 : 0;
+    bool discontinuity = clock->capture_ns &&
+        (capture_ns + 1000000000ULL < clock->capture_ns ||
+         (advance_ms > elapsed && advance_ms - elapsed > 60000));
+    if (discontinuity)
         ph_av_delay_reset(d);
+    if (capture_ns > clock->capture_ns)
+        *clock = (ph_av_capture_clock){capture_ns, now_ms};
     if (capture_ns > d->last_capture_ns)
         d->last_capture_ns = capture_ns;
+    return discontinuity;
 }
 
-void ph_av_delay_arrived(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
+bool ph_av_delay_arrived(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
 {
     if (!d || !capture_ns || capture_ns > INT64_MAX)
-        return;
-    follow_capture(d, capture_ns);
+        return false;
+    bool discontinuity = follow_capture(d, &d->arrival_clock, capture_ns, now_ms);
     if (!d->window_since_ms || now_ms - d->window_since_ms >= AV_WINDOW_MS) {
         d->arrival_min[1] = d->arrival_min[0];
         d->have_arrival[1] = d->have_arrival[0];
@@ -172,6 +180,7 @@ void ph_av_delay_arrived(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
         d->arrival_min[0] = gap;
         d->have_arrival[0] = true;
     }
+    return discontinuity;
 }
 
 static int compare_i64(const void *a, const void *b)
@@ -180,11 +189,11 @@ static int compare_i64(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-void ph_av_delay_presented(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
+bool ph_av_delay_presented(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
 {
     if (!d || !capture_ns || capture_ns > INT64_MAX)
-        return;
-    follow_capture(d, capture_ns);
+        return false;
+    bool discontinuity = follow_capture(d, &d->presentation_clock, capture_ns, now_ms);
     d->shown[d->next] = (int64_t)now_ms - capture_ms(capture_ns);
     d->next = (d->next + 1) % PH_AV_DELAY_FRAMES;
     if (d->count < PH_AV_DELAY_FRAMES)
@@ -193,10 +202,17 @@ void ph_av_delay_presented(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms)
     memcpy(sorted, d->shown, (size_t)d->count * sizeof sorted[0]);
     qsort(sorted, (size_t)d->count, sizeof sorted[0], compare_i64);
     int64_t median = sorted[d->count / 2];
-    if (!d->have_applied || llabs(median - d->applied) > PH_AV_DELAY_STEP_MS) {
+    if (!d->have_applied) {
         d->applied = median;
         d->have_applied = true;
+        return discontinuity;
     }
+    int64_t change = median - d->applied;
+    if (change > PH_AV_DELAY_DEADBAND_MS)
+        d->applied += PH_AV_DELAY_MAX_STEP_MS;
+    else if (change < -PH_AV_DELAY_DEADBAND_MS)
+        d->applied -= PH_AV_DELAY_MAX_STEP_MS;
+    return discontinuity;
 }
 
 bool ph_av_delay_local_us(const ph_av_delay *d, uint64_t capture_ns, int64_t *local_us)

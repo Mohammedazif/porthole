@@ -14,7 +14,11 @@ typedef enum ph_setup_step {
 
 typedef enum ph_setup_error {
     PH_SETUP_OK,
-    PH_SETUP_CONNECTION_LOST,
+    PH_SETUP_SCREEN_LOST,
+    PH_SETUP_CONTROLS_LOST,
+    PH_SETUP_CONTROL_TIMEOUT,
+    PH_SETUP_LAYOUT_UNSUPPORTED,
+    PH_SETUP_POINTER_NOT_SEEN,
     PH_SETUP_POINTER_UNCONFIRMED,
     PH_SETUP_SAVE_FAILED,
     PH_SETUP_CANCELED
@@ -25,7 +29,8 @@ typedef enum ph_setup_action {
     PH_SETUP_ACTION_NEXT,
     PH_SETUP_ACTION_BACK,
     PH_SETUP_ACTION_CALIBRATE,
-    PH_SETUP_ACTION_CLOSE
+    PH_SETUP_ACTION_CLOSE,
+    PH_SETUP_ACTION_RECOVER
 } ph_setup_action;
 
 #define PH_SETUP_TARGETS 3
@@ -45,6 +50,8 @@ typedef struct ph_setup {
 void ph_setup_open(ph_setup *setup, bool controls, bool relative_pointer);
 void ph_setup_close(ph_setup *setup);
 void ph_setup_update(ph_setup *setup, bool bluetooth_ready, bool mirroring);
+ph_setup_action ph_setup_primary_action(const ph_setup *setup);
+void ph_setup_recover(ph_setup *setup);
 bool ph_setup_next(ph_setup *setup);
 void ph_setup_back(ph_setup *setup);
 bool ph_setup_start_calibration(ph_setup *setup, uint64_t now_ms);

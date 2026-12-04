@@ -2352,8 +2352,13 @@ static void setup_action(app *a, ph_setup_action action)
             ph_setup_close(&a->setup);
         else
             ph_setup_back(&a->setup);
+    } else if (action == PH_SETUP_ACTION_RECOVER) {
+        finish_calibration(a, false);
+        ph_setup_recover(&a->setup);
     } else if (action == PH_SETUP_ACTION_CALIBRATE) {
-        if (!a->presentation_mode && ph_setup_start_calibration(&a->setup, SDL_GetTicks64())) {
+        if (a->presentation_mode) {
+            ph_setup_abort(&a->setup, PH_SETUP_LAYOUT_UNSUPPORTED);
+        } else if (ph_setup_start_calibration(&a->setup, SDL_GetTicks64())) {
             a->previous_scale_x = a->pointer.scale_x > 0 ? a->pointer.scale_x : 1;
             a->previous_scale_y = a->pointer.scale_y > 0 ? a->pointer.scale_y : 1;
             a->calibration_saved = true;
@@ -2372,14 +2377,27 @@ static void tick_setup(app *a)
 {
     ph_setup_update(&a->setup, setup_controls_ready(a),
                      a->phone_name[0] && a->view_frame && a->view_frame->data[0]);
+    if (a->setup.calibrating && a->presentation_mode)
+        ph_setup_abort(&a->setup, PH_SETUP_LAYOUT_UNSUPPORTED);
+    if (a->setup.calibrating && a->pointer.ack_timed_out)
+        ph_setup_abort(&a->setup, PH_SETUP_CONTROL_TIMEOUT);
     if (a->setup.calibrating) {
         double x, y;
+        Uint64 now = SDL_GetTicks64();
+        bool ready = false;
         if (a->picture_w > 0 && a->picture_h > 0 && ph_setup_target(&a->setup, &x, &y)) {
             double aspect = (double)a->picture_w / a->picture_h;
-            Uint64 now = SDL_GetTicks64();
             ph_pointer_target(&a->pointer, x, y, aspect, now);
-            ph_setup_observe(&a->setup, ph_pointer_ready(&a->pointer, x, y, aspect),
-                              a->pointer.failed, now);
+            ready = ph_pointer_ready(&a->pointer, x, y, aspect);
+        }
+        ph_setup_observe(&a->setup, ready, a->pointer.failed, now);
+        if (a->setup.error == PH_SETUP_POINTER_UNCONFIRMED) {
+            bool seen = a->pointer.observed_at > a->setup.target_since;
+            if (!seen)
+                ph_setup_abort(&a->setup, PH_SETUP_POINTER_NOT_SEEN);
+            PH_LOGW("pointer alignment target %u/%d: %s (%s)", a->setup.target + 1,
+                    PH_SETUP_TARGETS, seen ? "pointer seen but not aligned" : "pointer not seen",
+                    a->pointer.failed && a->pointer.lost_reason ? a->pointer.lost_reason : "timed out");
         }
     }
     if (a->calibration_saved && !a->setup.calibrating)
@@ -2514,8 +2532,7 @@ static void handle_key(app *a, const SDL_KeyboardEvent *e)
             else if (sc == SDL_SCANCODE_BACKSPACE || sc == SDL_SCANCODE_LEFT)
                 setup_action(a, PH_SETUP_ACTION_BACK);
             else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER)
-                setup_action(a, a->setup.step == PH_SETUP_CALIBRATE && !a->setup.calibrated
-                                    ? PH_SETUP_ACTION_CALIBRATE : PH_SETUP_ACTION_NEXT);
+                setup_action(a, ph_setup_primary_action(&a->setup));
         }
         return;
     }
@@ -3001,7 +3018,7 @@ static void observe_pointer(app *a, bool defer_to_queued_frame)
          * (waiting for video made each step 170-300 ms on video, against 87 ms on
          * still screens). Once it stops, give real sightings 250 ms first. */
         bool mouse_moving = now - a->target_moved_at < 150;
-        if (a->content_moving && now >= a->pointer.wait_since
+        if (!a->setup.calibrating && a->content_moving && now >= a->pointer.wait_since
             && now - a->pointer.wait_since >= (mouse_moving ? 40 : 250))
             ph_pointer_assume(&a->pointer, !mouse_moving, now);
         return;

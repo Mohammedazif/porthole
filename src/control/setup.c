@@ -36,14 +36,34 @@ void ph_setup_update(ph_setup *s, bool bluetooth_ready, bool mirroring)
     s->mirroring = mirroring;
     if (s->visible && !s->needs_calibration && s->step == PH_SETUP_FINISH && !screen_ready(s))
         s->step = PH_SETUP_MIRROR;
-    if (s->controls && s->calibrated && (!bluetooth_ready || !mirroring)) {
-        s->calibrated = false;
-        s->error = PH_SETUP_CONNECTION_LOST;
-        if (s->visible && s->step == PH_SETUP_FINISH)
-            s->step = PH_SETUP_CALIBRATE;
+    if (s->visible && s->needs_calibration &&
+        (s->step == PH_SETUP_CALIBRATE || s->step == PH_SETUP_FINISH) && !screen_ready(s)) {
+        s->step = PH_SETUP_CALIBRATE;
+        s->target = 0;
+        ph_setup_abort(s, mirroring ? PH_SETUP_CONTROLS_LOST : PH_SETUP_SCREEN_LOST);
     }
-    if (s->calibrating && (!bluetooth_ready || !mirroring))
-        ph_setup_abort(s, PH_SETUP_CONNECTION_LOST);
+}
+
+ph_setup_action ph_setup_primary_action(const ph_setup *s)
+{
+    if (!s->visible || s->calibrating)
+        return PH_SETUP_ACTION_NONE;
+    if (s->step == PH_SETUP_CALIBRATE && !s->calibrated) {
+        if (!s->prepared)
+            return PH_SETUP_ACTION_NONE;
+        return screen_ready(s) && s->error != PH_SETUP_CONTROL_TIMEOUT
+                   ? PH_SETUP_ACTION_CALIBRATE : PH_SETUP_ACTION_RECOVER;
+    }
+    ph_setup copy = *s;
+    return ph_setup_next(&copy) ? PH_SETUP_ACTION_NEXT : PH_SETUP_ACTION_NONE;
+}
+
+void ph_setup_recover(ph_setup *s)
+{
+    if (ph_setup_primary_action(s) != PH_SETUP_ACTION_RECOVER)
+        return;
+    s->step = s->mirroring ? PH_SETUP_BLUETOOTH : PH_SETUP_MIRROR;
+    s->error = PH_SETUP_OK;
 }
 
 bool ph_setup_next(ph_setup *s)

@@ -254,8 +254,11 @@ capture latency remain explicitly unmeasured; helper ACK is not an iPhone respon
 
 Mirrored iPhone audio plays through the PC's default speakers. AAC-ELD, AAC-LC and ALAC
 are decoded with FFmpeg and played through SDL; AirPlay volume changes are respected.
-Use `--no-audio` to mute playback on the PC. The playback queue is bounded to avoid
-accumulating audible lag; precise audio/video synchronization remains on the roadmap.
+Use `--no-audio` to mute playback on the PC. Scheduled sound follows the latest picture
+timing while it waits, and the playback queue stays bounded to limit audible lag.
+
+In **Clipboard sync**, use **Search clipboard history** to find saved text. **Select all**
+selects the current matches.
 
 Some streaming apps restrict mirroring of their video. Netflix explicitly does not support
 iPhone/iPad AirPlay or Screen Mirroring; use Netflix directly on the PC for those videos

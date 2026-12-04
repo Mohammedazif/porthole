@@ -119,18 +119,46 @@ int main(void)
     CHECK(ph_av_delay_local_us(&d, t + 5 * ns, &local) && local == 9125 * 1000);
     /* Drawn 120 ms after a fastest arrival of 40 ms, which took about 30 ms. */
     CHECK(ph_av_delay_video_ms(&d, 30, &video) && video == 110);
-    /* Small jitter keeps the delay; a lasting change moves it. */
+    /* A lasting change moves gradually, without a jump in queued sound. */
     for (uint64_t i = 20; i < 40; i++)
         ph_av_delay_presented(&d, t + i * 40 * ns, 9000 + i * 40 + 135);
-    CHECK(ph_av_delay_local_us(&d, t, &local) && local == 9120 * 1000);
-    for (uint64_t i = 40; i < 60; i++)
+    CHECK(ph_av_delay_local_us(&d, t, &local) && local >= 9125 * 1000 && local <= 9135 * 1000);
+    int64_t before_slowdown = local;
+    for (uint64_t i = 40; i < 60; i++) {
+        int64_t previous = local;
         ph_av_delay_presented(&d, t + i * 40 * ns, 9000 + i * 40 + 300);
-    CHECK(ph_av_delay_local_us(&d, t, &local) && local == 9300 * 1000);
-    CHECK(ph_av_delay_video_ms(&d, 30, &video) && video == 290);
+        CHECK(ph_av_delay_local_us(&d, t, &local));
+        CHECK(local >= previous && local - previous <= PH_AV_DELAY_MAX_STEP_MS * 1000);
+    }
+    CHECK(local > before_slowdown && local < 9300 * 1000);
+    for (uint64_t i = 60; i < 125; i++)
+        ph_av_delay_presented(&d, t + i * 40 * ns, 9000 + i * 40 + 300);
+    CHECK(ph_av_delay_local_us(&d, t, &local) && local >= 9290 * 1000 && local <= 9300 * 1000);
+    CHECK(ph_av_delay_video_ms(&d, 30, &video) && video >= 280 && video <= 290);
     /* A capture clock running backwards is a new broadcast. */
-    ph_av_delay_presented(&d, t - 5000 * ns, 20000);
+    CHECK(ph_av_delay_presented(&d, t - 5000 * ns, 20000));
     CHECK(ph_av_delay_local_us(&d, t - 5000 * ns, &local) && local == 20000 * 1000);
     CHECK(!ph_av_delay_video_ms(&d, 30, &video));
+    /* An unchanged screen may go a minute without a new frame. Its clock
+     * still advances, so the next frame should retain the audio mapping. */
+    ph_av_delay_reset(&d);
+    CHECK(!ph_av_delay_arrived(&d, t, 9040));
+    CHECK(!ph_av_delay_presented(&d, t, 9120));
+    CHECK(!ph_av_delay_arrived(&d, t + 70000 * ns, 79040));
+    CHECK(!ph_av_delay_presented(&d, t + 70000 * ns, 79120));
+    CHECK(ph_av_delay_video_ms(&d, 30, &video) && video == 110);
+    CHECK(ph_av_delay_arrived(&d, t + 140000 * ns, 79080));
+    /* Over ten minutes a small drift adds up. Track it in both directions. */
+    ph_av_delay_reset(&d);
+    for (uint64_t i = 0; i <= 1200; i++) {
+        uint64_t drift = i <= 600 ? i / 4 : (1200 - i) / 4;
+        uint64_t delta = i * 1000;
+        uint64_t now = 9000 + delta + 120 + drift;
+        ph_av_delay_presented(&d, t + delta * ns, now);
+        CHECK(ph_av_delay_local_us(&d, t + delta * ns, &local));
+        int64_t error_ms = local / 1000 - (int64_t)now;
+        CHECK(error_ms >= -15 && error_ms <= 15);
+    }
     /* ReplayKit audio arriving 50 ms after its picture would be drawn waits
      * for its own arrival plus margin, but never more than 200 ms past it. */
     ph_av_delay_reset(&d);

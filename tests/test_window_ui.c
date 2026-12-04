@@ -1843,6 +1843,39 @@ int main(int argc, char **argv)
 #endif
     workspace_key(w, SDL_SCANCODE_RETURN, KMOD_NONE);
     CHECK(ph_window_help_visible(w) && ph_workspace_current_section(workspace) == 3);
+    /* Search the full saved text in a compact window. Select all and delete
+     * must affect only the matching text, even with images in history. */
+    char full_clip[420];
+    memset(full_clip, 'x', sizeof full_clip);
+    const char phrase[] = "Hidden Needle";
+    memcpy(full_clip + 360, phrase, sizeof phrase);
+    uint64_t matching_clip = ph_history_add_clip(history, 'T', full_clip, strlen(full_clip), true);
+    CHECK(matching_clip);
+    size_t history_count = ph_history_clip_count(history);
+    click_workspace(w, PH_WORKSPACE_CLIPBOARD_OPEN);
+    SDL_SetWindowSize(native, 430, 540);
+    ph_window_redraw(w);
+    click_role(w, "Search clipboard history");
+    SDL_Event clipboard_search;
+    SDL_zero(clipboard_search);
+    clipboard_search.type = SDL_TEXTINPUT;
+    clipboard_search.text.windowID = ph_window_id(w);
+    snprintf(clipboard_search.text.text, sizeof clipboard_search.text.text, "NEEDLE");
+    CHECK(ph_window_chrome_event(w, &clipboard_search));
+    click_workspace(w, PH_WORKSPACE_CLIP_COPY);
+    CHECK(ph_window_take_workspace_action(w, &item) == PH_WORKSPACE_CLIP_COPY && item == matching_clip);
+    screenshot(w, dir, "clipboard-search");
+    click_role(w, "Select all");
+    click_role(w, "Delete selected");
+    CHECK(ph_history_clip_count(history) == history_count - 1);
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_CLIP_COPY, &tx, &ty));
+    click_role(w, "Search clipboard history");
+    workspace_key(w, SDL_SCANCODE_A, KMOD_LCTRL);
+    workspace_key(w, SDL_SCANCODE_BACKSPACE, KMOD_NONE);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIP_COPY, &tx, &ty));
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+    SDL_SetWindowSize(native, 960, 720);
+    ph_window_redraw(w);
     click_workspace(w, PH_WORKSPACE_CLOSE);
     CHECK(!ph_window_help_visible(w));
     ph_window_set_code_open(w, true);
@@ -1902,6 +1935,19 @@ int main(int argc, char **argv)
     ph_setup_update(&setup, true, false);
     ph_window_set_setup(w, &setup);
     CHECK(ph_window_setup_click(w, 370, 694) == PH_SETUP_ACTION_NEXT);
+    ph_setup_open(&setup, true, true);
+    ph_setup_update(&setup, true, true);
+    CHECK(ph_setup_next(&setup) && ph_setup_next(&setup) && ph_setup_next(&setup));
+    CHECK(ph_setup_start_calibration(&setup, 100));
+    ph_setup_observe(&setup, true, false, 200);
+    ph_setup_observe(&setup, false, true, 300);
+    ph_window_set_setup(w, &setup);
+    CHECK(ph_window_setup_click(w, 370, 694) == PH_SETUP_ACTION_CALIBRATE);
+    screenshot(w, dir, "setup-retry-check");
+    ph_setup_update(&setup, false, true);
+    ph_window_set_setup(w, &setup);
+    CHECK(ph_window_setup_click(w, 370, 694) == PH_SETUP_ACTION_RECOVER);
+    screenshot(w, dir, "setup-bluetooth-recovery");
     setup.visible = false;
     ph_window_set_setup(w, &setup);
     ph_window_toggle_help(w);
@@ -1953,6 +1999,22 @@ int main(int argc, char **argv)
     CHECK(!ph_window_to_video(w, settings_width - 32, settings_height / 2, &vx, &vy));
     CHECK(!ph_window_picture_point(w, 180, settings_height / 2, &vx, &vy));
     click_workspace(w, PH_WORKSPACE_CLOSE);
+    CHECK(ph_window_to_video(w, 180, 390, &vx, &vy));
+
+    /* Closing Settings can restore File history beside the picture. The
+     * restored panel handles its own input without blocking the preview. */
+    ph_window_open_received_history(w);
+    ph_window_open_settings(w);
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+    CHECK(ph_window_help_visible(w)); /* File history is still open. */
+    SDL_GetWindowSize(native, &settings_width, &settings_height);
+    SDL_Event preview_motion = {.motion = {.type = SDL_MOUSEMOTION,
+                                          .x = 180, .y = settings_height / 2}};
+    CHECK(!ph_window_chrome_event(w, &preview_motion));
+    CHECK(ph_window_to_video(w, preview_motion.motion.x, preview_motion.motion.y, &vx, &vy));
+    CHECK(!ph_window_to_video(w, settings_width - 32, settings_height / 2, &vx, &vy));
+    click_workspace(w, PH_WORKSPACE_CLOSE);
+    CHECK(ph_window_to_video(w, 180, 390, &vx, &vy));
 
     /* The toolbar and title bar stay usable beside Settings and File history. */
     SDL_SetWindowSize(native, 460, 740);

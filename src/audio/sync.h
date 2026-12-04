@@ -54,17 +54,22 @@ ph_sync_action ph_sync_audio(ph_sync *sync, uint64_t audio_pts_ns, uint32_t dura
  *    is the presentation gap less the fastest arrival gap (the clock offset
  *    plus the quickest encode and Wi-Fi trip), plus that quickest trip.
  *
- * The presentation gap is a median of recent frames. The value used moves only
- * when the median moves by more than PH_AV_DELAY_STEP_MS, so ordinary frame
- * jitter does not cut or stretch the sound.
+ * The presentation gap is a median of recent frames. The playback estimate
+ * ignores small changes and moves toward sustained changes a few milliseconds
+ * per frame so it can track clock drift without jumping with frame jitter.
  *
  * ReplayKit audio can arrive about as late as the picture is drawn. Matching
  * the picture exactly would leave no time to play it, so it also waits at
  * least its own recent worst arrival gap plus a margin. That allowance is
  * capped at PH_AV_AUDIO_LAG_MAX_MS behind the picture; later sound is skipped. */
 #define PH_AV_DELAY_FRAMES 31
-#define PH_AV_DELAY_STEP_MS 25
+#define PH_AV_DELAY_DEADBAND_MS 10
+#define PH_AV_DELAY_MAX_STEP_MS 3
 #define PH_AV_AUDIO_LAG_MAX_MS 200
+
+typedef struct ph_av_capture_clock {
+    uint64_t capture_ns, local_ms;
+} ph_av_capture_clock;
 
 typedef struct ph_av_delay {
     int64_t shown[PH_AV_DELAY_FRAMES]; /* presented PC ms minus capture ms */
@@ -75,14 +80,16 @@ typedef struct ph_av_delay {
     int64_t applied;
     bool have_applied;
     uint64_t last_capture_ns;
+    ph_av_capture_clock arrival_clock, presentation_clock;
     int64_t audio_max[2]; /* slowest audio arrival PC ms minus capture ms, two windows */
     bool have_audio[2];
     uint64_t audio_since_ms;
 } ph_av_delay;
 
 void ph_av_delay_reset(ph_av_delay *d);
-void ph_av_delay_arrived(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms);
-void ph_av_delay_presented(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms);
+/* True when a timestamp discontinuity reset the capture clock mapping. */
+bool ph_av_delay_arrived(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms);
+bool ph_av_delay_presented(ph_av_delay *d, uint64_t capture_ns, uint64_t now_ms);
 /* PC microseconds at which something captured at capture_ns should be heard.
  * False until a frame has been presented. */
 bool ph_av_delay_local_us(const ph_av_delay *d, uint64_t capture_ns, int64_t *local_us);

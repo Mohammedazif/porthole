@@ -1053,14 +1053,6 @@ static void setup_buttons(int width, int height, int top, SDL_Rect buttons[3])
     buttons[2] = (SDL_Rect){x + button_width + 10, height - 66, button_width, 40};
 }
 
-static bool setup_next_enabled(const ph_setup *setup)
-{
-    ph_setup copy = *setup;
-    if (copy.step == PH_SETUP_CALIBRATE && !copy.calibrated)
-        return ph_setup_start_calibration(&copy, 0);
-    return ph_setup_next(&copy);
-}
-
 typedef struct {
     SDL_Color ink, muted, edge, bg, surface, success, warning, accent_line;
 } dialog_colors;
@@ -1202,21 +1194,56 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                       title_font, ui.ink);
     y = SDL_max(y, title_y + badge) + 20;
     SDL_Rect viewport = {margin, y, content_width, SDL_max(1, buttons[1].y - y - 20)};
+    ph_setup_action primary = ph_setup_primary_action(s);
     char status[160] = "";
     if (s->step == PH_SETUP_BLUETOOTH)
         snprintf(status, sizeof status, "Bluetooth: %s", s->bluetooth_ready ? "connected" :
                     w->control_detail[0] ? w->control_detail : "waiting for Bluetooth");
     else if (s->step == PH_SETUP_MIRROR)
-        snprintf(status, sizeof status, "Screen: %s", s->mirroring ? "connected" : "waiting for your iPhone");
-    else if (s->step == PH_SETUP_CALIBRATE)
-        snprintf(status, sizeof status, "%s: %u/%d targets",
-                    s->calibrated ? "Confirmed" : s->calibrating ? "Checking" : "Not checked",
-                    s->target, PH_SETUP_TARGETS);
-    const char *error = s->error == PH_SETUP_OK ? ""
-                       : s->error == PH_SETUP_CONNECTION_LOST ? "Connection lost. Reconnect, then retry."
-                       : s->error == PH_SETUP_CANCELED ? "Check paused. Press Start to retry."
-                       : s->error == PH_SETUP_SAVE_FAILED ? "Could not save calibration. Check the configuration folder, then retry."
-                       : "Couldn’t confirm the pointer. Open Calculator, make sure AssistiveTouch is on, then retry.";
+        snprintf(status, sizeof status, "Screen: %s", !s->mirroring ? "waiting for screen broadcast"
+                 : s->controls && !s->bluetooth_ready ? "connected · verify Bluetooth on iPhone"
+                                                      : "connected");
+    else if (s->step == PH_SETUP_CALIBRATE && primary != PH_SETUP_ACTION_RECOVER)
+        snprintf(status, sizeof status, "%u of %d targets confirmed", s->target, PH_SETUP_TARGETS);
+    char target_error[160];
+    const char *error = "";
+    switch (s->error) {
+    case PH_SETUP_OK: break;
+    case PH_SETUP_SCREEN_LOST:
+        error = "Screen sharing stopped. Start the broadcast again on your iPhone.";
+        break;
+    case PH_SETUP_CONTROLS_LOST:
+        error = "Bluetooth controls stopped. Reconnect Bluetooth and verify it in Porthole on your iPhone.";
+        break;
+    case PH_SETUP_CONTROL_TIMEOUT:
+        error = "Bluetooth did not acknowledge the pointer movement. Check the connection in Bluetooth setup.";
+        break;
+    case PH_SETUP_LAYOUT_UNSUPPORTED:
+        error = "The shared picture changed layout. Open Calculator on the iPhone, then retry.";
+        break;
+    case PH_SETUP_SAVE_FAILED:
+        error = "The targets passed, but Porthole couldn’t save the result. Check the configuration folder.";
+        break;
+    case PH_SETUP_CANCELED:
+        error = "The pointer check was interrupted. Retry when this window is active.";
+        break;
+    case PH_SETUP_POINTER_NOT_SEEN:
+        snprintf(target_error, sizeof target_error,
+                 "Porthole couldn’t see the pointer in the shared screen at target %u of %d.",
+                 s->target + 1, PH_SETUP_TARGETS);
+        error = target_error;
+        break;
+    case PH_SETUP_POINTER_UNCONFIRMED:
+        if (s->target < PH_SETUP_TARGETS) {
+            snprintf(target_error, sizeof target_error,
+                     "Porthole saw the pointer but couldn’t align it with target %u of %d.",
+                     s->target + 1, PH_SETUP_TARGETS);
+            error = target_error;
+        } else {
+            error = "The measured alignment was outside the supported range. Retry without changing Tracking Sensitivity.";
+        }
+        break;
+    }
     const char *pc = w->pc_name[0] ? w->pc_name : "Porthole";
     if (s->step == PH_SETUP_MIRROR) {
         snprintf(instructions, sizeof instructions,
@@ -1238,35 +1265,39 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         body = instructions;
 #endif
     }
+    if (primary == PH_SETUP_ACTION_RECOVER || s->error == PH_SETUP_LAYOUT_UNSUPPORTED)
+        body = "";
     int body_h = text_height(body, viewport.w, PH_TEXT(15, PH_FONT_REGULAR));
     int status_h = status[0] ? 18 + text_height(status, viewport.w - 16, PH_TEXT(13, PH_FONT_MEDIUM)) : 0;
     int error_h = error[0] ? 18 + text_height(error, viewport.w, PH_TEXT(13, PH_FONT_REGULAR)) : 0;
     bool good = (s->step == PH_SETUP_BLUETOOTH && s->bluetooth_ready)
-                || (s->step == PH_SETUP_MIRROR && s->mirroring)
+                || (s->step == PH_SETUP_MIRROR && s->mirroring && (!s->controls || s->bluetooth_ready))
                 || (s->step == PH_SETUP_CALIBRATE && s->calibrated);
     modal_range(w, body_h + status_h + error_h, viewport.h);
     SDL_RenderSetClipRect(w->renderer, &viewport);
-    y = draw_text(w->renderer, body, viewport.x, viewport.y - w->modal_scroll, viewport.w,
-                  PH_TEXT(15, PH_FONT_REGULAR), ui.ink);
+    y = viewport.y - w->modal_scroll;
+    if (error[0])
+        y = draw_text(w->renderer, error, viewport.x, y, viewport.w, PH_TEXT(13, PH_FONT_MEDIUM),
+                      ui.warning) + 18;
+    y = draw_text(w->renderer, body, viewport.x, y, viewport.w, PH_TEXT(15, PH_FONT_REGULAR), ui.ink);
     if (status[0]) {
         rounded(w->renderer, (SDL_Rect){viewport.x, y + 23, 8, 8}, 4, good ? ui.success : ui.muted);
         y = draw_text(w->renderer, status, viewport.x + 16, y + 18, viewport.w - 16,
                       PH_TEXT(13, PH_FONT_MEDIUM), good ? ui.success : ui.muted);
     }
-    if (error[0])
-        draw_text(w->renderer, error, viewport.x, y + 18, viewport.w, PH_TEXT(13, PH_FONT_REGULAR),
-                  ui.warning);
     SDL_RenderSetClipRect(w->renderer, NULL);
     draw_scrollbar(w, viewport);
-    const char *next = s->step == PH_SETUP_FINISH ? "Finish"
+    const char *next = primary == PH_SETUP_ACTION_RECOVER
+                           ? (s->mirroring ? "Bluetooth setup" : "Share screen")
+                       : s->step == PH_SETUP_FINISH ? "Finish"
                        : s->calibrating ? "Wait"
                        : s->step == PH_SETUP_CALIBRATE && !s->calibrated
-                             ? s->error != PH_SETUP_OK ? "Retry" : "Start" : "Next";
+                             ? s->error != PH_SETUP_OK ? "Retry check" : "Start" : "Next";
     const char *labels[] = {NULL, "Back", next};
     dismiss_icon(w->renderer, buttons[0], ui.accent_line);
     for (int i = 1; i < 3; i++)
         draw_button(w, buttons[i], labels[i], i == 2,
-                    i == 2 && !setup_next_enabled(s), false);
+                    i == 2 && primary == PH_SETUP_ACTION_NONE, false);
 
 }
 
@@ -2874,7 +2905,8 @@ void ph_window_set_setup(ph_window *w, const ph_setup *setup)
 {
     if (memcmp(&w->setup, setup, sizeof *setup) == 0)
         return;
-    if (w->setup.step != setup->step || w->setup.visible != setup->visible)
+    if (w->setup.step != setup->step || w->setup.visible != setup->visible ||
+        w->setup.error != setup->error)
         w->modal_scroll = 0;
     w->setup = *setup;
     if (setup->visible)
@@ -2899,9 +2931,7 @@ ph_setup_action ph_window_setup_click(const ph_window *w, int x, int y)
     if (SDL_PointInRect(&point, &buttons[1]))
         return PH_SETUP_ACTION_BACK;
     if (SDL_PointInRect(&point, &buttons[2]))
-        return !setup_next_enabled(&w->setup) ? PH_SETUP_ACTION_NONE
-               : w->setup.step == PH_SETUP_CALIBRATE && !w->setup.calibrated
-                   ? PH_SETUP_ACTION_CALIBRATE : PH_SETUP_ACTION_NEXT;
+        return ph_setup_primary_action(&w->setup);
     return PH_SETUP_ACTION_NONE;
 }
 
@@ -4488,14 +4518,15 @@ void ph_window_clear(ph_window *w)
     ph_window_redraw(w);
 }
 
-static bool settings_preview(const ph_window *w)
+static bool pointer_preview(const ph_window *w)
 {
-    return w->settings_visible && w->page == PH_WORKSPACE_HOME && !w->help_visible &&
-           !w->diagnostics_visible && !w->pairing_visible;
+    /* A side pane can retain keyboard focus after Settings closes. Its
+     * hit area is separate from the live picture. */
+    return mirror_chrome(w) && w->page != PH_WORKSPACE_SEND_TARGET;
 }
 
 static bool picture_point(const ph_window *w, int x, int y, double *vx, double *vy,
-                          bool allow_settings_preview)
+                          bool allow_side_preview)
 {
     int win_w, win_h;
     SDL_Rect r;
@@ -4503,7 +4534,7 @@ static bool picture_point(const ph_window *w, int x, int y, double *vx, double *
     const double point_y = (y + 0.5) / w->content_scale;
 
     if (!w->has_picture || w->setup.visible ||
-        (ph_window_help_visible(w) && !(allow_settings_preview && settings_preview(w))))
+        (ph_window_help_visible(w) && !(allow_side_preview && pointer_preview(w))))
         return false;
     int bar = content_top(w);
     if (point_y < bar)

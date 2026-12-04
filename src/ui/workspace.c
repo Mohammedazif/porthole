@@ -120,6 +120,11 @@ struct ph_workspace {
     int pairing_device_page;
     unsigned expanded_guides;
     char search[256];
+    char clip_search[256], clip_matched_query[256];
+    struct {
+        uint64_t id;
+        const char *match; /* Points into the entry while its ID is current. */
+    } clip_matches[100];
     char error[128];
     ph_workspace_action action;
     uint64_t action_id;
@@ -534,6 +539,8 @@ void ph_workspace_set_history(ph_workspace *u, ph_history *h)
         u->revision++;
         u->selected = 0;
         u->clip_selected_n = 0;
+        u->clip_search[0] = u->clip_matched_query[0] = 0;
+        memset(u->clip_matches, 0, sizeof u->clip_matches);
         u->scroll = 0;
         u->pressed = (ui_hit){0};
         u->focused = (ui_hit){0};
@@ -637,19 +644,29 @@ static void timestamp(int64_t stamp, char out[40])
 #endif
     strftime(out, 40, "%d %b %Y · %H:%M", &t);
 }
-static bool contains(const char *haystack, const char *needle)
+static const char *find_text(const char *haystack, const char *needle)
 {
     if (!needle[0])
-        return true;
+        return haystack;
     for (; *haystack; haystack++) {
         size_t n = 0;
         while (needle[n] && haystack[n] &&
                tolower((unsigned char)haystack[n]) == tolower((unsigned char)needle[n]))
             n++;
         if (!needle[n])
-            return true;
+            return haystack;
     }
-    return false;
+    return NULL;
+}
+
+static bool contains(const char *haystack, const char *needle)
+{
+    return find_text(haystack, needle) != NULL;
+}
+
+static char *search_field(ph_workspace *u)
+{
+    return u->view == PH_WORKSPACE_CLIPBOARD ? u->clip_search : u->search;
 }
 static void qr(ph_workspace *u, SDL_Rect box)
 {
@@ -1315,6 +1332,31 @@ static bool clip_checked(const ph_workspace *u, uint64_t id)
     return false;
 }
 
+static const char *clipboard_match(ph_workspace *u, size_t index, const ph_clip_entry *item)
+{
+    if (!u->clip_search[0])
+        return "";
+    if (item->kind != 'T')
+        return NULL;
+    if (index >= SDL_arraysize(u->clip_matches))
+        return find_text((const char *)item->data, u->clip_search);
+    if (u->clip_matches[index].id != item->id) {
+        u->clip_matches[index].id = item->id;
+        u->clip_matches[index].match = find_text((const char *)item->data, u->clip_search);
+    }
+    return u->clip_matches[index].match;
+}
+
+static void refresh_clipboard_search(ph_workspace *u)
+{
+    if (strcmp(u->clip_search, u->clip_matched_query)) {
+        memcpy(u->clip_matched_query, u->clip_search, sizeof u->clip_search);
+        memset(u->clip_matches, 0, sizeof u->clip_matches);
+        u->clip_selected_n = 0;
+        u->scroll = 0;
+    }
+}
+
 static bool clipboard_ready(const ph_workspace *u)
 {
     return u->sync && (u->to_pc || u->to_phone) && u->live.connected && u->live.clipboard_available;
@@ -1371,7 +1413,7 @@ static void draw_clipboard_thumbnail(ph_workspace *u, const ph_clip_entry *item,
 }
 
 static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *item,
-                          bool stacked, bool send)
+                          const char *match, bool stacked, bool send)
 {
     enum { ICON_W = 32, GAP = 5 };
     int send_width = SDL_clamp(row.w - 2 * (ICON_W + GAP) - 10, 60, 130);
@@ -1400,10 +1442,15 @@ static void clipboard_row(ph_workspace *u, SDL_Rect row, const ph_clip_entry *it
     int label_right = stacked ? right : actions - 12;
     int label_width = label_right - label_x;
     char preview[200], when[40], details[180];
-    if (item->kind == 'T')
-        snprintf(preview, sizeof preview, "%.190s", (const char *)item->data);
-    else
+    if (item->kind == 'T') {
+        const char *start = (const char *)item->data;
+        if (u->clip_search[0] && match - start >= 30)
+            snprintf(preview, sizeof preview, "…%.184s", match);
+        else
+            snprintf(preview, sizeof preview, "%.190s", start);
+    } else {
         image_preview(item, preview, sizeof preview);
+    }
     timestamp(item->time, when);
     snprintf(details, sizeof details, "From %s · %s", item->incoming ? phone_name(u) : pc_name(u), when);
     fitted_label(u, preview, label_x, row.y + 13, label_width, 13, true, u->ink);
@@ -1439,8 +1486,15 @@ static void clipboard_page(ph_workspace *u)
     status_dot(u, b.x, status_y + 6, ready);
     fitted_label(u, clipboard_status(u, false), b.x + 13, status_y, b.w - 13, 12, false,
                  ready ? u->positive : u->muted);
+    entry_box(u, (SDL_Rect){b.x, status_y + 25, b.w, 36}, u->clip_search,
+              "Search clipboard history", UI_SEARCH);
 
     size_t total = ph_history_clip_count(u->history);
+    refresh_clipboard_search(u);
+    size_t matches = 0;
+    for (size_t i = 0; i < total; i++)
+        if (clipboard_match(u, i, ph_history_clip(u->history, i)))
+            matches++;
     size_t kept = 0;
     for (size_t i = 0; i < u->clip_selected_n; i++)
         for (size_t j = 0; j < total; j++)
@@ -1451,12 +1505,12 @@ static void clipboard_page(ph_workspace *u)
     u->clip_selected_n = kept;
 
     bool stacked = b.w < 550;
-    bool split_toolbar = total && b.w < 492;
+    bool split_toolbar = matches && b.w < 492;
     int toolbar_height = split_toolbar ? 78 : 44;
-    int offset = panel ? 98 : compact ? 125 : 148;
+    int offset = status_y + 72 - b.y;
     int available = SDL_max(0, b.h - offset - 18);
     int row_height = stacked ? 94 : 66;
-    int content = total ? (int)total * row_height : 93;
+    int content = matches ? (int)matches * row_height : 93;
     SDL_Rect list = {b.x, b.y + offset, b.w, SDL_min(available, 20 + toolbar_height + content)};
     if (list.h <= toolbar_height + 10)
         return;
@@ -1465,19 +1519,21 @@ static void clipboard_page(ph_workspace *u)
     int y = rows.y, right = rows.x + rows.w;
     char count[48];
     if (kept)
-        snprintf(count, sizeof count, "%zu of %zu selected", kept, total);
+        snprintf(count, sizeof count, "%zu of %zu selected", kept, matches);
     else
-        snprintf(count, sizeof count, "%zu %s", total, total == 1 ? "item" : "items");
+        snprintf(count, sizeof count, "%zu %s", matches,
+                 u->clip_search[0] ? (matches == 1 ? "match" : "matches")
+                                   : (matches == 1 ? "item" : "items"));
     int select_width = rows.w < 212 ? 79 : 87;
     int count_width = ph_text_width(count, PH_TEXT(12, PH_FONT_MEDIUM));
     text(u, count, rows.x, y + 8, count_width + 2, 12, true, u->ink);
     button(u, (SDL_Rect){right - clear_history_width, y, clear_history_width, 30},
            "Clear history", UI_CLEAR, 0, false, total > 0);
-    if (total) {
+    if (matches) {
         int select_x = split_toolbar ? rows.x : rows.x + count_width + 17;
         int select_y = split_toolbar ? y + 34 : y;
         button(u, (SDL_Rect){select_x, select_y, select_width, 30},
-               kept == total ? "Deselect all" : "Select all", UI_CLIP_CHECK, 0, false, true);
+               kept == matches ? "Deselect all" : "Select all", UI_CLIP_CHECK, 0, false, true);
         if (kept) {
             int delete_width = rows.w < 212 ? 112 : 123;
             int delete_x = right - delete_width - (split_toolbar ? 0 : clear_history_width + 8);
@@ -1488,15 +1544,20 @@ static void clipboard_page(ph_workspace *u)
     line(u, rows.x, y + toolbar_height - 10, rows.w);
     rows.y += toolbar_height;
     rows.h -= toolbar_height;
-    if (!total) {
-        history_empty(u, rows, PH_ICON_CLIPBOARD, "No clipboard items",
-                      "Copied text and images appear here.");
+    if (!matches) {
+        history_empty(u, rows, PH_ICON_CLIPBOARD,
+                      u->clip_search[0] ? "No matching text" : "No clipboard items",
+                      u->clip_search[0] ? "Try a different search." : "Copied text and images appear here.");
         return;
     }
 
     SDL_RenderSetClipRect(u->renderer, &rows);
     int row_y = rows.y - u->scroll;
     for (size_t i = 0; i < total; i++) {
+        const ph_clip_entry *item = ph_history_clip(u->history, i);
+        const char *match = clipboard_match(u, i, item);
+        if (!match)
+            continue;
         if (row_y + row_height <= rows.y) {
             row_y += row_height;
             continue;
@@ -1505,7 +1566,7 @@ static void clipboard_page(ph_workspace *u)
             break;
         SDL_Rect row = {rows.x, row_y, rows.w, row_height};
         row_y += row_height;
-        clipboard_row(u, row, ph_history_clip(u->history, i), stacked, ready && u->to_phone);
+        clipboard_row(u, row, item, match, stacked, ready && u->to_phone);
         if (i + 1 < total)
             line(u, row.x + 12, row.y + row.h - 1, row.w - 24);
     }
@@ -3115,7 +3176,7 @@ static void confirmation(ph_workspace *u)
         return;
     }
     const char *title = u->confirm == 6   ? "Restart this transfer?"
-                        : u->confirm == 1 ? "Clear clipboard history?"
+                        : u->confirm == 1 ? "Clear all clipboard history?"
                         : u->confirm == 2 ? "Clear file history?"
                         : u->confirm == 3 ? "Remove this transfer?"
                         : u->confirm == 4 ? "Forget this device?"
@@ -3123,6 +3184,7 @@ static void confirmation(ph_workspace *u)
     text(u, title, box.x + 22, box.y + 25, box.w - 70, 21, true, u->ink);
     const char *detail =
         u->confirm == 6  ? "The source file has changed. Send the current file from the beginning."
+        : u->confirm == 1 ? "Remove all saved clipboard items in this history. The current clipboard will be kept."
         : u->confirm < 4 ? "Remove the selected history records from this PC. Your clipboard and "
                            "files will be kept."
         : u->confirm == 4
@@ -3465,7 +3527,7 @@ static void activate(ph_workspace *u, ui_hit h)
         return;
     }
     if (a == UI_SEARCH) {
-        edit_start(u, u->search, false);
+        edit_start(u, search_field(u), false);
         return;
     }
     if (a == UI_GUIDES || a == UI_SHORTCUTS) {
@@ -3515,13 +3577,16 @@ static void activate(ph_workspace *u, ui_hit h)
         return;
     }
     if (a == UI_CLIP_CHECK) {
+        refresh_clipboard_search(u);
         if (!h.id) {
-            bool all = u->clip_selected_n == ph_history_clip_count(u->history);
-            u->clip_selected_n = 0;
-            if (all)
-                return;
-            for (size_t i = 0; i < ph_history_clip_count(u->history); i++)
-                u->clip_selected[u->clip_selected_n++] = ph_history_clip(u->history, i)->id;
+            size_t previous = u->clip_selected_n;
+            size_t count = 0;
+            for (size_t i = 0; i < ph_history_clip_count(u->history); i++) {
+                const ph_clip_entry *item = ph_history_clip(u->history, i);
+                if (clipboard_match(u, i, item) && count < SDL_arraysize(u->clip_selected))
+                    u->clip_selected[count++] = item->id;
+            }
+            u->clip_selected_n = previous == count ? 0 : count;
         } else if (clip_checked(u, h.id)) {
             for (size_t i = 0; i < u->clip_selected_n; i++)
                 if (u->clip_selected[i] == h.id) {
@@ -3544,6 +3609,9 @@ static void activate(ph_workspace *u, ui_hit h)
         return;
     }
     if (a == UI_CLIP_DELETE) {
+        refresh_clipboard_search(u);
+        if (!u->clip_selected_n)
+            return;
         if (ph_history_remove_clips(u->history, u->clip_selected, u->clip_selected_n)) {
             clear_previews(u);
             u->clip_selected_n = 0;
@@ -3702,7 +3770,7 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
     if (keyboard && symbol == SDLK_UNKNOWN)
         symbol = SDL_GetKeyFromScancode(event->key.keysym.scancode);
     if (u->editing && event->type == SDL_TEXTINPUT) {
-        char *field = u->confirm ? u->edit_value : u->search;
+        char *field = u->confirm ? u->edit_value : search_field(u);
         size_t capacity = u->confirm == 10 ? 5 : u->confirm ? sizeof u->edit_value : sizeof u->search;
         edit_insert(u, field, capacity, event->text.text);
         return true;
@@ -3724,7 +3792,7 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
         return true;
     }
     if (u->editing && keyboard) {
-        char *field = u->confirm ? u->edit_value : u->search;
+        char *field = u->confirm ? u->edit_value : search_field(u);
         size_t capacity = u->confirm == 10 ? 5 : u->confirm ? sizeof u->edit_value : sizeof u->search;
         if (event->type == SDL_KEYDOWN)
             edit_key(u, field, capacity, &event->key);
@@ -3866,7 +3934,8 @@ bool ph_workspace_accessible_control(const ph_workspace *u, int index, ph_worksp
     out->sensitive = h->action == UI_EDIT_DEVICE && u->confirm == 10;
     if (out->editable && !out->sensitive)
         snprintf(out->value, sizeof out->value, "%s",
-                 h->action == UI_SEARCH ? u->search : u->edit_value);
+                 h->action == UI_SEARCH && u->view == PH_WORKSPACE_CLIPBOARD ? u->clip_search
+                 : h->action == UI_SEARCH ? u->search : u->edit_value);
     size_t length = strlen(h->name);
     const char *suffix = length > 6 ? h->name + length - 6 : h->name;
     bool on = length >= 4 && !strcmp(h->name + length - 4, "(on)");
@@ -3892,7 +3961,7 @@ bool ph_workspace_accessible_invoke(ph_workspace *u, const ph_workspace_control 
             continue;
         u->focused = *h;
         if (value && control->editable && !control->sensitive) {
-            char *field = h->action == UI_SEARCH ? u->search : u->edit_value;
+            char *field = h->action == UI_SEARCH ? search_field(u) : u->edit_value;
             size_t capacity = h->action == UI_SEARCH ? sizeof u->search : sizeof u->edit_value;
             edit_start(u, field, true);
             if (!value[0])

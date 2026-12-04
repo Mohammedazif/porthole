@@ -51,11 +51,17 @@ struct ph_held_pcm {
     bool anchored;
 };
 
+typedef struct ph_pcm_timing {
+    int64_t local_us;     /* AirPlay deadline or arrival time if no mapping is available. */
+    uint64_t capture_ns; /* ReplayKit capture time. */
+    bool add_picture_delay; /* Scheduled AirPlay sound beside a ReplayKit picture. */
+} ph_pcm_timing;
+
 struct ph_timed_pcm {
     struct ph_timed_pcm *next;
     uint8_t *pcm; /* stereo float, gain not yet applied */
     int samples;
-    int64_t due_us; /* when the first sample should be heard, ph_metrics_now_us clock */
+    ph_pcm_timing timing;
 };
 
 struct ph_audio {
@@ -400,6 +406,20 @@ static void queue_silence(ph_audio *a, int64_t us)
     }
 }
 
+static int64_t playback_deadline(const ph_audio *a, const ph_pcm_timing *timing)
+{
+    /* Chunks can wait for seconds. Apply the current picture delay and user
+     * offset just before submitting them to the device. */
+    int64_t due = timing->local_us, mapped;
+    int picture;
+    if (timing->capture_ns &&
+        ph_av_delay_audio_us(&a->av, timing->capture_ns, BROADCAST_AUDIO_MARGIN_MS, &mapped))
+        due = mapped;
+    else if (timing->add_picture_delay && ph_av_delay_video_ms(&a->av, FASTEST_TRIP_MS, &picture))
+        due += (int64_t)picture * 1000;
+    return due + (int64_t)a->sync_offset_ms * 1000;
+}
+
 /* Moves due sound into the device queue. Each chunk is heard when the sound
  * already queued has played, plus the output latency. A chunk that would be
  * clearly early waits, with silence before it once it is close; one that would
@@ -413,7 +433,7 @@ static void release_timed_locked(ph_audio *a, int64_t now)
         int64_t queued = device_queued_us_locked(a);
         if (queued >= TIMED_FILL_US)
             return;
-        int64_t early = node->due_us - (now + queued + OUTPUT_LATENCY_US);
+        int64_t early = playback_deadline(a, &node->timing) - (now + queued + OUTPUT_LATENCY_US);
         if (early < -TIMED_LATE_US) {
             a->tstats.late++;
             drop_timed(a);
@@ -434,7 +454,7 @@ static void release_timed_locked(ph_audio *a, int64_t now)
     }
 }
 
-static int schedule_pcm(ph_audio *a, const uint8_t *pcm, int count, int64_t due_us)
+static int schedule_pcm(ph_audio *a, const uint8_t *pcm, int count, ph_pcm_timing timing)
 {
     size_t bytes = (size_t)count * CHANNELS * sizeof(float);
     struct ph_timed_pcm *node;
@@ -452,7 +472,7 @@ static int schedule_pcm(ph_audio *a, const uint8_t *pcm, int count, int64_t due_
         return -1;
     }
     node->samples = count;
-    node->due_us = due_us;
+    node->timing = timing;
     if (a->timed_tail)
         a->timed_tail->next = node;
     else
@@ -546,13 +566,10 @@ int ph_audio_push_broadcast_timed(ph_audio *a, const uint8_t *pcm, size_t len, u
         /* Heard when a frame captured at the same moment is drawn, or a little
          * later when the sound itself arrives later than that. */
         int64_t now = (int64_t)ph_metrics_now_us();
-        int64_t due;
         ph_av_delay_audio_arrived(&a->av, pts_ns, (uint64_t)now / 1000);
-        if (!ph_av_delay_audio_us(&a->av, pts_ns, BROADCAST_AUDIO_MARGIN_MS, &due))
-            due = now;
         a->tstats.peak = fmaxf(a->tstats.peak, peak);
-        due += (int64_t)a->sync_offset_ms * 1000;
-        result = schedule_pcm(a, (const uint8_t *)samples, frames, due);
+        result = schedule_pcm(a, (const uint8_t *)samples, frames,
+                              (ph_pcm_timing){.local_us = now, .capture_ns = pts_ns});
         release_timed_locked(a, now);
         a->tstats.airplay = false;
         log_timed_stats(a, (uint64_t)now / 1000);
@@ -581,12 +598,10 @@ int ph_audio_push_scheduled(ph_audio *a, unsigned char compression, const uint8_
         goto done;
     /* The iPhone delays its own picture until this sound is due. With its
      * screen shown here, the sound waits for that picture to arrive too. */
-    int64_t due = now;
+    ph_pcm_timing timing = {.local_us = now};
     if (due_in_us >= -1000000 && due_in_us <= 3500000) {
-        due += due_in_us;
-        int picture;
-        if (ph_av_delay_video_ms(&a->av, FASTEST_TRIP_MS, &picture))
-            due += (int64_t)picture * 1000;
+        timing.local_us += due_in_us;
+        timing.add_picture_delay = true;
         int64_t due_ms = due_in_us / 1000;
         if (!a->tstats.airplay || due_ms < a->tstats.due_in_min)
             a->tstats.due_in_min = due_ms;
@@ -598,7 +613,6 @@ int ph_audio_push_scheduled(ph_audio *a, unsigned char compression, const uint8_
                 (long long)(due_in_us / 1000));
         a->unscheduled_warned = true;
     }
-    due += (int64_t)a->sync_offset_ms * 1000;
     if (av_new_packet(a->packet, (int)len) < 0)
         goto done;
     memcpy(a->packet->data, data, len);
@@ -617,11 +631,11 @@ int ph_audio_push_scheduled(ph_audio *a, unsigned char compression, const uint8_
         }
         if (samples <= 0)
             continue;
-        if (!a->muted && schedule_pcm(a, a->pcm_scratch, samples, due) < 0) {
+        if (!a->muted && schedule_pcm(a, a->pcm_scratch, samples, timing) < 0) {
             result = -1;
             goto done;
         }
-        due += (int64_t)samples * 1000000 / RATE;
+        timing.local_us += (int64_t)samples * 1000000 / RATE;
         result += samples;
     }
     if (error != AVERROR(EAGAIN) && error != AVERROR_EOF)
@@ -881,7 +895,8 @@ void ph_audio_note_broadcast_video_received(ph_audio *a, uint64_t pts_ns)
     if (!a || !pts_ns)
         return;
     SDL_LockMutex(a->lock);
-    ph_av_delay_arrived(&a->av, pts_ns, ph_metrics_now_ms());
+    if (ph_av_delay_arrived(&a->av, pts_ns, ph_metrics_now_ms()) && a->compression == 1)
+        flush_locked(a);
     /* A long gap between capture times while the screen moves means the
      * iPhone skipped frames; it sends nothing while the screen is still. */
     if (a->vstats.last_capture_ns && pts_ns > a->vstats.last_capture_ns) {
@@ -900,13 +915,16 @@ void ph_audio_note_broadcast_video(ph_audio *a, uint64_t pts_ns)
         return;
     SDL_LockMutex(a->lock);
     if (!pts_ns) {
+        if (a->compression == 1)
+            flush_locked(a);
         ph_av_delay_reset(&a->av);
         memset(&a->vstats, 0, sizeof a->vstats);
     } else {
         bool had = a->av.have_applied;
         int64_t before = a->av.applied;
         uint64_t now_ms = ph_metrics_now_ms();
-        ph_av_delay_presented(&a->av, pts_ns, now_ms);
+        if (ph_av_delay_presented(&a->av, pts_ns, now_ms) && a->compression == 1)
+            flush_locked(a);
         /* How far this frame was drawn behind the quickest frame's pace. */
         int fastest = -1;
         if (ph_av_delay_video_ms(&a->av, 0, &fastest) && a->av.count) {
