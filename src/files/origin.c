@@ -37,6 +37,7 @@
 #include <iphlpapi.h>
 #else
 #include <ifaddrs.h>
+#include <net/if.h>
 #endif
 
 #define PH_PUSH_QUEUE 16
@@ -244,6 +245,93 @@ static void lan_address(char *out, size_t len)
     freeifaddrs(list);
 }
 #endif
+
+enum { PH_ADDRESS_MAX = 6 };
+
+static bool usable_ipv4(const char *ip)
+{
+    return strncmp(ip, "127.", 4) && strncmp(ip, "169.254.", 8) && strcmp(ip, "0.0.0.0");
+}
+
+#ifdef _WIN32
+/* Every IPv4 address of the connected adapters. */
+static int all_ipv4(char addresses[][16], int max)
+{
+    ULONG size = 16 * 1024, result = ERROR_BUFFER_OVERFLOW;
+    IP_ADAPTER_ADDRESSES *list = NULL;
+    int count = 0;
+    for (int tries = 0; tries < 3 && result == ERROR_BUFFER_OVERFLOW; tries++) {
+        free(list);
+        list = malloc(size);
+        if (!list)
+            return 0;
+        result = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                                   GAA_FLAG_SKIP_DNS_SERVER, NULL, list, &size);
+    }
+    for (IP_ADAPTER_ADDRESSES *ad = result == NO_ERROR ? list : NULL; ad && count < max; ad = ad->Next) {
+        if (ad->OperStatus != IfOperStatusUp || ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+            continue;
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = ad->FirstUnicastAddress; u && count < max; u = u->Next) {
+            struct sockaddr_in *in = (struct sockaddr_in *)u->Address.lpSockaddr;
+            if (in && in->sin_family == AF_INET &&
+                inet_ntop(AF_INET, &in->sin_addr, addresses[count], 16) && usable_ipv4(addresses[count]))
+                count++;
+        }
+    }
+    free(list);
+    return count;
+}
+#else
+static int all_ipv4(char addresses[][16], int max)
+{
+    struct ifaddrs *list = NULL;
+    int count = 0;
+    if (getifaddrs(&list) != 0)
+        return 0;
+    for (struct ifaddrs *ifa = list; ifa && count < max; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || !(ifa->ifa_flags & IFF_UP))
+            continue;
+        struct sockaddr_in *in = (struct sockaddr_in *)ifa->ifa_addr;
+        if (inet_ntop(AF_INET, &in->sin_addr, addresses[count], 16) && usable_ipv4(addresses[count]))
+            count++;
+    }
+    freeifaddrs(list);
+    return count;
+}
+#endif
+
+/* 0 the pairing address, 1 Tailscale (100.64.0.0/10), 2 anything else. */
+static int address_rank(const char *ip, const char *lan)
+{
+    unsigned a = 0, b = 0;
+    if (!strcmp(ip, lan))
+        return 0;
+    return sscanf(ip, "%u.%u", &a, &b) == 2 && a == 100 && b >= 64 && b <= 127 ? 1 : 2;
+}
+
+/* The addresses an iPhone may reach this PC at, best first: the one the QR code
+ * carries, then Tailscale, then the rest. Space-separated. */
+static void reachable_addresses(char *out, size_t len)
+{
+    char found[16][16], lan[64];
+    int count = all_ipv4(found, 16), used = 0;
+    size_t n = 0;
+    lan_address(lan, sizeof lan);
+    out[0] = 0;
+    for (int rank = 0; rank <= 2; rank++)
+        for (int i = 0; i < count && used < PH_ADDRESS_MAX; i++) {
+            bool seen = false;
+            for (int j = 0; j < i; j++)
+                seen |= !strcmp(found[i], found[j]);
+            if (seen || address_rank(found[i], lan) != rank)
+                continue;
+            int wrote = snprintf(out + n, len - n, "%s%s", n ? " " : "", found[i]);
+            if (wrote < 0 || (size_t)wrote >= len - n)
+                return;
+            n += (size_t)wrote;
+            used++;
+        }
+}
 
 static bool read_line_wait(int fd, char *buf, size_t len, uint64_t wait_ms)
 {
@@ -827,6 +915,15 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         pthread_mutex_unlock(&o->lock);
         *consumed = true;
         return true;
+    }
+    if (!strcmp(line, "ADDRESSES?")) {
+        /* The iPhone saves these with this PC, so one QR scan on Wi-Fi also
+         * finds it over Tailscale later. It still checks the certificate. */
+        char addresses[PH_ADDRESS_MAX * 16 + 1], reply[sizeof addresses + 16];
+        *consumed = true;
+        reachable_addresses(addresses, sizeof addresses);
+        int n = snprintf(reply, sizeof reply, "ADDRESSES%s%s\n", addresses[0] ? " " : "", addresses);
+        return n > 0 && (size_t)n < sizeof reply && send_all(fd, reply, (size_t)n);
     }
     if (!strncmp(line, "WIFI ", 5)) {
         /* Over Tailscale the connection's address isn't on the local network,

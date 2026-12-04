@@ -1041,6 +1041,11 @@ static ph_origin *test_pair_again(ph_origin *origin, const char *key, const char
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "RESUME 2"));
     CHECK(ph_origin_phone_wifi_address(origin, wifi, sizeof wifi) && !strcmp(wifi, "192.168.1.44"));
+    /* This PC's addresses, so one QR scan also finds it over Tailscale later. */
+    say(fd, "ADDRESSES?\n");
+    line(fd, response, sizeof response);
+    CHECK(!strncmp(response, "ADDRESSES", 9) && (!response[9] || response[9] == ' '));
+    CHECK(!strstr(response, " 127.") && !strstr(response, " 169.254."));
     close_peer(fd);
     history_path(first_id, old_history, sizeof old_history);
     write_file(old_history, 16);
