@@ -918,6 +918,11 @@ static void test_windows_accessibility(ph_window *w, SDL_Window *window)
     CHECK(text && !strcmp(text, "192.0.2.42:47731"));
     SDL_free(text);
     IAccessible_Release(root);
+    /* Back to the pairing screen for the review that follows. */
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    ph_window_redraw(w);
+    int tx, ty;
+    CHECK(!ph_workspace_target(ph_window_workspace(w), PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
 }
 
 static void close_workspace_view(ph_window *w)
