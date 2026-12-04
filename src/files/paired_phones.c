@@ -1,6 +1,7 @@
 #include "files/paired_phones.h"
 
 #include "core/config.h"
+#include "core/log.h"
 #include "core/upath.h"
 
 #include <openssl/evp.h>
@@ -64,13 +65,23 @@ void ph_paired_phones_drop_forgotten(ph_paired_phones *phones, int index)
     phones->forgotten_count--;
 }
 
+static void drop_note(ph_paired_phones *phones, int index)
+{
+    if (index < 0 || index >= phones->forgotten_count)
+        return;
+    if (phones->dropped_count < 2)
+        memcpy(phones->dropped[phones->dropped_count++], phones->forgotten[index].id, 65);
+    ph_paired_phones_drop_forgotten(phones, index);
+}
+
 void ph_paired_phones_remember_forgotten(ph_paired_phones *phones, const ph_paired_phone *phone)
 {
+    phones->dropped_count = 0;
     if (!phone || !ph_paired_phone_device_valid(phone->device))
         return;
-    ph_paired_phones_drop_forgotten(phones, ph_paired_phones_find_forgotten(phones, phone->device));
+    drop_note(phones, ph_paired_phones_find_forgotten(phones, phone->device));
     if (phones->forgotten_count == PH_FORGOTTEN_PHONE_LIMIT)
-        ph_paired_phones_drop_forgotten(phones, 0); /* the oldest */
+        drop_note(phones, 0); /* the oldest */
     ph_forgotten_phone *kept = &phones->forgotten[phones->forgotten_count++];
     memcpy(kept->id, phone->id, sizeof kept->id);
     memcpy(kept->device, phone->device, sizeof kept->device);
@@ -144,7 +155,19 @@ bool ph_paired_phones_save(const ph_paired_phones *phones)
             return false;
         n += used;
     }
-    return ph_config_write_line("companion-pairings", data);
+    if (!ph_config_write_line("companion-pairings", data))
+        return false;
+    for (int i = 0; i < phones->dropped_count; i++) {
+        const char *id = phones->dropped[i];
+        bool kept = ph_paired_phones_find(phones, id) >= 0;
+        for (int j = 0; j < phones->forgotten_count && !kept; j++)
+            kept = !strcmp(phones->forgotten[j].id, id);
+        char name[64], path[1100];
+        snprintf(name, sizeof name, "history-%.32s.bin", id);
+        if (!kept && ph_config_path(name, path, sizeof path) && ph_path_exists(path) && ph_remove(path) == 0)
+            PH_LOGI("photo pull: deleted the file history of an iPhone forgotten too long ago to come back");
+    }
+    return true;
 }
 
 static void migrate_legacy(ph_paired_phones *phones)

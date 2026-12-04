@@ -179,6 +179,11 @@ if(PORTHOLE_WITH_AIRPLAY)
     add_test(NAME origin_link COMMAND test_origin_link)
     set_tests_properties(origin_link PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 
+    add_executable(test_paired_phones test_paired_phones.c)
+    target_link_libraries(test_paired_phones PRIVATE porthole_app)
+    porthole_set_warnings(test_paired_phones)
+    add_test(NAME paired_phones COMMAND test_paired_phones)
+
     add_executable(test_app_pointer test_app_pointer.c)
     target_link_libraries(test_app_pointer PRIVATE porthole_app)
     porthole_set_warnings(test_app_pointer)

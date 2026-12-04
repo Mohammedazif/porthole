@@ -27,6 +27,10 @@ typedef struct ph_paired_phones {
     int revoked_count;
     ph_forgotten_phone forgotten[PH_FORGOTTEN_PHONE_LIMIT];
     int forgotten_count;
+    /* Not saved: notes the last remember_forgotten dropped. Saving deletes
+     * their file history, which nothing can bring back any more. */
+    char dropped[2][65];
+    int dropped_count;
 } ph_paired_phones;
 
 void ph_paired_phones_load(ph_paired_phones *phones);
@@ -39,7 +43,8 @@ bool ph_paired_phone_device_valid(const char *device);
 bool ph_paired_phones_is_revoked(const ph_paired_phones *phones, const char *id);
 void ph_paired_phones_revoke(ph_paired_phones *phones, const char *id);
 const ph_paired_phone *ph_paired_phones_selected(const ph_paired_phones *phones);
-/* Keeps a removed phone's name and history id under its device tag (if any). */
+/* Keeps a removed phone's name and history id under its device tag (if any).
+ * Past the limit the oldest note goes, and its history with the next save. */
 void ph_paired_phones_remember_forgotten(ph_paired_phones *phones, const ph_paired_phone *phone);
 int ph_paired_phones_find_forgotten(const ph_paired_phones *phones, const char *device);
 void ph_paired_phones_drop_forgotten(ph_paired_phones *phones, int index);

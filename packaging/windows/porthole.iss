@@ -92,6 +92,7 @@ var
   StartupSwitch, LaunchSwitch: TBitmapButton;
   SwitchOn, SwitchOff: TPngImage;
   ApplyStartupDefault: Boolean;
+  RemoveUserData: Boolean;
 
 #ifdef InstallExplorerPackage
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -262,4 +263,26 @@ procedure DeinitializeSetup;
 begin
   SwitchOn.Free;
   SwitchOff.Free;
+end;
+
+{ Pairings, settings and history live in %APPDATA%\Porthole. Updates never
+  run the uninstaller, so they keep it; a silent uninstall keeps it too. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Labels: TArrayOfString;
+begin
+  if (CurUninstallStep = usUninstall) and not UninstallSilent then
+  begin
+    SetArrayLength(Labels, 2);
+    Labels[0] := 'Remove';
+    Labels[1] := 'Keep';
+    RemoveUserData := TaskDialogMsgBox('Also remove your Porthole data?',
+      'Paired iPhones, settings and history will be deleted from this PC. Received files are kept.',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, Labels, 0) = IDYES;
+  end
+  else if (CurUninstallStep = usPostUninstall) and RemoveUserData then
+  begin
+    if not DelTree(ExpandConstant('{userappdata}\Porthole'), True, True, True) then
+      Log('Could not remove all Porthole data.');
+  end;
 end;
