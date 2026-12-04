@@ -30,6 +30,21 @@ int ph_paired_phones_find(const ph_paired_phones *phones, const char *id)
     return -1;
 }
 
+bool ph_paired_phone_device_valid(const char *device)
+{
+    return device && strlen(device) == 32 && strspn(device, "0123456789abcdef") == 32;
+}
+
+int ph_paired_phones_find_device(const ph_paired_phones *phones, const char *device)
+{
+    if (!ph_paired_phone_device_valid(device))
+        return -1;
+    for (int i = 0; i < phones->count; i++)
+        if (!strcmp(phones->items[i].device, device))
+            return i;
+    return -1;
+}
+
 const ph_paired_phone *ph_paired_phones_selected(const ph_paired_phones *phones)
 {
     return phones->selected >= 0 && phones->selected < phones->count
@@ -60,7 +75,7 @@ void ph_paired_phones_revoke(ph_paired_phones *phones, const char *id)
 bool ph_paired_phones_save(const ph_paired_phones *phones)
 {
     const ph_paired_phone *selected = ph_paired_phones_selected(phones);
-    char data[4096];
+    char data[8192];
     int n = snprintf(data, sizeof data, "PORTHOLE1 %s %s", selected ? selected->id : "-",
                      phones->last_connected[0] ? phones->last_connected : "-");
     for (int i = 0; i < phones->revoked_count; i++) {
@@ -73,6 +88,16 @@ bool ph_paired_phones_save(const ph_paired_phones *phones)
         const ph_paired_phone *phone = &phones->items[i];
         int used = snprintf(data + n, sizeof data - (size_t)n, "\n%s\t%s\t%s\t%s",
                             phone->key, phone->seed, phone->remote, phone->alias);
+        if (used < 0 || (size_t)used >= sizeof data - (size_t)n)
+            return false;
+        n += used;
+    }
+    /* After the phones, so loading finds them; earlier versions skip these lines. */
+    for (int i = 0; i < phones->count; i++) {
+        const ph_paired_phone *phone = &phones->items[i];
+        if (!ph_paired_phone_device_valid(phone->device))
+            continue;
+        int used = snprintf(data + n, sizeof data - (size_t)n, "\nDEVICE %s %s", phone->id, phone->device);
         if (used < 0 || (size_t)used >= sizeof data - (size_t)n)
             return false;
         n += used;
@@ -120,6 +145,15 @@ void ph_paired_phones_load(ph_paired_phones *phones)
             if (!strncmp(line, "REVOKED ", 8)) {
                 if (strlen(line + 8) == 64 && strspn(line + 8, "0123456789abcdef") == 64)
                     ph_paired_phones_revoke(phones, line + 8);
+                continue;
+            }
+            if (!strncmp(line, "DEVICE ", 7)) {
+                char id[65], device[33];
+                int index = -1;
+                if (sscanf(line + 7, "%64s %32s", id, device) == 2 && ph_paired_phone_device_valid(device) &&
+                    (index = ph_paired_phones_find(phones, id)) >= 0 &&
+                    ph_paired_phones_find_device(phones, device) < 0)
+                    memcpy(phones->items[index].device, device, sizeof device);
                 continue;
             }
             if (phones->count == PH_PAIRED_PHONE_LIMIT)

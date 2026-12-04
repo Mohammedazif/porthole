@@ -14,7 +14,9 @@
 #include <openssl/ssl.h>
 #include <signal.h>
 #include "core/upath.h"
+#include "core/config.h"
 #include "files/origin.h"
+#include "files/paired_phones.h"
 #include "files/inbox.h"
 #include "files/places.h"
 #include "session/devices.h"
@@ -994,6 +996,90 @@ static bool revoke_grant(void *origin, const char *grant)
     return ph_origin_inbox_phone(origin, grant, id) && ph_origin_remove_saved_phone(origin, id);
 }
 
+
+/* Sends the iPhone's device tag and waits until the PC has read it. */
+static void send_device_tag(int fd, const char *tag)
+{
+    char text[64];
+    snprintf(text, sizeof text, "PHONE %s\nRESUME?\n", tag);
+    say(fd, text);
+    line(fd, text, sizeof text);
+    CHECK(!strcmp(text, "RESUME 2"));
+}
+
+static int saved_phone_count(ph_origin *origin)
+{
+    ph_session_state state = {0};
+    ph_origin_sessions(origin, &state);
+    return state.count;
+}
+
+static void history_path(const char *id, char *path, size_t cap)
+{
+    char name[64];
+    snprintf(name, sizeof name, "history-%.32s.bin", id);
+    CHECK(ph_config_path(name, path, cap));
+}
+
+/* The same iPhone pairing again replaces its earlier pairing: in the list, its
+ * name and its file history. Returns the key that pairing now uses. */
+static ph_origin *test_pair_again(ph_origin *origin, const char *key, const char **current)
+{
+    const char *tag = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const char *third_key = "5e1f0c2a9b8d7e6f5a4b3c2d1e0f9a8b", *fourth_key = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d";
+    char hint[96], code[16], response[128], first_id[65], third_id[65], fourth_id[65], name[64];
+    char old_history[1100], new_history[1100];
+
+    CHECK(saved_phone_count(origin) == 1 && ph_origin_selected_id(origin, first_id));
+    int fd = reconnect_phone(key);
+    send_device_tag(fd, "not-a-tag");
+    send_device_tag(fd, tag);
+    close_peer(fd);
+    history_path(first_id, old_history, sizeof old_history);
+    write_file(old_history, 16);
+    /* The tag is saved with the pairing. */
+    ph_origin_stop(origin);
+    origin = ph_origin_start(hint, sizeof hint, NULL);
+    CHECK(origin);
+
+    /* Paired again with its tag: one entry, the new pairing, the same name and history. */
+    CHECK(ph_origin_add_phone(origin, hint, sizeof hint));
+    CHECK(sscanf(hint, "%*s %15s", code) == 1 && strlen(code) == 8);
+    fd = reconnect_phone(code);
+    snprintf(response, sizeof response, "PHONE %s\nPAIR %s\n", tag, third_key);
+    say(fd, response);
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "PAIRED"));
+    close_peer(fd);
+    CHECK(ph_paired_phone_identity(third_key, third_id) && ph_origin_selected_id(origin, response) &&
+          !strcmp(response, third_id));
+    CHECK(saved_phone_count(origin) == 1);
+    CHECK(ph_origin_saved_phone_name(origin, third_id, name, sizeof name) && !strcmp(name, "Saved test phone"));
+    history_path(third_id, new_history, sizeof new_history);
+    CHECK(!ph_path_exists(old_history) && ph_path_exists(new_history));
+    CHECK(ph_remove(new_history) == 0);
+    expect_rejected_credential(key, "REVOKED");
+
+    /* Paired without its tag, then the tag arrives: the earlier pairing goes. */
+    CHECK(ph_origin_add_phone(origin, hint, sizeof hint));
+    CHECK(sscanf(hint, "%*s %15s", code) == 1 && strlen(code) == 8);
+    fd = reconnect_phone(code);
+    snprintf(response, sizeof response, "PAIR %s\n", fourth_key);
+    say(fd, response);
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "PAIRED"));
+    close_peer(fd);
+    CHECK(saved_phone_count(origin) == 2 && ph_paired_phone_identity(fourth_key, fourth_id));
+    fd = reconnect_phone(fourth_key);
+    send_device_tag(fd, tag);
+    close_peer(fd);
+    CHECK(saved_phone_count(origin) == 1 && ph_origin_selected_id(origin, response) && !strcmp(response, fourth_id));
+    CHECK(ph_origin_saved_phone_name(origin, fourth_id, name, sizeof name) && !strcmp(name, "Saved test phone"));
+    expect_rejected_credential(third_key, "REVOKED");
+    *current = fourth_key;
+    return origin;
+}
+
 static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *token, const char *key)
 {
     char response[128], hint[96];
@@ -1094,6 +1180,7 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     ph_inbox_stop(inbox);
     CHECK(ph_origin_inbox_phone(origin, grant_first, owner) && !strcmp(owner, first_id));
     reject_credential(second_key);
+    origin = test_pair_again(origin, key, &key);
 
     fd = reconnect_phone(key);
     ph_origin_forget(origin);

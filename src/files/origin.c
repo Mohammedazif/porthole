@@ -118,6 +118,7 @@ struct ph_origin {
     char known[64]; /* last phone that gave the right code */
     bool code_open; /* false after the pairing key has been committed */
     char phone_name[64];
+    char session_device[33]; /* the connected iPhone's device tag (PHONE line) */
     bool clip_ready;
     bool ask_clip;     /* send CLIP? once the phone has enabled clipboard sync */
     bool clip_wait;    /* Ctrl+C is waiting for that answer */
@@ -384,6 +385,8 @@ static bool request_id(const char *s)
 }
 
 static void hex_string(const unsigned char *bytes, size_t n, char *out);
+static bool paired_client(const ph_origin *o);
+static void remove_phone(ph_paired_phones *phones, int i);
 
 static void derive_channel_key(const ph_paired_phone *phone, const char *purpose, char out[65])
 {
@@ -413,29 +416,87 @@ static void use_selected_phone(ph_origin *o)
     }
 }
 
+/* File history follows an iPhone that paired again; its new pairing has none yet. */
+static void move_phone_history(const char *from_id, const char *to_id)
+{
+    char name[64], from[1100], to[1100];
+    snprintf(name, sizeof name, "history-%.32s.bin", from_id);
+    if (!ph_config_path(name, from, sizeof from) || !ph_path_exists(from))
+        return;
+    snprintf(name, sizeof name, "history-%.32s.bin", to_id);
+    if (ph_config_path(name, to, sizeof to) && !ph_path_exists(to) && ph_publish_new(from, to))
+        PH_LOGI("photo pull: moved the iPhone's file history to its new pairing");
+}
+
 static bool save_phone_key(ph_origin *o, const char *key)
 {
     const ph_paired_phone *current = ph_paired_phones_selected(&o->phones);
     if (current)
         return !CRYPTO_memcmp(current->key, key, 32);
-    if (o->phones.count == PH_PAIRED_PHONE_LIMIT)
-        return false;
     ph_paired_phones next = o->phones;
-    ph_paired_phone *phone = &next.items[next.count];
-    *phone = (ph_paired_phone){0};
-    if (!ph_paired_phone_identity(key, phone->id) || ph_paired_phones_find(&next, phone->id) >= 0 ||
-        ph_paired_phones_is_revoked(&next, phone->id))
+    /* The same iPhone paired again (this PC or the iPhone forgot the other):
+     * its new pairing takes the earlier one's place and name. */
+    int earlier = ph_paired_phones_find_device(&next, o->session_device);
+    if (earlier < 0 && next.count == PH_PAIRED_PHONE_LIMIT)
         return false;
-    memcpy(phone->key, key, sizeof phone->key);
-    memcpy(phone->seed, o->token, sizeof phone->seed);
-    snprintf(phone->remote, sizeof phone->remote, "%s", o->phone_name);
-    next.selected = next.count++;
-    memcpy(next.last_connected, phone->id, sizeof next.last_connected);
+    ph_paired_phone phone = {0};
+    if (!ph_paired_phone_identity(key, phone.id) || ph_paired_phones_find(&next, phone.id) >= 0 ||
+        ph_paired_phones_is_revoked(&next, phone.id))
+        return false;
+    memcpy(phone.key, key, sizeof phone.key);
+    memcpy(phone.seed, o->token, sizeof phone.seed);
+    snprintf(phone.remote, sizeof phone.remote, "%s", o->phone_name);
+    snprintf(phone.device, sizeof phone.device, "%s", o->session_device);
+    char earlier_id[65] = "";
+    if (earlier >= 0) {
+        const ph_paired_phone *old = &next.items[earlier];
+        memcpy(earlier_id, old->id, sizeof earlier_id);
+        memcpy(phone.alias, old->alias, sizeof phone.alias);
+        if (!phone.remote[0] || !strcmp(phone.remote, "iPhone"))
+            memcpy(phone.remote, old->remote, sizeof phone.remote);
+        ph_paired_phones_revoke(&next, earlier_id);
+        next.items[earlier] = phone;
+        next.selected = earlier;
+    } else {
+        next.items[next.count] = phone;
+        next.selected = next.count++;
+    }
+    memcpy(next.last_connected, phone.id, sizeof next.last_connected);
     if (!ph_paired_phones_save(&next))
         return false;
     o->phones = next;
+    if (earlier_id[0]) {
+        PH_LOGI("photo pull: a saved iPhone paired again; it replaces its earlier pairing");
+        move_phone_history(earlier_id, phone.id);
+    }
     use_selected_phone(o);
     return true;
+}
+
+/* The connected iPhone's device tag: kept with its pairing, and any earlier
+ * pairing of the same iPhone goes (it can no longer connect). Under lock. */
+static void note_phone_device(ph_origin *o)
+{
+    int selected = o->phones.selected;
+    if (selected < 0 || !paired_client(o) || !ph_paired_phone_device_valid(o->session_device))
+        return;
+    ph_paired_phones next = o->phones;
+    bool changed = strcmp(next.items[selected].device, o->session_device) != 0;
+    memcpy(next.items[selected].device, o->session_device, sizeof next.items[selected].device);
+    for (int i = next.count - 1; i >= 0; i--) {
+        if (i == next.selected || strcmp(next.items[i].device, o->session_device))
+            continue;
+        ph_paired_phone *kept = &next.items[next.selected];
+        if (!kept->alias[0])
+            memcpy(kept->alias, next.items[i].alias, sizeof kept->alias);
+        PH_LOGI("photo pull: removed an earlier pairing of the connected iPhone");
+        remove_phone(&next, i);
+        changed = true;
+    }
+    if (changed && ph_paired_phones_save(&next)) {
+        o->phones = next;
+        use_selected_phone(o);
+    }
 }
 
 static void clear_verification(ph_origin *o, bool notify)
@@ -764,6 +825,17 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
             o->chunked = true;
         pthread_mutex_unlock(&o->lock);
         *consumed = true;
+        return true;
+    }
+    if (!strncmp(line, "PHONE ", 6)) {
+        *consumed = true;
+        pthread_mutex_lock(&o->lock);
+        if (ph_paired_phone_device_valid(line + 6) && o->have_client &&
+            o->client_generation == o->pairing_generation) {
+            memcpy(o->session_device, line + 6, sizeof o->session_device);
+            note_phone_device(o);
+        }
+        pthread_mutex_unlock(&o->lock);
         return true;
     }
     if (strncmp(line, "NAME ", 5) == 0) {
@@ -1637,6 +1709,7 @@ static bool take_session(ph_origin *o, int fd, const char *peer, const char *cre
         o->client_fd = fd;
         snprintf(o->peer, sizeof o->peer, "%s", peer);
         memcpy(o->channel_ticket, ticket, 65);
+        o->session_device[0] = 0;
         o->have_client = true;
         o->channels_paused = false;
         o->client_generation = o->pairing_generation;

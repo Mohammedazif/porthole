@@ -177,7 +177,7 @@ if(PORTHOLE_WITH_AIRPLAY)
     target_link_libraries(test_origin_link PRIVATE porthole_app)
     porthole_set_warnings(test_origin_link)
     add_test(NAME origin_link COMMAND test_origin_link)
-    set_tests_properties(origin_link PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+    set_tests_properties(origin_link PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 
     add_executable(test_app_pointer test_app_pointer.c)
     target_link_libraries(test_app_pointer PRIVATE porthole_app)
