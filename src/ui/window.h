@@ -103,7 +103,7 @@ typedef enum ph_window_target {
 bool ph_window_connect_target(ph_window *w, ph_window_target target, int *x, int *y);
 
 /* Puts the pairing line on the clipboard; whether there is one to copy. */
-void ph_window_copy_pairing(ph_window *w);
+void ph_window_open_manual_pairing(ph_window *w);
 bool ph_window_has_pairing(const ph_window *w);
 void ph_window_open_settings(ph_window *w);
 

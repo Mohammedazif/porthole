@@ -384,7 +384,7 @@ bool ph_window_relative(const ph_window *w) { (void)w; return selected_relative;
 void ph_window_set_prefs(ph_window *w, bool ctrl, bool blur, bool relative)
 { (void)w; (void)ctrl; (void)blur; selected_relative = relative; }
 void ph_window_note_transfer(ph_window *w, const char *line) { (void)w; (void)line; }
-void ph_window_copy_pairing(ph_window *w) { (void)w; }
+void ph_window_open_manual_pairing(ph_window *w) { (void)w; }
 void ph_window_keep_aspect(ph_window *w) { (void)w; }
 void ph_window_display_changed(ph_window *w) { (void)w; }
 void ph_window_set_live_state(ph_window *w, bool feed, bool paused, bool sound_on)

@@ -4704,7 +4704,7 @@ static void do_window_action(app *a, ph_window_action action, bool *running)
     case PH_WINDOW_ACTION_FORGET:
         if (a->origin)
             ph_origin_forget(a->origin);
-        ph_window_set_detail(a->win, "iPhone removed. Enter the connection code to pair again.");
+        ph_window_set_detail(a->win, "iPhone removed. Scan the QR code to pair again.");
         break;
     case PH_WINDOW_ACTION_PAUSE:
         a->controls_paused = !a->controls_paused;
@@ -5099,8 +5099,9 @@ static void follow_tray(app *a, bool *running)
     case PH_WINTRAY_SOUND:
         do_window_action(a, PH_WINDOW_ACTION_MUTE, running);
         break;
-    case PH_WINTRAY_COPY:
-        ph_window_copy_pairing(a->win);
+    case PH_WINTRAY_CONNECT_MANUALLY:
+        show_main_window(a);
+        ph_window_open_manual_pairing(a->win);
         break;
     case PH_WINTRAY_SHOW_RECEIVED_FILE:
         if (a->notified_file[0] && ph_place_reveal(a->notified_file, true))

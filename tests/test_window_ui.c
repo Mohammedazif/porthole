@@ -169,10 +169,8 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         ph_workspace_live live = {.pc = "Porthole Windows", .address = "192.0.2.42:47731",
                                   .code = "SAMPLE42", .share_available = true};
         ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
-        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &x, &y) && x < WIDTH * 2 / 3);
-        CHECK(!ph_workspace_hover(workspace, x, y, 100));
-        CHECK(ph_workspace_hover(workspace, x, y, 700));
-        CHECK(ph_workspace_hover(workspace, -1, -1, 800));
+        CHECK(ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &x, &y) && x < WIDTH * 2 / 3);
+        CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &x, &y));
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETUP, &x, &y) && x > WIDTH / 2);
         SDL_RenderPresent(renderer);
         char label[40];
@@ -223,6 +221,87 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_HISTORY_OPEN, &x, &y) && y < compact.h);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &x, &y) && y < compact.h);
         /* The workspace owns thumbnail textures allocated by this renderer. */
+        ph_workspace_destroy(workspace);
+        ph_ui_release_drawing(renderer);
+        ph_icon_release(renderer);
+        ph_text_detach(renderer);
+        SDL_DestroyRenderer(renderer);
+        SDL_FreeSurface(surface);
+    }
+}
+
+static bool named_control(ph_workspace *workspace, const char *name, ph_workspace_control *out)
+{
+    for (int i = 0; i < ph_workspace_accessible_count(workspace); i++)
+        if (ph_workspace_accessible_control(workspace, i, out) && !strcmp(out->name, name))
+            return true;
+    return false;
+}
+
+static void click_control(ph_workspace *workspace, const ph_workspace_control *control)
+{
+    workspace_click(workspace, control->bounds.x + control->bounds.w / 2,
+                    control->bounds.y + control->bounds.h / 2);
+}
+
+/* The QR code carries the certificate fingerprint, so the pairing screen leaves it out.
+ * Connect manually shows everything the iPhone needs typed, fingerprint included. */
+static void test_manual_pairing(const char *dir)
+{
+    const SDL_Rect areas[] = {{0, 0, 1120, 650}, {0, 0, 460, 700}, {0, 0, 352, 760}};
+    CHECK(strlen(ph_tls_fingerprint()) == 64);
+    for (size_t i = 0; i < SDL_arraysize(areas); i++) {
+        SDL_Rect area = areas[i];
+        SDL_Surface *surface =
+            SDL_CreateRGBSurfaceWithFormat(0, area.w, area.h, 32, SDL_PIXELFORMAT_RGBA32);
+        CHECK(surface);
+        SDL_Renderer *renderer = SDL_CreateSoftwareRenderer(surface);
+        CHECK(renderer && ph_text_attach(renderer));
+        ph_workspace *workspace = ph_workspace_create();
+        CHECK(workspace);
+        ph_workspace_live live = {.pc = "Porthole Windows", .address = "192.0.2.42:47731",
+                                  .code = "SAMPLE42", .share_available = true};
+        ph_workspace_control control;
+        ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
+        CHECK(!named_control(workspace, "Copy address", &control));
+        CHECK(!named_control(workspace, "Copy connection code", &control));
+        CHECK(!named_control(workspace, "Certificate fingerprint", &control));
+        CHECK(!named_control(workspace, "Copy certificate fingerprint", &control));
+        CHECK(named_control(workspace, "New code", &control));
+        CHECK(named_control(workspace, "Connect manually", &control));
+        CHECK(control.bounds.x >= 0 && control.bounds.y >= 0 &&
+              control.bounds.x + control.bounds.w <= area.w &&
+              control.bounds.y + control.bounds.h <= area.h);
+        click_control(workspace, &control);
+
+        ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
+        CHECK(!named_control(workspace, "Connect manually", &control));
+        CHECK(named_control(workspace, "Copy address", &control) &&
+              !strcmp(control.value, live.address));
+        int tip_x = control.bounds.x + control.bounds.w / 2;
+        int tip_y = control.bounds.y + control.bounds.h / 2;
+        CHECK(!ph_workspace_hover(workspace, tip_x, tip_y, 100));
+        CHECK(ph_workspace_hover(workspace, tip_x, tip_y, 700));
+        CHECK(ph_workspace_hover(workspace, -1, -1, 800));
+        CHECK(named_control(workspace, "Copy connection code", &control) &&
+              !strcmp(control.value, live.code));
+        CHECK(named_control(workspace, "Copy certificate fingerprint", &control) &&
+              !strcmp(control.value, ph_tls_fingerprint()));
+        CHECK(control.bounds.y + control.bounds.h <= area.h);
+        click_control(workspace, &control);
+        char *copied = SDL_GetClipboardText();
+        CHECK(copied && !strcmp(copied, ph_tls_fingerprint()));
+        SDL_free(copied);
+        SDL_RenderPresent(renderer);
+        char label[40];
+        snprintf(label, sizeof label, "connect-manually-%d", area.w);
+        screenshot_renderer(renderer, dir, label);
+
+        /* Pairing finishes the job, so the dialog closes. */
+        live.paired = live.connected = true;
+        ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_HOME, &live);
+        CHECK(!named_control(workspace, "Copy certificate fingerprint", &control));
+
         ph_workspace_destroy(workspace);
         ph_ui_release_drawing(renderer);
         ph_icon_release(renderer);
@@ -736,44 +815,66 @@ static void assert_setup_instructions(SDL_Window *window)
 }
 
 #ifdef _WIN32
+static IAccessible *accessible_root(HWND window)
+{
+    IAccessible *root = NULL;
+    CHECK(SUCCEEDED(AccessibleObjectFromWindow(window, OBJID_CLIENT, &IID_IAccessible,
+                                               (void **)&root)) && root);
+    LONG count = 0;
+    CHECK(IAccessible_get_accChildCount(root, &count) == S_OK && count > 3);
+    return root;
+}
+
+/* The child with this name, or VT_EMPTY when the window has none. */
+static VARIANT accessible_child(IAccessible *root, const wchar_t *wanted)
+{
+    LONG count = 0;
+    CHECK(IAccessible_get_accChildCount(root, &count) == S_OK);
+    VARIANT child;
+    VariantInit(&child);
+    for (LONG i = 1; i <= count; i++) {
+        V_VT(&child) = VT_I4;
+        V_I4(&child) = i;
+        BSTR name = NULL;
+        CHECK(IAccessible_get_accName(root, child, &name) == S_OK && name);
+        bool match = wcscmp(name, wanted) == 0;
+        SysFreeString(name);
+        if (match)
+            return child;
+    }
+    VariantInit(&child);
+    return child;
+}
+
 static void test_windows_accessibility(ph_window *w, SDL_Window *window)
 {
     ph_window_show(w);
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     CHECK(SDL_GetWindowWMInfo(window, &info) && info.subsystem == SDL_SYSWM_WINDOWS);
-    IAccessible *root = NULL;
-    CHECK(SUCCEEDED(AccessibleObjectFromWindow(info.info.win.window, OBJID_CLIENT, &IID_IAccessible,
-                                               (void **)&root)) && root);
-    LONG count = 0;
-    CHECK(IAccessible_get_accChildCount(root, &count) == S_OK && count > 3);
-    bool copied_address = false;
-    for (LONG i = 1; i <= count; i++) {
-        VARIANT child;
-        VariantInit(&child);
-        V_VT(&child) = VT_I4;
-        V_I4(&child) = i;
-        BSTR name = NULL;
-        CHECK(IAccessible_get_accName(root, child, &name) == S_OK && name);
-        bool address = wcscmp(name, L"Copy address") == 0;
-        SysFreeString(name);
-        if (!address)
-            continue;
-        VARIANT role;
-        CHECK(IAccessible_get_accRole(root, child, &role) == S_OK &&
-              V_I4(&role) == ROLE_SYSTEM_PUSHBUTTON);
-        BSTR value = NULL;
-        CHECK(IAccessible_get_accValue(root, child, &value) == S_OK && value);
-        CHECK(!wcscmp(value, L"192.0.2.42:47731"));
-        SysFreeString(value);
-        CHECK(IAccessible_accDoDefaultAction(root, child) == S_OK);
-        char *text = SDL_GetClipboardText();
-        CHECK(text && !strcmp(text, "192.0.2.42:47731"));
-        SDL_free(text);
-        copied_address = true;
-        break;
-    }
-    CHECK(copied_address);
+    /* The pairing screen shows only the QR code; Connect manually holds the typed details. */
+    IAccessible *root = accessible_root(info.info.win.window);
+    VARIANT hidden = accessible_child(root, L"Copy address");
+    CHECK(V_VT(&hidden) == VT_EMPTY);
+    VARIANT manual = accessible_child(root, L"Connect manually");
+    CHECK(V_VT(&manual) == VT_I4);
+    CHECK(IAccessible_accDoDefaultAction(root, manual) == S_OK);
+    IAccessible_Release(root);
+
+    root = accessible_root(info.info.win.window);
+    VARIANT child = accessible_child(root, L"Copy address");
+    CHECK(V_VT(&child) == VT_I4);
+    VARIANT role;
+    CHECK(IAccessible_get_accRole(root, child, &role) == S_OK &&
+          V_I4(&role) == ROLE_SYSTEM_PUSHBUTTON);
+    BSTR value = NULL;
+    CHECK(IAccessible_get_accValue(root, child, &value) == S_OK && value);
+    CHECK(!wcscmp(value, L"192.0.2.42:47731"));
+    SysFreeString(value);
+    CHECK(IAccessible_accDoDefaultAction(root, child) == S_OK);
+    char *text = SDL_GetClipboardText();
+    CHECK(text && !strcmp(text, "192.0.2.42:47731"));
+    SDL_free(text);
     IAccessible_Release(root);
 }
 
@@ -1559,13 +1660,17 @@ int main(int argc, char **argv)
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLOSE, &tx, &ty));
     click_at(w, tx, ty);
     ph_window_set_pull_hint(w, "this-pc:47731  SAMPLE42");
-    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_CODE, &tx, &ty));
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_RETRY_PAIRING, &tx, &ty));
     click_at(w, tx, ty);
     CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_RETRY_PAIRING);
     ph_window_set_pull_hint(w, "192.0.2.42:47731  SAMPLE42");
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETUP, &tx, &ty));
     click_shortcut(w, tx, ty, SDL_SCANCODE_F2);
+    /* The pairing screen shows only the QR code; typing details come from Connect manually. */
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    click_role(w, "Connect manually");
+    ph_window_redraw(w);
     SDL_Event copy;
     SDL_zero(copy);
     copy.type = SDL_MOUSEBUTTONDOWN;
@@ -1577,6 +1682,19 @@ int main(int argc, char **argv)
     char *clipboard = SDL_GetClipboardText();
     CHECK(clipboard && !strcmp(clipboard, "192.0.2.42:47731"));
     SDL_free(clipboard);
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    ph_window_redraw(w);
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    /* The tray's Connect manually brings up the same dialog, even from Settings. */
+    ph_window_open_settings(w);
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
+    ph_window_open_manual_pairing(w);
+    ph_window_redraw(w);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_CODE, &tx, &ty));
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    ph_window_redraw(w);
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     SDL_Event fresh;
     SDL_zero(fresh);
     fresh.type = SDL_MOUSEBUTTONDOWN;
@@ -2046,7 +2164,7 @@ int main(int argc, char **argv)
     ph_window_redraw(w);
 
     ph_window_open_pairing(w);
-    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
     click_workspace(w, PH_WORKSPACE_SAVED_IPHONES);
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
@@ -2060,7 +2178,7 @@ int main(int argc, char **argv)
     click_workspace(w, PH_WORKSPACE_ADD_PHONE);
     CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_ADD_PHONE);
     ph_window_open_pairing(w);
-    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SAVED_IPHONES, &saved_link_x, &saved_link_y));
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_SETTINGS_OPEN, &settings_link_x, &settings_link_y));
@@ -2069,7 +2187,7 @@ int main(int argc, char **argv)
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_DEVICE_SELECT, &tx, &ty));
     workspace_key(w, SDL_SCANCODE_TAB, KMOD_NONE);
     workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
-    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     CHECK(!ph_window_picture_point(w, 230, 390, &vx, &vy));
     ph_window_set_code_open(w, false);
     CHECK(ph_window_picture_point(w, 230, 390, &vx, &vy));
@@ -2177,8 +2295,9 @@ int main(int argc, char **argv)
     ph_window_set_share_available(w, false);
     screenshot(w, dir, "08-sharing-unavailable");
     copy.type = SDL_MOUSEBUTTONDOWN;
-    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_COPY_ADDRESS, &tx, &ty));
+    CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     test_scaled_workspace(history, dir);
+    test_manual_pairing(dir);
     test_history_pictures(dir);
     ph_thumbs_stop();
     ph_history_close(history);

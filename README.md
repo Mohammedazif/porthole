@@ -15,8 +15,9 @@ On Windows, Porthole adds **Send to › iPhone (Porthole)** to Explorer, takes f
 Explorer with Ctrl+V, saves incoming files to Downloads, and shows a notification-area menu.
 `porthole --send FILE...` hands files to the running window from a terminal.
 
-**Desktop workspace.** Open Porthole on the iPhone and scan the PC’s QR code. Manual
-pairing uses the address, connection code and SHA-256 certificate fingerprint.
+**Desktop workspace.** Open Porthole on the iPhone and scan the PC’s QR code. The QR code
+carries the SHA-256 certificate fingerprint. To type the details instead, select **Connect
+manually** on the PC to see the address, connection code and fingerprint together.
 The matching companion uses TLS 1.3 for pairing, clipboard, file transfers and screen sharing.
 Unused codes expire after ten minutes. After pairing, the iPhone reconnects with a separate
 saved credential. **New code** replaces the selected pairing. Use **Add iPhone** to save

@@ -55,7 +55,7 @@ enum {
     UI_REJECT,
     UI_EDIT_DEVICE,
     UI_SECTION_MENU,
-    UI_FINGERPRINT,
+    UI_MANUAL_PAIRING,
     UI_HELP_GUIDE,
     UI_SIGN_IN,
     UI_KEEP_ASPECT,
@@ -117,6 +117,7 @@ struct ph_workspace {
     bool history_open, editing, tray, notifications, sync, to_phone, to_pc, shortcuts;
     bool launch_at_sign_in, launch_managed, keep_aspect;
     bool saved_iphones_open;
+    bool manual_pairing_pending; /* open Connect manually on the next pairing screen */
     int pairing_device_page;
     unsigned expanded_guides;
     char search[256];
@@ -668,6 +669,39 @@ static char *search_field(ph_workspace *u)
 {
     return u->view == PH_WORKSPACE_CLIPBOARD ? u->clip_search : u->search;
 }
+enum { QR_BUFFER = qrcodegen_BUFFER_LEN_FOR_VERSION(8) };
+
+/* The pairing QR code's side in modules, or 0 while there is nothing to show yet. */
+static int qr_encode(const ph_workspace *u, uint8_t code[QR_BUFFER])
+{
+    uint8_t tmp[QR_BUFFER];
+    char uri[240];
+    const char *pin = ph_tls_fingerprint();
+    if (!u->live.code[0] || !*pin)
+        return 0;
+    snprintf(uri, sizeof uri, "porthole://%s/%s?pin=%s", u->live.address, u->live.code, pin);
+    if (!qrcodegen_encodeText(uri, tmp, code, qrcodegen_Ecc_MEDIUM, 1, 8, qrcodegen_Mask_AUTO,
+                              true))
+        return 0;
+    return qrcodegen_getSize(code);
+}
+
+/* The largest QR box up to `space` whose white frame hugs the code: modules land on whole
+ * output pixels, so a box that isn't a multiple of them would only add blank margin. */
+static int qr_size(ph_workspace *u, int space)
+{
+    uint8_t code[QR_BUFFER];
+    int n = qr_encode(u, code);
+    float sx, sy;
+    SDL_RenderGetScale(u->renderer, &sx, &sy);
+    float s = SDL_min(sx, sy);
+    int scale = n && s > 0 ? (int)((space - 5) * s) / (n + 8) : 0;
+    if (scale < 1)
+        return space;
+    /* Four modules of quiet zone each side, the 1-point border, and a point for rounding. */
+    return SDL_min(space, (int)ceilf(scale * (n + 8) / s) + 3);
+}
+
 static void qr(ph_workspace *u, SDL_Rect box)
 {
     const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
@@ -675,14 +709,8 @@ static void qr(ph_workspace *u, SDL_Rect box)
     box = (SDL_Rect){box.x + 1, box.y + 1, box.w - 2, box.h - 2};
     rounded(u, box, 8, (SDL_Color){255, 255, 255, 255});
 
-    uint8_t code[qrcodegen_BUFFER_LEN_FOR_VERSION(8)], tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(8)];
-    char uri[240];
-    const char *pin = ph_tls_fingerprint();
-    if (!u->live.code[0] || !*pin)
-        return;
-    snprintf(uri, sizeof uri, "porthole://%s/%s?pin=%s", u->live.address, u->live.code, pin);
-    if (!qrcodegen_encodeText(uri, tmp, code, qrcodegen_Ecc_MEDIUM, 1, 8, qrcodegen_Mask_AUTO,
-                              true))
+    uint8_t code[QR_BUFFER];
+    if (!qr_encode(u, code))
         return;
     float sx, sy;
     SDL_RenderGetScale(u->renderer, &sx, &sy);
@@ -1754,7 +1782,7 @@ static int sharing_hint(ph_workspace *u, int x, int y, int width)
 }
 
 static void pairing_field(ph_workspace *u, SDL_Rect box, const char *label, const char *value,
-                          int action, bool inline_label)
+                          int action)
 {
     bool code = action == PH_WORKSPACE_COPY_CODE;
     int font = PH_TEXT(code ? 18 : 13, PH_FONT_MONO_MEDIUM);
@@ -1764,17 +1792,62 @@ static void pairing_field(ph_workspace *u, SDL_Rect box, const char *label, cons
         value = formatted;
     }
     bool available = code ? u->live.code[0] != 0 : u->live.address[0] != 0;
-    if (inline_label) {
-        text(u, label, box.x + 12, box.y + 16, 78, 12, false, u->muted);
-        int width = SDL_min(ph_text_width(value, font) + 1, box.w - 123);
-        fitted_text(u, value, box.x + box.w - 44 - width,
-                    box.y + (box.h - ph_text_line_height(font)) / 2, width, font, u->ink);
-    } else {
-        text(u, label, box.x + 12, box.y + 7, box.w - 48, 10, false, u->muted);
-        fitted_text(u, value, box.x + 12, box.y + 22, box.w - 48, font, u->ink);
-    }
+    text(u, label, box.x + 12, box.y + 16, 78, 12, false, u->muted);
+    int width = SDL_min(ph_text_width(value, font) + 1, box.w - 123);
+    fitted_text(u, value, box.x + box.w - 44 - width,
+                box.y + (box.h - ph_text_line_height(font)) / 2, width, font, u->ink);
     copy_button(u, (SDL_Rect){box.x + box.w - 36, box.y + 10, 28, 30},
                 code ? "Copy connection code" : "Copy address", action, available);
+}
+
+/* Scanning carries the address, code and certificate fingerprint inside the QR code. Typing
+ * needs all three, so they live together in the Connect manually dialog. */
+static void manual_pairing_link(ph_workspace *u, int x, int y, int space, int height)
+{
+    const char *label = "Connect manually";
+    int width = SDL_min(space, ph_text_width(label, PH_TEXT(12, PH_FONT_MEDIUM)) + 12);
+    action_button(u, (SDL_Rect){x, y, width, height}, label, UI_MANUAL_PAIRING, 0, false,
+                  u->live.code[0] != 0, false, -1);
+}
+
+static const char manual_pairing_steps[] =
+    "In the Porthole iPhone app, tap Connect manually, then enter these details.";
+
+static int manual_pairing_height(int width)
+{
+    return 58 + ph_text_height(manual_pairing_steps, width - 44, PH_TEXT(13, PH_FONT_REGULAR)) +
+           14 + 100 + 18 + ph_text_line_height(PH_TEXT(11, PH_FONT_REGULAR)) + 6 +
+           4 * ph_text_line_height(PH_TEXT(13, PH_FONT_MONO_MEDIUM)) + 24;
+}
+
+static void manual_pairing(ph_workspace *u, SDL_Rect box)
+{
+    int x = box.x + 22, width = box.w - 44;
+    text(u, "Connect manually", x, box.y + 22, box.w - 70, 19, true, u->ink);
+    int y = text(u, manual_pairing_steps, x, box.y + 58, width, 13, false, u->muted) + 14;
+    rounded(u, (SDL_Rect){x, y, width, 100}, 8, u->border);
+    rounded(u, (SDL_Rect){x + 1, y + 1, width - 2, 98}, 7, u->surface);
+    line(u, x + 1, y + 50, width - 2);
+    pairing_field(u, (SDL_Rect){x, y, width, 50}, "Address",
+                  u->live.address[0] ? u->live.address : "Starting…", PH_WORKSPACE_COPY_ADDRESS);
+    pairing_field(u, (SDL_Rect){x, y + 50, width, 50}, "Code", u->live.code,
+                  PH_WORKSPACE_COPY_CODE);
+    y = text(u, "Certificate fingerprint (SHA-256)", x, y + 118, width - 48, 11, false,
+             u->muted) + 6;
+    const char *pin = ph_tls_fingerprint();
+    if (strlen(pin) != 64)
+        return;
+    /* Groups of four are easier to compare and type; the iPhone ignores the spaces. */
+    int font = PH_TEXT(13, PH_FONT_MONO_MEDIUM), top = y;
+    for (int row = 0; row < 4; row++) {
+        const char *p = pin + 16 * row;
+        char groups[24];
+        snprintf(groups, sizeof groups, "%.4s %.4s %.4s %.4s", p, p + 4, p + 8, p + 12);
+        ph_text_draw(u->renderer, groups, x, y, width - 48, font, u->ink);
+        y += ph_text_line_height(font);
+    }
+    copy_button(u, (SDL_Rect){x + width - 36, top + (y - top - 30) / 2, 28, 30},
+                "Copy certificate fingerprint", UI_COPY_CODE, true);
 }
 
 static int saved_phone_count(const ph_workspace *u)
@@ -1858,42 +1931,69 @@ static void pairing_saved_phones(ph_workspace *u, int count)
     home_settings_links(u, x + width, footer, 34, false);
 }
 
+/* What to do on the iPhone, beside the QR code it points at. */
+static const char *const scan_step_text[] = {"Open Porthole on your iPhone.", "Tap Scan QR code.",
+                                             "Scan this code to connect."};
+enum { SCAN_STEP_INDENT = 34, SCAN_STEP_GAP = 12 };
+
+static int scan_steps_height(int width)
+{
+    int font = PH_TEXT(13, PH_FONT_REGULAR), height = 0;
+    for (size_t i = 0; i < SDL_arraysize(scan_step_text); i++)
+        height += SDL_max(22, ph_text_height(scan_step_text[i], width - SCAN_STEP_INDENT, font)) +
+                  (i ? SCAN_STEP_GAP : 0);
+    return height;
+}
+
+static void scan_steps(ph_workspace *u, int x, int y, int width)
+{
+    const ph_theme_colors *colors = ph_theme(ph_workspace_dark(u));
+    int font = PH_TEXT(13, PH_FONT_REGULAR), number_font = PH_TEXT(11, PH_FONT_SEMIBOLD);
+    int line_height = ph_text_line_height(font);
+    for (size_t i = 0; i < SDL_arraysize(scan_step_text); i++) {
+        SDL_Rect dot = {x, y + (line_height - 22) / 2, 22, 22};
+        rounded(u, dot, 11, colors->badge_border);
+        rounded(u, (SDL_Rect){dot.x + 1, dot.y + 1, 20, 20}, 10, colors->badge);
+        char number[2] = {(char)('1' + i), 0};
+        ph_text_draw(u->renderer, number, dot.x + (22 - ph_text_width(number, number_font)) / 2,
+                     dot.y + (22 - ph_text_line_height(number_font)) / 2, 20, number_font,
+                     u->accent_line);
+        int end = ph_text_draw(u->renderer, scan_step_text[i], x + SCAN_STEP_INDENT, y,
+                               width - SCAN_STEP_INDENT, font, u->ink);
+        y = SDL_max(end, y + 22) + SCAN_STEP_GAP;
+    }
+}
+
 static void wide_pairing(ph_workspace *u, int x, int y, int width, bool spacious, bool saved)
 {
-    int gap = 24, pair_width = (width - gap) * 57 / 100;
+    int gap = 24, pair_width = (width - gap) * 57 / 100, pad = spacious ? 26 : 22;
     SDL_Rect pair = {x, y, pair_width, spacious ? 352 : 307},
              status = {x + pair_width + gap, y, width - pair_width - gap, pair.h};
     card(u, pair);
-    int q = SDL_clamp(pair_width - 302, 128, spacious ? 196 : 174);
-    int qr_x = x + (spacious ? 26 : 22), qr_y = y + (spacious ? 26 : 24);
-    qr(u, (SDL_Rect){qr_x, qr_y, q, q});
-    text(u, "Scan with the Porthole iPhone app", qr_x, qr_y + q + 12, q, 11, false, u->muted);
-    int dx = qr_x + q + (spacious ? 23 : 24);
-    int dw = pair.x + pair.w - (spacious ? 26 : 22) - dx;
-    text(u, "COMPUTER NAME", dx, y + (spacious ? 26 : 19), dw, 11, true, u->muted);
-    fitted_label(u, pc_name(u), dx, y + (spacious ? 45 : 37),
-                 dw, 23, true, u->ink);
-    int fields_y = y + (spacious ? 96 : 79);
-    rounded(u, (SDL_Rect){dx, fields_y, dw, 100}, 8, u->border);
-    rounded(u, (SDL_Rect){dx + 1, fields_y + 1, dw - 2, 98}, 7, u->surface);
-    line(u, dx + 1, fields_y + 50, dw - 2);
-    pairing_field(u, (SDL_Rect){dx, fields_y, dw, 50}, "Address",
-                  u->live.address[0] ? u->live.address : "Starting…",
-                  PH_WORKSPACE_COPY_ADDRESS, spacious);
-    pairing_field(u, (SDL_Rect){dx, fields_y + 50, dw, 50}, "Code", u->live.code,
-                  PH_WORKSPACE_COPY_CODE, spacious);
-    int below = text(u, "Scan the QR code or enter the address and connection code in the iPhone app.",
-                     dx, fields_y + 117, dw, 12, false, u->muted);
-    button(u, (SDL_Rect){dx, below + 14, spacious ? 86 : 100, spacious ? 39 : 34},
+    /* Scanning is the whole pairing step, so the QR code gets the room and the steps sit
+     * beside it. The address and code are only for typing, which also needs the fingerprint:
+     * they live in Connect manually. */
+    int q = qr_size(u, SDL_clamp(pair_width - 300, 150, pair.h - 2 * pad));
+    int dx = x + pad + q + 24;
+    int dw = pair.x + pair.w - pad - dx;
+    int new_code = spacious ? 86 : 100, row = spacious ? 39 : 34;
+    int steps_height = scan_steps_height(dw);
+    int column = SDL_max(q, 54 + 18 + steps_height + 18 + row);
+    int top = y + (pair.h - column) / 2;
+    qr(u, (SDL_Rect){x + pad, top + (column - q) / 2, q, q});
+    text(u, "COMPUTER NAME", dx, top + 4, dw, 11, true, u->muted);
+    fitted_label(u, pc_name(u), dx, top + 22, dw, 23, true, u->ink);
+    int buttons = top + column - row;
+    scan_steps(u, dx, top + 54 + (buttons - top - 54 - steps_height) / 2, dw);
+    button(u, (SDL_Rect){dx, buttons, new_code, row},
            "New code", PH_WORKSPACE_NEW_CODE, 0, false,
            u->live.code[0] != 0);
+    manual_pairing_link(u, dx + new_code + 8, buttons, dw - new_code - 8, row);
     connection_status(u, status, spacious);
     int end = sharing_hint(u, x, y + pair.h + 24, width);
     int footer = SDL_max(end + 14, u->rect.y + u->rect.h - 41 - u->scroll);
     if (spacious)
         line(u, u->rect.x, footer - 4, u->rect.w);
-    action_button(u, (SDL_Rect){x, footer, 158, 34}, "Certificate fingerprint", UI_FINGERPRINT,
-                  0, false, true, false, -1);
     home_settings_links(u, x + width, footer, 34, saved);
     u->scroll_limit = SDL_max(0, end + 56 + u->scroll - u->rect.y - u->rect.h);
 }
@@ -2121,8 +2221,12 @@ static void home(ph_workspace *u)
         } else
             y = text(u, "Connect your iPhone", x, y, width, wide ? 37 : width < 350 ? 24 : 30,
                      true, u->ink) + 10;
-        const char *instructions = "Open Porthole on your iPhone to scan the QR code or enter the "
-                                   "pairing details. Keep both devices on the same local network.";
+        /* Roomy cards list the scan steps beside the QR code; small ones say it up here. */
+        bool steps = wide || (width >= 350 && b.w >= 620);
+        const char *instructions =
+            steps ? "Keep your iPhone and this PC on the same local network."
+                  : "On your iPhone, open Porthole and tap Scan QR code. Keep both devices on the "
+                    "same local network.";
         y = text(u, instructions, x, y, width, spacious ? 15 : 14, false, u->muted)
             + (spacious ? 34 : 26);
         if (wide) {
@@ -2130,55 +2234,44 @@ static void home(ph_workspace *u)
             return;
         }
         if (width < 350) {
-            card(u, (SDL_Rect){x, y, width, 194});
-            int q = 100, dx = x + q + 20;
+            int q = qr_size(u, 132), dx = x + q + 18, dw = width - q - 28;
+            card(u, (SDL_Rect){x, y, width, q + 16});
             if (u->live.code[0])
-                qr(u, (SDL_Rect){x + 6, y + 8, q, q});
-            text(u, "COMPUTER NAME", dx, y + 18, width - q - 32, 10, true, u->muted);
-            fitted_label(u, pc_name(u), dx, y + 36, width - q - 32, 15,
-                         true, u->ink);
-            button(u, (SDL_Rect){dx, y + 66, 90, 28}, "New code", PH_WORKSPACE_NEW_CODE, 0, false,
-                   u->live.code[0] != 0);
-            text(u, "Address", x + 14, y + 117, 75, 11, false, u->muted);
-            fitted_label(u, u->live.address[0] ? u->live.address : "Starting…", x + 85, y + 115,
-                         width - 132, 12, true, u->ink);
-            copy_button(u, (SDL_Rect){x + width - 40, y + 109, 30, 28}, "Copy address", PH_WORKSPACE_COPY_ADDRESS,
-                        u->live.address[0] != 0);
-            text(u, "Code", x + 14, y + 156, 75, 11, false, u->muted);
-            text(u, u->live.code, x + 85, y + 152, width - 132, 15, true, u->ink);
-            copy_button(u, (SDL_Rect){x + width - 40, y + 146, 30, 28}, "Copy connection code", PH_WORKSPACE_COPY_CODE,
-                        u->live.code[0] != 0);
-            y += 204;
-            button(u, (SDL_Rect){x, y, width, 27}, "Certificate fingerprint", UI_FINGERPRINT, 0,
-                   false, true);
+                qr(u, (SDL_Rect){x + 8, y + 8, q, q});
+            int top = y + 8 + (q - 78) / 2; /* name and button centred beside the code */
+            text(u, "COMPUTER NAME", dx, top, dw, 10, true, u->muted);
+            fitted_label(u, pc_name(u), dx, top + 16, dw, 15, true, u->ink);
+            button(u, (SDL_Rect){dx, top + 50, 90, 28}, "New code", PH_WORKSPACE_NEW_CODE, 0,
+                   false, u->live.code[0] != 0);
+            y += q + 26;
+            manual_pairing_link(u, x - 6, y, width, 27); /* text lines up with the card */
             y += 38;
             int hint_y = pairing_actions(u, x, y, width, saved > 0);
             int end = sharing_hint(u, x, hint_y, width);
             u->scroll_limit = SDL_max(0, end + 16 + u->scroll - b.y - b.h);
             return;
         }
-        SDL_Rect pair = {x, y, width, 250};
+        int q = qr_size(u, steps ? 184 : 132), dx = x + q + 40, dw = width - q - 64;
+        int name_height = ph_text_height(pc_name(u), dw, PH_TEXT(22, PH_FONT_MEDIUM));
+        int steps_height = steps ? scan_steps_height(dw) : 0;
+        int column = steps ? 18 + name_height + 18 + steps_height + 18 + 32
+                           : 18 + name_height + 14 + 32;
+        int top = y + 26, height = SDL_max(q, column);
+        SDL_Rect pair = {x, y, width, height + 52};
         card(u, pair);
-        int q = b.w < 620 ? 116 : 168, dx = x + q + 40;
         if (u->live.code[0])
-            qr(u, (SDL_Rect){x + 18, y + 26, q, q});
-        text(u, "COMPUTER NAME", dx, y + 24, width - q - 64, 11, true, u->muted);
-        text(u, pc_name(u), dx, y + 44, width - q - 64, 22, true,
-             u->ink);
-        text(u, "Address", dx, y + 84, width - q - 64, 11, false, u->muted);
-        text(u, u->live.address[0] ? u->live.address : "Starting…", dx, y + 104, width - q - 94, 14,
-             true, u->ink);
-        copy_button(u, (SDL_Rect){x + width - 48, y + 97, 30, 28}, "Copy address", PH_WORKSPACE_COPY_ADDRESS,
-                    u->live.address[0] != 0);
-        text(u, "Connection code", dx, y + 142, width - q - 64, 11, false, u->muted);
-        text(u, u->live.code, dx, y + 162, width - q - 94, 17, true, u->ink);
-        copy_button(u, (SDL_Rect){x + width - 48, y + 155, 30, 28}, "Copy connection code", PH_WORKSPACE_COPY_CODE,
-                    u->live.code[0] != 0);
-        button(u, (SDL_Rect){dx, y + 202, 100, 32}, "New code", PH_WORKSPACE_NEW_CODE, 0, false,
-               u->live.code[0] != 0);
-        y += 260;
-        button(u, (SDL_Rect){x, y, 170, 28}, "Certificate fingerprint", UI_FINGERPRINT, 0, false,
-               true);
+            qr(u, (SDL_Rect){x + 18, top + (height - q) / 2, q, q});
+        if (!steps)
+            top += (height - column) / 2; /* name and button centred beside the code */
+        text(u, "COMPUTER NAME", dx, top, dw, 11, true, u->muted);
+        int below = text(u, pc_name(u), dx, top + 18, dw, 22, true, u->ink);
+        int buttons = steps ? top + height - 32 : below + 14;
+        if (steps)
+            scan_steps(u, dx, below + (buttons - below - steps_height) / 2, dw);
+        button(u, (SDL_Rect){dx, buttons, 100, 32}, "New code", PH_WORKSPACE_NEW_CODE, 0,
+               false, u->live.code[0] != 0);
+        y += pair.h + 10;
+        manual_pairing_link(u, x - 6, y, width, 28);
         y += 42;
         int hint_y = pairing_actions(u, x, y, width, saved > 0);
         int end = sharing_hint(u, x, hint_y, width);
@@ -3114,7 +3207,8 @@ static void confirmation(ph_workspace *u)
     rect(u, b, (SDL_Color){0, 0, 0, 110});
     SDL_SetRenderDrawBlendMode(u->renderer, SDL_BLENDMODE_NONE);
     int width = b.w > 500 ? 440 : b.w - 24;
-    SDL_Rect box = {b.x + (b.w - width) / 2, b.y + (b.h - 210) / 2, width, 210};
+    int height = u->confirm == 11 ? manual_pairing_height(width) : 210;
+    SDL_Rect box = {b.x + (b.w - width) / 2, b.y + SDL_max(12, (b.h - height) / 2), width, height};
     card(u, box);
     u->hits_n = 0;
     u->tooltips_n = 0;
@@ -3132,16 +3226,7 @@ static void confirmation(ph_workspace *u)
         return;
     }
     if (u->confirm == 11) {
-        text(u, "Certificate fingerprint", box.x + 20, box.y + 20, box.w - 70, 19, true, u->ink);
-        text(u, "SHA-256", box.x + 20, box.y + 52, box.w - 40, 12, false, u->muted);
-        const char *pin = ph_tls_fingerprint();
-        char lines[80] = "";
-        if (strlen(pin) == 64)
-            snprintf(lines, sizeof lines, "%.16s\n%.16s\n%.16s\n%.16s", pin, pin + 16, pin + 32,
-                     pin + 48);
-        text(u, lines, box.x + 20, box.y + 74, box.w - 40, 12, true, u->ink);
-        copy_button(u, (SDL_Rect){box.x + box.w - 56, box.y + 92, 36, 32},
-                    "Copy certificate fingerprint", UI_COPY_CODE, true);
+        manual_pairing(u, box);
         return;
     }
     if (u->confirm >= 7) {
@@ -3285,6 +3370,12 @@ static void draw_page(ph_workspace *u)
         clipboard_page(u);
 }
 
+void ph_workspace_open_manual_pairing(ph_workspace *u)
+{
+    if (u)
+        u->manual_pairing_pending = true;
+}
+
 void ph_workspace_open_pairing(ph_workspace *u)
 {
     u->saved_iphones_open = false;
@@ -3320,6 +3411,14 @@ void ph_workspace_draw(ph_workspace *u, SDL_Renderer *renderer, SDL_Rect b, ph_w
     if (live->paired && !u->live.paired) {
         u->saved_iphones_open = false;
         u->pairing_device_page = 0;
+        if (u->confirm == 11)
+            u->confirm = 0; /* Connect manually has done its job. */
+    }
+    /* Applied here, after any view change, so switching to the pairing screen keeps it. */
+    if (u->manual_pairing_pending && view == PH_WORKSPACE_HOME) {
+        u->manual_pairing_pending = false;
+        if (!live->paired && live->code[0] && !u->confirm)
+            u->confirm = 11;
     }
     u->live = *live;
     u->view = view;
@@ -3450,7 +3549,7 @@ static void activate(ph_workspace *u, ui_hit h)
         SDL_SetClipboardText(ph_tls_fingerprint());
         return;
     }
-    if (a == UI_FINGERPRINT) {
+    if (a == UI_MANUAL_PAIRING) {
         u->confirm = 11;
         return;
     }
@@ -3945,6 +4044,8 @@ bool ph_workspace_accessible_control(const ph_workspace *u, int index, ph_worksp
         snprintf(out->value, sizeof out->value, "%s", u->live.address);
     else if (h->action == PH_WORKSPACE_COPY_CODE)
         snprintf(out->value, sizeof out->value, "%s", u->live.code);
+    else if (h->action == UI_COPY_CODE && u->confirm == 11)
+        snprintf(out->value, sizeof out->value, "%s", ph_tls_fingerprint());
     return true;
 }
 

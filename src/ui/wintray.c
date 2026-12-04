@@ -22,7 +22,7 @@ struct ph_wintray {
     HWND hwnd;
     NOTIFYICONDATAW icon;
     UINT taskbar_created;
-    bool feed, paused, sound_on, can_copy;
+    bool feed, paused, sound_on, can_pair;
     bool quit_requested;
     ph_wintray_command pending;
 };
@@ -44,8 +44,8 @@ static void show_menu(ph_wintray *t)
     AppendMenuW(menu, MF_STRING | (t->sound_on ? MF_CHECKED : 0), PH_WINTRAY_SOUND,
                 L"Play sound on PC");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | (t->can_copy ? 0 : MF_GRAYED), PH_WINTRAY_COPY,
-                L"Copy pairing details");
+    AppendMenuW(menu, MF_STRING | (t->can_pair ? 0 : MF_GRAYED), PH_WINTRAY_CONNECT_MANUALLY,
+                L"Connect manually");
     AppendMenuW(menu, MF_STRING, PH_WINTRAY_SETTINGS, L"Settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, PH_WINTRAY_QUIT, L"Quit Porthole");
@@ -165,7 +165,7 @@ void ph_wintray_destroy(ph_wintray *t)
     free(t);
 }
 
-void ph_wintray_set_state(ph_wintray *t, bool feed, bool paused, bool sound_on, bool can_copy,
+void ph_wintray_set_state(ph_wintray *t, bool feed, bool paused, bool sound_on, bool can_pair,
                           const char *tip)
 {
     wchar_t wide[128];
@@ -175,7 +175,7 @@ void ph_wintray_set_state(ph_wintray *t, bool feed, bool paused, bool sound_on, 
     t->feed = feed;
     t->paused = paused;
     t->sound_on = sound_on;
-    t->can_copy = can_copy;
+    t->can_pair = can_pair;
     if (!tip || !MultiByteToWideChar(CP_UTF8, 0, tip, -1, wide, (int)(sizeof wide / sizeof wide[0])))
         return;
     if (wcscmp(wide, t->icon.szTip) == 0)
@@ -228,14 +228,14 @@ void ph_wintray_destroy(ph_wintray *tray)
     (void)tray;
 }
 
-void ph_wintray_set_state(ph_wintray *tray, bool feed, bool paused, bool sound_on, bool can_copy,
+void ph_wintray_set_state(ph_wintray *tray, bool feed, bool paused, bool sound_on, bool can_pair,
                           const char *tip)
 {
     (void)tray;
     (void)feed;
     (void)paused;
     (void)sound_on;
-    (void)can_copy;
+    (void)can_pair;
     (void)tip;
 }
 

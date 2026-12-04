@@ -2610,12 +2610,13 @@ bool ph_window_connect_target(ph_window *w, ph_window_target target, int *x, int
     return true;
 }
 
-void ph_window_copy_pairing(ph_window *w)
+/* The address, code and certificate fingerprint for typing on the iPhone. */
+void ph_window_open_manual_pairing(ph_window *w)
 {
-    if (w && w->code_open && w->pull_hint[0] && SDL_SetClipboardText(w->pull_hint) == 0) {
-        w->copied_until = SDL_GetTicks64() + 1800;
-        ph_window_redraw(w);
-    }
+    if (!ph_window_has_pairing(w) || !w->workspace)
+        return;
+    ph_workspace_open_manual_pairing(w->workspace);
+    ph_window_open_pairing(w);
 }
 
 bool ph_window_has_pairing(const ph_window *w)

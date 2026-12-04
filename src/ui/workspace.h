@@ -121,6 +121,8 @@ ph_workspace *ph_workspace_create(void);
 void ph_workspace_destroy(ph_workspace *ui);
 void ph_workspace_set_history(ph_workspace *ui, ph_history *history);
 void ph_workspace_open_pairing(ph_workspace *ui);
+/* Shows the Connect manually dialog the next time the pairing screen is drawn. */
+void ph_workspace_open_manual_pairing(ph_workspace *ui);
 void ph_workspace_draw(ph_workspace *ui, SDL_Renderer *renderer, SDL_Rect rect,
                        ph_workspace_view view, const ph_workspace_live *live);
 bool ph_workspace_hover(ph_workspace *ui, int x, int y, Uint64 now);
