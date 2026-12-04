@@ -5,6 +5,7 @@
 #include "files/paired_phones.h"
 #include "temp_path.h"
 
+#include <SDL.h> /* Windows: main is SDL_main */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,8 +43,10 @@ static bool has_history(const char *id)
     return ph_path_exists(path);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
     char dir[1024];
     CHECK(ph_test_temp_dir(dir, sizeof dir));
 #ifdef _WIN32
