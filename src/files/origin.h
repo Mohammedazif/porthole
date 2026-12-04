@@ -170,6 +170,9 @@ void ph_origin_phone_name(ph_origin *origin, char *out, size_t len);
 /* IPv4 address of the phone that last gave the right code, kept after it disconnects. */
 bool ph_origin_remember_verified_phone_name(ph_origin *origin, const char *name);
 bool ph_origin_peer(ph_origin *origin, char *address, size_t len);
+/* The connected iPhone's Wi-Fi IPv4 address, as it reports it (WIFI line); false
+ * before it does, or for iPhones that don't. */
+bool ph_origin_phone_wifi_address(ph_origin *origin, char *address, size_t len);
 /* The phone's name from its own network host name (core/mdns_name.h): fills
  * in a paired phone known only as "iPhone", as the Bluetooth name does. */
 bool ph_origin_remember_network_phone_name(ph_origin *origin, const char *name);

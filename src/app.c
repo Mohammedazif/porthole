@@ -3567,6 +3567,18 @@ static void *lookup_phone_name(void *arg)
     return NULL;
 }
 
+/* A private or link-local IPv4 address: one the phone's Wi-Fi network uses. */
+static bool local_ipv4(const char *address)
+{
+    unsigned a1, a2, a3, a4;
+    char extra;
+    if (sscanf(address, "%u.%u.%u.%u%c", &a1, &a2, &a3, &a4, &extra) != 4 || a1 > 255 || a2 > 255 ||
+        a3 > 255 || a4 > 255)
+        return false;
+    return a1 == 10 || (a1 == 172 && a2 >= 16 && a2 <= 31) || (a1 == 192 && a2 == 168) ||
+           (a1 == 169 && a2 == 254);
+}
+
 /* Over Bluetooth LE an iPhone calls itself "iPhone", and iOS gives the app
  * its name only with an Apple-granted entitlement, so a phone paired without
  * Classic Bluetooth stayed "iPhone". Its Wi-Fi host name carries the name. */
@@ -3579,13 +3591,20 @@ static void learn_phone_name(app *a)
     }
     if (a->name_lookup_done)
         return;
-    a->name_lookup_done = true;
     ph_origin_phone_name(a->origin, name, sizeof name);
-    if ((name[0] && strcmp(name, "iPhone")) || !ph_origin_peer(a->origin, address, sizeof address))
+    if ((name[0] && strcmp(name, "iPhone")) || !ph_origin_peer(a->origin, address, sizeof address)) {
+        a->name_lookup_done = true;
         return;
+    }
     char *colon = strchr(address, ':');
     if (colon && strchr(colon + 1, ':') == NULL)
         *colon = 0; /* "ip:port" */
+    /* The iPhone answers for its name only on its Wi-Fi network. Connected some
+     * other way (Tailscale), ask at the Wi-Fi address it reports right after
+     * connecting; without one, there is no one to ask yet. */
+    if (!ph_origin_phone_wifi_address(a->origin, address, sizeof address) && !local_ipv4(address))
+        return;
+    a->name_lookup_done = true;
     char *arg = malloc(64 + sizeof(app *));
     pthread_t thread;
     if (!arg)

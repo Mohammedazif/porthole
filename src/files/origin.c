@@ -119,6 +119,7 @@ struct ph_origin {
     bool code_open; /* false after the pairing key has been committed */
     char phone_name[64];
     char session_device[33]; /* the connected iPhone's device tag (PHONE line) */
+    char session_wifi[16];    /* the connected iPhone's Wi-Fi IPv4 address (WIFI line) */
     bool clip_ready;
     bool ask_clip;     /* send CLIP? once the phone has enabled clipboard sync */
     bool clip_wait;    /* Ctrl+C is waiting for that answer */
@@ -825,6 +826,18 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
             o->chunked = true;
         pthread_mutex_unlock(&o->lock);
         *consumed = true;
+        return true;
+    }
+    if (!strncmp(line, "WIFI ", 5)) {
+        /* Over Tailscale the connection's address isn't on the local network,
+         * where the iPhone answers for its name; its Wi-Fi address is. */
+        struct in_addr address;
+        *consumed = true;
+        pthread_mutex_lock(&o->lock);
+        if (strlen(line + 5) < sizeof o->session_wifi && inet_pton(AF_INET, line + 5, &address) == 1 &&
+            o->have_client && o->client_generation == o->pairing_generation)
+            snprintf(o->session_wifi, sizeof o->session_wifi, "%s", line + 5);
+        pthread_mutex_unlock(&o->lock);
         return true;
     }
     if (!strncmp(line, "PHONE ", 6)) {
@@ -1710,6 +1723,7 @@ static bool take_session(ph_origin *o, int fd, const char *peer, const char *cre
         snprintf(o->peer, sizeof o->peer, "%s", peer);
         memcpy(o->channel_ticket, ticket, 65);
         o->session_device[0] = 0;
+        o->session_wifi[0] = 0;
         o->have_client = true;
         o->channels_paused = false;
         o->client_generation = o->pairing_generation;
@@ -3021,6 +3035,17 @@ bool ph_origin_peer(ph_origin *o, char *address, size_t len)
     pthread_mutex_lock(&o->lock);
     ok = o->known[0] != '\0';
     snprintf(address, len, "%s", ok ? o->known : "");
+    pthread_mutex_unlock(&o->lock);
+    return ok;
+}
+
+bool ph_origin_phone_wifi_address(ph_origin *o, char *address, size_t len)
+{
+    if (!o || !address || !len)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool ok = o->have_client && o->session_wifi[0];
+    snprintf(address, len, "%s", ok ? o->session_wifi : "");
     pthread_mutex_unlock(&o->lock);
     return ok;
 }

@@ -1034,6 +1034,13 @@ static ph_origin *test_pair_again(ph_origin *origin, const char *key, const char
     int fd = reconnect_phone(key);
     send_device_tag(fd, "not-a-tag");
     send_device_tag(fd, tag);
+    /* Its Wi-Fi address, where it answers for its name even over Tailscale. */
+    char wifi[16];
+    CHECK(!ph_origin_phone_wifi_address(origin, wifi, sizeof wifi));
+    say(fd, "WIFI 999.1.1.1\nWIFI 192.168.1.44\nRESUME?\n");
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "RESUME 2"));
+    CHECK(ph_origin_phone_wifi_address(origin, wifi, sizeof wifi) && !strcmp(wifi, "192.168.1.44"));
     close_peer(fd);
     history_path(first_id, old_history, sizeof old_history);
     write_file(old_history, 16);
