@@ -497,6 +497,7 @@ static void paint(ph_transfer_card *c, Uint64 now)
         ph_icon_draw(r, PH_ICON_CHECK, badge, (SDL_Color){255, 255, 255, 255});
     }
     char heading[180], sub[200], shown[200];
+    int text_x = file.x + file.w + 13, text_width = CARD_W - text_x - PAD;
     if (!c->received) {
         snprintf(heading, sizeof heading, "Receiving from %.150s", c->phone[0] ? c->phone : "iPhone");
         if (c->batch && c->current[0] && c->total > 1)
@@ -514,14 +515,19 @@ static void paint(ph_transfer_card *c, Uint64 now)
             snprintf(heading, sizeof heading, "%d files received", c->total);
         else
             snprintf(heading, sizeof heading, "%s", c->name);
-        if (c->action_failed)
+        if (c->action_failed) {
             snprintf(sub, sizeof sub, "Unable to open the saved location");
-        else if (c->place[0])
-            snprintf(sub, sizeof sub, "Saved in %s", c->place);
-        else
+        } else if (c->place[0]) {
+            /* A long name gives way, so where the file went stays readable. */
+            char tail[80], from[160];
+            snprintf(tail, sizeof tail, " · Saved in %.60s", c->place);
+            int room = text_width - ph_text_width("From ", secondary_font) - ph_text_width(tail, secondary_font);
+            fit_name(from, sizeof from, c->phone[0] ? c->phone : "iPhone", SDL_max(room, 48), secondary_font);
+            snprintf(sub, sizeof sub, "From %.110s%s", from, tail);
+        } else {
             snprintf(sub, sizeof sub, "Received from %.150s", c->phone[0] ? c->phone : "iPhone");
+        }
     }
-    int text_x = file.x + file.w + 13, text_width = CARD_W - text_x - PAD;
     fit_name(shown, sizeof shown, heading, text_width, title_font);
     ph_text_draw(r, shown, text_x, 56, text_width, title_font, ink);
     fit_name(shown, sizeof shown, sub, text_width, secondary_font);

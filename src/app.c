@@ -1694,6 +1694,17 @@ static void record_transfer(app *a, const char *path, bool incoming, ph_transfer
     if (a->history && !ph_history_add_file(a->history, &file))
         PH_LOGW("Unable to save transfer history");
 }
+/* The card names the iPhone a file came from; another saved iPhone may have
+ * set its own name since. */
+static void card_names_selected_phone(app *a)
+{
+    if (!a->card)
+        return;
+    char phone[129];
+    ph_origin_phone_name(a->origin, phone, sizeof phone);
+    ph_transfer_card_set_phone(a->card, phone);
+}
+
 /* A Windows notification for files that arrived; false where there is no tray icon,
  * and the card shows instead. where is "Downloads" or "the Desktop". sender names
  * the iPhone; NULL means the selected one. */
@@ -1787,6 +1798,7 @@ static void end_pull(app *a)
         if (landed)
             tray_notice(a, offer, 1, place, NULL);
         if (a->card) {
+            card_names_selected_phone(a);
             ph_transfer_card_place(a->card, landed ? place : NULL);
             ph_transfer_card_show(a->card, offer, 1, 1, true, SDL_GetTicks64());
         }
@@ -3352,11 +3364,7 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
             if (done < 0 || (text && !strncmp(text, "Transfer interrupted", 20)))
                 ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
         }
-        if (a->card) {
-            char phone[129];
-            ph_origin_phone_name(a->origin, phone, sizeof phone);
-            ph_transfer_card_set_phone(a->card, phone);
-        }
+        card_names_selected_phone(a);
         if (total > 0 && a->card && done < total && ph_workspace_notifications(ph_window_workspace(a->win)))
             ph_transfer_card_receiving(a->card, NULL, 0, 0, done, total, SDL_GetTicks64());
         ph_window_set_detail(a->win, text);
@@ -3429,6 +3437,7 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
             if (notified && a->card)
                 ph_transfer_card_dismiss(a->card, SDL_GetTicks64());
             else if (a->card && ph_workspace_notifications(ph_window_workspace(a->win))) {
+                card_names_selected_phone(a);
                 ph_transfer_card_place(a->card, label[0] ? label : NULL);
                 ph_transfer_card_saved(a->card, path, SDL_max(a->inbox_total, saved), true, SDL_GetTicks64());
             }

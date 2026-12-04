@@ -1256,6 +1256,7 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     SDL_Window *receipt_window = SDL_GetWindowFromID(ph_transfer_card_id(receipt));
     CHECK(receipt_window && (SDL_GetWindowFlags(receipt_window) & SDL_WINDOW_ALLOW_HIGHDPI));
     Uint64 now = SDL_GetTicks64();
+    ph_transfer_card_set_phone(receipt, "Work iPhone");
     ph_transfer_card_place(receipt, "Downloads");
     ph_transfer_card_show(receipt, received.path, 1, 1, true, now);
     ph_transfer_card_tick(receipt, now + 500);
@@ -1263,6 +1264,9 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     ph_transfer_card_set_theme(receipt, true);
     ph_transfer_card_tick(receipt, now + 501);
     screenshot_renderer(SDL_GetRenderer(receipt_window), dir, "receipt-dark");
+    ph_transfer_card_set_phone(receipt, "Conference Room iPhone 17 Pro Max");
+    ph_transfer_card_tick(receipt, now + 502);
+    screenshot_renderer(SDL_GetRenderer(receipt_window), dir, "receipt-long-name");
     ph_transfer_card_destroy(receipt);
 
     SDL_SetWindowSize(native, 1280, 800);
