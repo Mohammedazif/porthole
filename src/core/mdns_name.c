@@ -177,8 +177,17 @@ bool ph_mdns_lookup_device_name(const char *ipv4, char *out, size_t cap, int tim
     inet_pton(AF_INET, "224.0.0.251", &group.sin_addr);
     struct in_addr phone;
     bool ok = false;
-    if (inet_pton(AF_INET, ipv4, &phone) == 1 &&
-        sendto(s, (const char *)query, (int)query_len, 0, (struct sockaddr *)&group, sizeof group) > 0) {
+    struct sockaddr_in direct = group;
+    bool sent = false;
+    if (inet_pton(AF_INET, ipv4, &phone) == 1) {
+        sent = sendto(s, (const char *)query, (int)query_len, 0, (struct sockaddr *)&group, sizeof group) > 0;
+        /* The same question straight to the phone's port 5353: a PC with a VPN
+         * may send the multicast copy out of the VPN adapter, where the phone
+         * never sees it. Either answer arrives on this socket. */
+        direct.sin_addr = phone;
+        sent |= sendto(s, (const char *)query, (int)query_len, 0, (struct sockaddr *)&direct, sizeof direct) > 0;
+    }
+    if (sent) {
         for (int waited = 0; waited < timeout_ms && !ok; waited += 100) {
             struct pollfd ready = {.fd = s, .events = POLLIN};
             if (ph_poll(&ready, 1, 100) <= 0)

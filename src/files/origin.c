@@ -300,7 +300,7 @@ static int all_ipv4(char addresses[][16], int max)
 }
 #endif
 
-/* 0 the pairing address, 1 Tailscale (100.64.0.0/10), 2 anything else. */
+/* 0 the pairing address, 1 a VPN address (shared space 100.64.0.0/10), 2 anything else. */
 static int address_rank(const char *ip, const char *lan)
 {
     unsigned a = 0, b = 0;
@@ -310,7 +310,7 @@ static int address_rank(const char *ip, const char *lan)
 }
 
 /* The addresses an iPhone may reach this PC at, best first: the one the QR code
- * carries, then Tailscale, then the rest. Space-separated. */
+ * carries, then VPN addresses, then the rest. Space-separated. */
 static void reachable_addresses(char *out, size_t len)
 {
     char found[16][16], lan[64];
@@ -528,6 +528,8 @@ static bool save_phone_key(ph_origin *o, const char *key)
     int earlier = ph_paired_phones_find_device(&next, o->session_device);
     if (earlier < 0 && next.count == PH_PAIRED_PHONE_LIMIT)
         return false;
+    /* Or an iPhone this PC forgot: it gets its name and file history back. */
+    int forgotten = ph_paired_phones_find_forgotten(&next, o->session_device);
     ph_paired_phone phone = {0};
     if (!ph_paired_phone_identity(key, phone.id) || ph_paired_phones_find(&next, phone.id) >= 0 ||
         ph_paired_phones_is_revoked(&next, phone.id))
@@ -547,15 +549,24 @@ static bool save_phone_key(ph_origin *o, const char *key)
         next.items[earlier] = phone;
         next.selected = earlier;
     } else {
+        if (forgotten >= 0) {
+            const ph_forgotten_phone *old = &next.forgotten[forgotten];
+            memcpy(earlier_id, old->id, sizeof earlier_id);
+            memcpy(phone.alias, old->alias, sizeof phone.alias);
+            if (!phone.remote[0] || !strcmp(phone.remote, "iPhone"))
+                memcpy(phone.remote, old->remote, sizeof phone.remote);
+        }
         next.items[next.count] = phone;
         next.selected = next.count++;
     }
+    ph_paired_phones_drop_forgotten(&next, ph_paired_phones_find_forgotten(&next, phone.device));
     memcpy(next.last_connected, phone.id, sizeof next.last_connected);
     if (!ph_paired_phones_save(&next))
         return false;
     o->phones = next;
     if (earlier_id[0]) {
-        PH_LOGI("photo pull: a saved iPhone paired again; it replaces its earlier pairing");
+        PH_LOGI(earlier >= 0 ? "photo pull: a saved iPhone paired again; it replaces its earlier pairing"
+                             : "photo pull: an iPhone this PC forgot paired again; its name and history are back");
         move_phone_history(earlier_id, phone.id);
     }
     use_selected_phone(o);
@@ -918,7 +929,7 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     }
     if (!strcmp(line, "ADDRESSES?")) {
         /* The iPhone saves these with this PC, so one QR scan on Wi-Fi also
-         * finds it over Tailscale later. It still checks the certificate. */
+         * finds it over a VPN later. It still checks the certificate. */
         char addresses[PH_ADDRESS_MAX * 16 + 1], reply[sizeof addresses + 16];
         *consumed = true;
         reachable_addresses(addresses, sizeof addresses);
@@ -926,7 +937,7 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         return n > 0 && (size_t)n < sizeof reply && send_all(fd, reply, (size_t)n);
     }
     if (!strncmp(line, "WIFI ", 5)) {
-        /* Over Tailscale the connection's address isn't on the local network,
+        /* Over a VPN the connection's address isn't on the local network,
          * where the iPhone answers for its name; its Wi-Fi address is. */
         struct in_addr address;
         *consumed = true;
@@ -2716,6 +2727,7 @@ static void remove_phone(ph_paired_phones *phones, int i)
 {
     if (!strcmp(phones->last_connected, phones->items[i].id))
         phones->last_connected[0] = 0;
+    ph_paired_phones_remember_forgotten(phones, &phones->items[i]);
     ph_paired_phones_revoke(phones, phones->items[i].id);
     memmove(phones->items + i, phones->items + i + 1,
             (size_t)(phones->count - i - 1) * sizeof phones->items[0]);

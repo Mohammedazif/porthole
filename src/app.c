@@ -262,6 +262,8 @@ typedef struct app {
     char verified_peer[64];
     bool verified_peer_loaded;
     bool name_lookup_done; /* main thread: asked the network for this connection */
+    int name_lookup_tries;  /* main thread: questions this connection, for retries */
+    Uint64 name_lookup_at;  /* main thread: when the last one was asked */
     unsigned reports_sent;  /* reports handed to the Bluetooth helper since reports_since */
     uint64_t reports_since;
     int audible_mode; /* the last choice that plays here, for unmuting */
@@ -3587,24 +3589,32 @@ static void learn_phone_name(app *a)
     char name[128], address[64];
     if (!ph_origin_companion_connected(a->origin)) {
         a->name_lookup_done = false;
+        a->name_lookup_tries = 0;
         return;
     }
-    if (a->name_lookup_done)
+    /* An unanswered question (the iPhone busy, a packet lost) is asked again a
+     * little later, a few times per connection. */
+    Uint64 now = SDL_GetTicks64();
+    if (a->name_lookup_done && (a->name_lookup_tries >= 3 || now - a->name_lookup_at < 20000))
         return;
+    a->name_lookup_done = false;
     ph_origin_phone_name(a->origin, name, sizeof name);
     if ((name[0] && strcmp(name, "iPhone")) || !ph_origin_peer(a->origin, address, sizeof address)) {
         a->name_lookup_done = true;
+        a->name_lookup_tries = 3;
         return;
     }
     char *colon = strchr(address, ':');
     if (colon && strchr(colon + 1, ':') == NULL)
         *colon = 0; /* "ip:port" */
     /* The iPhone answers for its name only on its Wi-Fi network. Connected some
-     * other way (Tailscale), ask at the Wi-Fi address it reports right after
+     * other way (a VPN), ask at the Wi-Fi address it reports right after
      * connecting; without one, there is no one to ask yet. */
     if (!ph_origin_phone_wifi_address(a->origin, address, sizeof address) && !local_ipv4(address))
         return;
     a->name_lookup_done = true;
+    a->name_lookup_tries++;
+    a->name_lookup_at = now;
     char *arg = malloc(64 + sizeof(app *));
     pthread_t thread;
     if (!arg)

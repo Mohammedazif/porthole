@@ -45,6 +45,39 @@ int ph_paired_phones_find_device(const ph_paired_phones *phones, const char *dev
     return -1;
 }
 
+int ph_paired_phones_find_forgotten(const ph_paired_phones *phones, const char *device)
+{
+    if (!ph_paired_phone_device_valid(device))
+        return -1;
+    for (int i = 0; i < phones->forgotten_count; i++)
+        if (!strcmp(phones->forgotten[i].device, device))
+            return i;
+    return -1;
+}
+
+void ph_paired_phones_drop_forgotten(ph_paired_phones *phones, int index)
+{
+    if (index < 0 || index >= phones->forgotten_count)
+        return;
+    memmove(phones->forgotten + index, phones->forgotten + index + 1,
+            (size_t)(phones->forgotten_count - index - 1) * sizeof phones->forgotten[0]);
+    phones->forgotten_count--;
+}
+
+void ph_paired_phones_remember_forgotten(ph_paired_phones *phones, const ph_paired_phone *phone)
+{
+    if (!phone || !ph_paired_phone_device_valid(phone->device))
+        return;
+    ph_paired_phones_drop_forgotten(phones, ph_paired_phones_find_forgotten(phones, phone->device));
+    if (phones->forgotten_count == PH_FORGOTTEN_PHONE_LIMIT)
+        ph_paired_phones_drop_forgotten(phones, 0); /* the oldest */
+    ph_forgotten_phone *kept = &phones->forgotten[phones->forgotten_count++];
+    memcpy(kept->id, phone->id, sizeof kept->id);
+    memcpy(kept->device, phone->device, sizeof kept->device);
+    memcpy(kept->remote, phone->remote, sizeof kept->remote);
+    memcpy(kept->alias, phone->alias, sizeof kept->alias);
+}
+
 const ph_paired_phone *ph_paired_phones_selected(const ph_paired_phones *phones)
 {
     return phones->selected >= 0 && phones->selected < phones->count
@@ -88,6 +121,15 @@ bool ph_paired_phones_save(const ph_paired_phones *phones)
         const ph_paired_phone *phone = &phones->items[i];
         int used = snprintf(data + n, sizeof data - (size_t)n, "\n%s\t%s\t%s\t%s",
                             phone->key, phone->seed, phone->remote, phone->alias);
+        if (used < 0 || (size_t)used >= sizeof data - (size_t)n)
+            return false;
+        n += used;
+    }
+    /* Earlier versions skip these lines: their second field is no pairing seed. */
+    for (int i = 0; i < phones->forgotten_count; i++) {
+        const ph_forgotten_phone *f = &phones->forgotten[i];
+        int used = snprintf(data + n, sizeof data - (size_t)n, "\nFORGOTTEN\t%s\t%s\t%s\t%s", f->id, f->device,
+                            f->remote, f->alias);
         if (used < 0 || (size_t)used >= sizeof data - (size_t)n)
             return false;
         n += used;
@@ -145,6 +187,27 @@ void ph_paired_phones_load(ph_paired_phones *phones)
             if (!strncmp(line, "REVOKED ", 8)) {
                 if (strlen(line + 8) == 64 && strspn(line + 8, "0123456789abcdef") == 64)
                     ph_paired_phones_revoke(phones, line + 8);
+                continue;
+            }
+            if (!strncmp(line, "FORGOTTEN\t", 10)) {
+                char *part[4] = {line + 10};
+                for (int f = 1; f < 4 && part[f - 1]; f++) {
+                    char *tab = strchr(part[f - 1], '\t');
+                    part[f] = tab ? tab + 1 : NULL;
+                    if (tab)
+                        *tab = 0;
+                }
+                if (part[3] && phones->forgotten_count < PH_FORGOTTEN_PHONE_LIMIT && strlen(part[0]) == 64 &&
+                    strspn(part[0], "0123456789abcdef") == 64 && ph_paired_phone_device_valid(part[1]) &&
+                    strlen(part[2]) < sizeof phones->forgotten[0].remote &&
+                    strlen(part[3]) < sizeof phones->forgotten[0].alias &&
+                    ph_paired_phones_find_forgotten(phones, part[1]) < 0) {
+                    ph_forgotten_phone *f = &phones->forgotten[phones->forgotten_count++];
+                    memcpy(f->id, part[0], sizeof f->id);
+                    memcpy(f->device, part[1], sizeof f->device);
+                    snprintf(f->remote, sizeof f->remote, "%s", part[2]);
+                    snprintf(f->alias, sizeof f->alias, "%s", part[3]);
+                }
                 continue;
             }
             if (!strncmp(line, "DEVICE ", 7)) {

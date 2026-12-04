@@ -1034,14 +1034,14 @@ static ph_origin *test_pair_again(ph_origin *origin, const char *key, const char
     int fd = reconnect_phone(key);
     send_device_tag(fd, "not-a-tag");
     send_device_tag(fd, tag);
-    /* Its Wi-Fi address, where it answers for its name even over Tailscale. */
+    /* Its Wi-Fi address, where it answers for its name even over a VPN. */
     char wifi[16];
     CHECK(!ph_origin_phone_wifi_address(origin, wifi, sizeof wifi));
     say(fd, "WIFI 999.1.1.1\nWIFI 192.168.1.44\nRESUME?\n");
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "RESUME 2"));
     CHECK(ph_origin_phone_wifi_address(origin, wifi, sizeof wifi) && !strcmp(wifi, "192.168.1.44"));
-    /* This PC's addresses, so one QR scan also finds it over Tailscale later. */
+    /* This PC's addresses, so one QR scan also finds it over a VPN later. */
     say(fd, "ADDRESSES?\n");
     line(fd, response, sizeof response);
     CHECK(!strncmp(response, "ADDRESSES", 9) && (!response[9] || response[9] == ' '));
@@ -1088,7 +1088,30 @@ static ph_origin *test_pair_again(ph_origin *origin, const char *key, const char
     CHECK(saved_phone_count(origin) == 1 && ph_origin_selected_id(origin, response) && !strcmp(response, fourth_id));
     CHECK(ph_origin_saved_phone_name(origin, fourth_id, name, sizeof name) && !strcmp(name, "Saved test phone"));
     expect_rejected_credential(third_key, "REVOKED");
-    *current = fourth_key;
+
+    /* Forgotten on this PC, then paired again: its name and file history come back,
+     * even after the PC restarts in between. */
+    const char *fifth_key = "1b2c3d4e5f60718293a4b5c6d7e8f901";
+    char fifth_id[65];
+    history_path(fourth_id, old_history, sizeof old_history);
+    write_file(old_history, 16);
+    CHECK(ph_origin_renew(origin, hint, sizeof hint) && saved_phone_count(origin) == 0);
+    ph_origin_stop(origin);
+    origin = ph_origin_start(hint, sizeof hint, NULL);
+    CHECK(origin && ph_origin_add_phone(origin, hint, sizeof hint));
+    CHECK(sscanf(hint, "%*s %15s", code) == 1 && strlen(code) == 8);
+    fd = reconnect_phone(code);
+    snprintf(response, sizeof response, "PHONE %s\nPAIR %s\n", tag, fifth_key);
+    say(fd, response);
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "PAIRED"));
+    close_peer(fd);
+    CHECK(saved_phone_count(origin) == 1 && ph_paired_phone_identity(fifth_key, fifth_id));
+    CHECK(ph_origin_saved_phone_name(origin, fifth_id, name, sizeof name) && !strcmp(name, "Saved test phone"));
+    history_path(fifth_id, new_history, sizeof new_history);
+    CHECK(!ph_path_exists(old_history) && ph_path_exists(new_history));
+    CHECK(ph_remove(new_history) == 0);
+    *current = fifth_key;
     return origin;
 }
 
