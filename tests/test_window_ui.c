@@ -152,12 +152,12 @@ static void test_short_settings_menu(ph_workspace *workspace, SDL_Renderer *rend
 
 static void test_scaled_workspace(ph_history *history, const char *dir)
 {
-    ph_workspace *workspace = ph_workspace_create();
-    CHECK(workspace);
-    ph_workspace_set_history(workspace, history);
     enum { WIDTH = 1120, HEIGHT = 650 };
     const int scales[] = {100, 125, 150, 200};
     for (size_t i = 0; i < SDL_arraysize(scales); i++) {
+        ph_workspace *workspace = ph_workspace_create();
+        CHECK(workspace);
+        ph_workspace_set_history(workspace, history);
         int percent = scales[i], x, y;
         SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(
             0, WIDTH * percent / 100, HEIGHT * percent / 100, 32, SDL_PIXELFORMAT_RGBA32);
@@ -222,13 +222,14 @@ static void test_scaled_workspace(ph_history *history, const char *dir)
         ph_workspace_draw(workspace, renderer, compact, PH_WORKSPACE_HOME, &live);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_HISTORY_OPEN, &x, &y) && y < compact.h);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &x, &y) && y < compact.h);
+        /* The workspace owns thumbnail textures allocated by this renderer. */
+        ph_workspace_destroy(workspace);
         ph_ui_release_drawing(renderer);
         ph_icon_release(renderer);
         ph_text_detach(renderer);
         SDL_DestroyRenderer(renderer);
         SDL_FreeSurface(surface);
     }
-    ph_workspace_destroy(workspace);
 }
 
 static bool reddish(const SDL_Surface *surface, SDL_Rect area)
