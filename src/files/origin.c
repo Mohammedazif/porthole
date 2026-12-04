@@ -40,6 +40,7 @@
 #endif
 
 #define PH_PUSH_QUEUE 16
+#define PH_ORIGIN_CONNECTIONS 8
 
 struct transfer_result {
     struct transfer_result *next;
@@ -136,6 +137,24 @@ struct ph_origin {
     bool check_capable, check_ask_pending, check_answer_ready;
     char check_ask[48], check_answer[96];
     unsigned connection_serial;
+    /* Every iPhone connection is answered on its own thread, so a second saved
+     * iPhone hears back at once. One of them at a time owns the session. */
+    int connection_fds[PH_ORIGIN_CONNECTIONS];
+    int connections;
+    bool serving;
+    /* The PC chose another iPhone: the session tells its iPhone SWITCHED, so it
+     * waits instead of reconnecting, and is closed if it can't by the deadline. */
+    bool switch_notice;
+    uint64_t switch_deadline;
+    unsigned selection_serial; /* bumped whenever another iPhone is selected */
+    /* A saved iPhone that isn't selected asked to become the active one while
+     * the selected one is sharing its screen or receiving a file. */
+    struct {
+        bool pending;
+        int answer; /* 1 switch, -1 not now */
+        unsigned serial;
+        char id[65], name[64];
+    } claim;
 };
 
 static bool make_token(char *out, size_t len)
@@ -1372,11 +1391,27 @@ static bool send_clip_ask(ph_origin *o, int fd)
 
 /* Waits for a pull request. Returns false when the phone left or a newer
  * connection is queued, so the caller drops this one. Called with o->lock held. */
+/* The flag stays set until the session ends, so the next iPhone waits for it. */
+static bool switched_away(ph_origin *o, int fd)
+{
+    if (!o->switch_notice)
+        return false;
+    pthread_mutex_unlock(&o->lock);
+    send_all(fd, "SWITCHED\n", 9);
+    PH_LOGI("photo pull: told the iPhone that the PC switched to another one");
+    pthread_mutex_lock(&o->lock);
+    return true;
+}
+
 static bool wait_for_ask(ph_origin *o, int fd)
 {
+    if (switched_away(o, fd))
+        return false;
     while (!o->ask && !o->stop) {
         struct timespec until;
 
+        if (switched_away(o, fd))
+            return false;
         pthread_mutex_unlock(&o->lock);
         if (!service_idle(o, fd)) {
             PH_LOGI("photo pull: iPhone disconnected");
@@ -1432,53 +1467,176 @@ static bool pull_reply(ph_origin *o, unsigned id, int fd, char *line, size_t cap
     return false;
 }
 
-static void serve_client(ph_origin *o, int fd)
+/* Waits about ms for a change, with o->lock held. */
+static void wait_briefly(ph_origin *o, long ms)
 {
-    char line[2048 + 2 * PH_PICTURE_THUMB * PH_PICTURE_THUMB];
-    ph_sock_keepalive(fd, 15, 5, 3);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += ms * 1000000L;
+    while (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&o->cond, &o->lock, &until);
+}
+
+/* The saved iPhone, other than the selected one, that owns this key; -1 if none. */
+static int other_saved_phone(const ph_origin *o, const char *credential)
+{
+    if (strlen(credential) != sizeof o->phones.items[0].key - 1)
+        return -1;
+    for (int i = 0; i < o->phones.count; i++)
+        if (i != o->phones.selected &&
+            !CRYPTO_memcmp(o->phones.items[i].key, credential, sizeof o->phones.items[i].key - 1))
+            return i;
+    return -1;
+}
+
+/* Switching iPhones now would stop screen sharing or a file on its way. */
+static bool phone_in_use(const ph_origin *o)
+{
+    return o->screen_live || (o->have_client && o->push_busy);
+}
+
+static void invalidate_session(ph_origin *o, bool switched);
+
+/* Selects a saved iPhone. The iPhone in session hears SWITCHED. */
+static bool select_phone(ph_origin *o, int index)
+{
+    ph_paired_phones next = o->phones;
+    next.selected = index;
+    if (!ph_paired_phones_save(&next))
+        return false;
+    invalidate_session(o, true);
+    o->phones = next;
+    use_selected_phone(o);
+    o->code_open = false;
+    o->selection_serial++;
+    return true;
+}
+
+/* iOS tells apps the name "iPhone"; the phone's network host name carries the
+ * one the person chose. Fills in only a phone known by no other name. */
+static void learn_saved_phone_name(ph_origin *o, const char *id, const char *name)
+{
+    int index = ph_paired_phones_find(&o->phones, id);
+    if (index < 0 || !*name || strlen(name) >= sizeof o->phones.items[0].remote ||
+        strpbrk(name, "\t\r\n"))
+        return;
+    const ph_paired_phone *phone = &o->phones.items[index];
+    if (phone->alias[0] || (phone->remote[0] && strcmp(phone->remote, "iPhone")))
+        return;
+    ph_paired_phones next = o->phones;
+    snprintf(next.items[index].remote, sizeof next.items[index].remote, "%s", name);
+    if (!ph_paired_phones_save(&next))
+        return;
+    o->phones = next;
+    if (index == o->phones.selected)
+        use_selected_phone(o);
+    PH_LOGI("photo pull: a saved iPhone's name, from its network host name: \"%s\"", name);
+}
+
+/* A saved iPhone that isn't selected keeps its pairing. When the person opens
+ * Porthole on it, it answers USE to become the active iPhone: at once when that
+ * stops nothing, and otherwise once the person at the PC agrees. True when it is
+ * now the selected iPhone. */
+static bool claim_session(ph_origin *o, int fd, const char *id, const char *peer)
+{
+    char answer[16];
+    if (!send_all(fd, "PAIR OTHER\n", 11) || !read_line_wait(fd, answer, sizeof answer, 10000) ||
+        strcmp(answer, "USE"))
+        return false;
+    const char *reply = "PAIR BUSY\n";
+    bool selected = false;
+    unsigned serial = 0;
+    uint64_t deadline = 0;
+    bool looked_up = false;
     pthread_mutex_lock(&o->lock);
-    o->client_fd = fd;
-    pthread_mutex_unlock(&o->lock);
-    if (!ph_tls_accept(fd) || !read_line(fd, line, sizeof line))
-        goto done;
-    unsigned char random[32];
-    if (RAND_bytes(random, sizeof random) != 1)
-        goto done;
-    char ticket[65];
-    hex_string(random, sizeof random, ticket);
-    pthread_mutex_lock(&o->lock);
-    const char *credential = *o->reconnect_key ? o->reconnect_key : o->token;
-    time_t now = time(NULL);
-    int slot = 0;
-    for (int i = 0; i < 16; i++) {
-        if (!strcmp(o->failures[i].address, o->peer)) {
-            slot = i;
+    while (!o->stop) {
+        int index = ph_paired_phones_find(&o->phones, id);
+        if (index < 0) {
+            reply = "PAIR REVOKED\n";
             break;
         }
-        if (o->failures[i].since < o->failures[slot].since)
-            slot = i;
+        if (index == o->phones.selected) {
+            selected = true;
+            break;
+        }
+        if (serial && o->claim.serial != serial)
+            break;
+        if ((serial && o->claim.answer > 0) || !phone_in_use(o)) {
+            selected = select_phone(o, index);
+            break;
+        }
+        if (serial && (o->claim.answer < 0 || ph_metrics_now_ms() >= deadline))
+            break;
+        if (!serial) {
+            if (o->claim.pending)
+                break; /* another iPhone is asking already */
+            const ph_paired_phone *phone = &o->phones.items[index];
+            if (!looked_up && !phone->alias[0] && (!phone->remote[0] || !strcmp(phone->remote, "iPhone"))) {
+                /* The person is asked by the iPhone's name, so learn it first. */
+                char found[64];
+                looked_up = true;
+                pthread_mutex_unlock(&o->lock);
+                bool named = ph_mdns_lookup_device_name(peer, found, sizeof found, 1500);
+                pthread_mutex_lock(&o->lock);
+                if (named)
+                    learn_saved_phone_name(o, id, found);
+                continue;
+            }
+            serial = ++o->claim.serial;
+            o->claim.pending = true;
+            o->claim.answer = 0;
+            snprintf(o->claim.id, sizeof o->claim.id, "%s", id);
+            snprintf(o->claim.name, sizeof o->claim.name, "%s",
+                     phone->alias[0] ? phone->alias : phone->remote[0] ? phone->remote : "iPhone");
+            deadline = ph_metrics_now_ms() + 60000;
+            PH_LOGI("photo pull: another saved iPhone asks to connect");
+            pthread_mutex_unlock(&o->lock);
+            bool told = send_all(fd, "WAIT\n", 5);
+            pthread_mutex_lock(&o->lock);
+            if (!told)
+                break;
+            continue;
+        }
+        pthread_mutex_unlock(&o->lock);
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        bool left = ph_tls_pending(fd) || ph_poll(&p, 1, 0) > 0;
+        pthread_mutex_lock(&o->lock);
+        if (left)
+            break; /* the iPhone stopped waiting */
+        wait_briefly(o, 250);
     }
-    if (strcmp(o->failures[slot].address, o->peer) || now - o->failures[slot].since >= 60) {
-        snprintf(o->failures[slot].address, sizeof o->failures[slot].address, "%s", o->peer);
-        o->failures[slot].since = now;
-        o->failures[slot].attempts = 0;
+    if (serial && o->claim.serial == serial)
+        o->claim.pending = false;
+    pthread_mutex_unlock(&o->lock);
+    if (!selected)
+        send_all(fd, reply, strlen(reply));
+    else
+        PH_LOGI("photo pull: switched to another saved iPhone");
+    return selected;
+}
+
+/* Waits for the session. A newer connection from the selected iPhone replaces
+ * its old one, which can stay half open after a network change. */
+static bool take_session(ph_origin *o, int fd, const char *peer, const char *credential,
+                         const char ticket[65])
+{
+    pthread_mutex_lock(&o->lock);
+    while (o->serving && !o->stop) {
+        if (!o->switch_notice && o->client_fd >= 0)
+            shutdown(o->client_fd, SHUT_RDWR);
+        wait_briefly(o, 250);
     }
-    bool has_key = *o->reconnect_key != 0;
-    bool code_open = o->code_open && now < o->code_expiry;
-    bool code_attempt = !strncmp(line, "HELLO ", 6) && strlen(line + 6) == 8;
-    bool locked = !has_key && code_open && code_attempt && o->failures[slot].attempts >= 5;
-    bool accepted = !locked && (has_key || code_open) &&
-                    !strncmp(line, "HELLO ", 6) && strlen(line + 6) == strlen(credential) &&
-                    !CRYPTO_memcmp(line + 6, credential, strlen(credential));
-    if (!accepted && !locked && !has_key && code_open && code_attempt)
-        o->failures[slot].attempts++;
-    if (accepted)
-        o->failures[slot].attempts = 0;
-    bool disconnected = accepted && o->disconnect_requested;
-    if (disconnected)
-        o->disconnect_requested = false;
-    if (accepted && !disconnected) {
-        memcpy(o->channel_ticket, ticket, sizeof ticket);
+    const char *key = o->reconnect_key[0] ? o->reconnect_key : o->code_open ? o->token : "";
+    bool current = !o->stop && *key && strlen(credential) == strlen(key) &&
+                   !CRYPTO_memcmp(credential, key, strlen(key));
+    if (current) {
+        o->serving = true;
+        o->client_fd = fd;
+        snprintf(o->peer, sizeof o->peer, "%s", peer);
+        memcpy(o->channel_ticket, ticket, 65);
         o->have_client = true;
         o->channels_paused = false;
         o->client_generation = o->pairing_generation;
@@ -1493,20 +1651,74 @@ static void serve_client(ph_origin *o, int fd)
         o->check_answer_ready = false;
         o->connection_serial++;
         o->control.connected = true;
-        snprintf(o->known, sizeof o->known, "%s", o->peer);
+        snprintf(o->known, sizeof o->known, "%s", peer);
     }
     pthread_mutex_unlock(&o->lock);
-    if (!accepted || disconnected) {
-        if (disconnected)
-            send_all(fd, "DISCONNECTED\n", 13);
-        else {
-            const char *reply = locked ? "PAIR LOCKED\n" : has_key && code_attempt ? "PAIR SAVED\n" :
-                                !code_attempt ? "PAIR REVOKED\n" :
-                                code_open ? "PAIR CODE\n" : "PAIR CLOSED\n";
-            send_all(fd, reply, strlen(reply));
+    return current;
+}
+
+static void serve_client(ph_origin *o, int fd, const char *peer)
+{
+    char line[2048 + 2 * PH_PICTURE_THUMB * PH_PICTURE_THUMB];
+    ph_sock_keepalive(fd, 15, 5, 3);
+    if (!ph_tls_accept(fd) || !read_line(fd, line, sizeof line))
+        return;
+    unsigned char random[32];
+    if (RAND_bytes(random, sizeof random) != 1)
+        return;
+    char ticket[65], other[65] = "";
+    hex_string(random, sizeof random, ticket);
+    pthread_mutex_lock(&o->lock);
+    const char *credential = *o->reconnect_key ? o->reconnect_key : o->token;
+    time_t now = time(NULL);
+    int slot = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!strcmp(o->failures[i].address, peer)) {
+            slot = i;
+            break;
         }
-        goto done;
+        if (o->failures[i].since < o->failures[slot].since)
+            slot = i;
     }
+    if (strcmp(o->failures[slot].address, peer) || now - o->failures[slot].since >= 60) {
+        snprintf(o->failures[slot].address, sizeof o->failures[slot].address, "%s", peer);
+        o->failures[slot].since = now;
+        o->failures[slot].attempts = 0;
+    }
+    bool has_key = *o->reconnect_key != 0;
+    bool code_open = o->code_open && now < o->code_expiry;
+    bool hello = !strncmp(line, "HELLO ", 6);
+    bool code_attempt = hello && strlen(line + 6) == 8;
+    bool locked = !has_key && code_open && code_attempt && o->failures[slot].attempts >= 5;
+    bool accepted = !locked && (has_key || code_open) && hello &&
+                    strlen(line + 6) == strlen(credential) &&
+                    !CRYPTO_memcmp(line + 6, credential, strlen(credential));
+    if (!accepted && !locked && !has_key && code_open && code_attempt)
+        o->failures[slot].attempts++;
+    if (accepted)
+        o->failures[slot].attempts = 0;
+    bool disconnected = accepted && o->disconnect_requested;
+    if (disconnected)
+        o->disconnect_requested = false;
+    int saved_phone = !accepted && hello && !code_attempt ? other_saved_phone(o, line + 6) : -1;
+    if (saved_phone >= 0)
+        memcpy(other, o->phones.items[saved_phone].id, sizeof other);
+    pthread_mutex_unlock(&o->lock);
+    if (other[0]) {
+        if (!claim_session(o, fd, other, peer))
+            return;
+    } else if (disconnected) {
+        send_all(fd, "DISCONNECTED\n", 13);
+        return;
+    } else if (!accepted) {
+        const char *reply = locked ? "PAIR LOCKED\n" : has_key && code_attempt ? "PAIR SAVED\n" :
+                            !code_attempt ? "PAIR REVOKED\n" :
+                            code_open ? "PAIR CODE\n" : "PAIR CLOSED\n";
+        send_all(fd, reply, strlen(reply));
+        return;
+    }
+    if (!take_session(o, fd, peer, line + 6, ticket))
+        return;
     char hostname[64], encoded[96], welcome[320];
     ph_host_name(hostname, sizeof hostname);
     PH_LOGI("photo pull: this PC introduces itself as \"%s\"", hostname);
@@ -1731,6 +1943,9 @@ done:
         o->ready = PH_ORIGIN_TRANSFER_FAILED;
         o->ready_id = o->ask_id;
     }
+    o->serving = false;
+    o->switch_notice = false;
+    pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -1869,7 +2084,7 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
         goto reject;
     o->push_queue[o->push_count++] = send;
     refresh_queued_push(o);
-    pthread_cond_signal(&o->cond);
+    pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
     PH_LOGI("send: queued %s", path);
     return NULL;
@@ -2090,6 +2305,62 @@ static void *send_main(void *arg)
     return NULL;
 }
 
+struct connection {
+    ph_origin *origin;
+    int fd, slot;
+    char peer[64];
+};
+
+static void *connection_main(void *arg)
+{
+    struct connection *c = arg;
+    ph_origin *o = c->origin;
+    serve_client(o, c->fd, c->peer);
+    ph_tls_end();
+    pthread_mutex_lock(&o->lock);
+    o->connection_fds[c->slot] = -1;
+    o->connections--;
+    pthread_cond_broadcast(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+    ph_sock_close(c->fd);
+    free(c);
+    return NULL;
+}
+
+/* Hands a connection to its own thread; false when too many are open. */
+static bool start_connection(ph_origin *o, int fd, const struct sockaddr_in *peer)
+{
+    struct connection *c = calloc(1, sizeof *c);
+    if (!c)
+        return false;
+    c->origin = o;
+    c->fd = fd;
+    c->slot = -1;
+    inet_ntop(AF_INET, &peer->sin_addr, c->peer, sizeof c->peer);
+    pthread_mutex_lock(&o->lock);
+    for (int i = 0; i < PH_ORIGIN_CONNECTIONS && c->slot < 0; i++)
+        if (o->connection_fds[i] < 0)
+            c->slot = i;
+    if (c->slot >= 0) {
+        o->connection_fds[c->slot] = fd;
+        o->connections++;
+    }
+    pthread_mutex_unlock(&o->lock);
+    pthread_t thread;
+    if (c->slot >= 0 && pthread_create(&thread, NULL, connection_main, c) == 0) {
+        pthread_detach(thread);
+        return true;
+    }
+    if (c->slot >= 0) {
+        pthread_mutex_lock(&o->lock);
+        o->connection_fds[c->slot] = -1;
+        o->connections--;
+        pthread_mutex_unlock(&o->lock);
+    }
+    free(c);
+    return false;
+}
+
 static void *origin_main(void *arg)
 {
     ph_origin *o = arg;
@@ -2103,6 +2374,13 @@ static void *origin_main(void *arg)
         p[0].events = POLLIN;
         p[0].revents = 0;
         pr = ph_poll(p, 1, 200);
+        /* An iPhone that could not hear SWITCHED in time is closed instead. */
+        pthread_mutex_lock(&o->lock);
+        if (o->switch_notice && o->client_fd >= 0 && ph_metrics_now_ms() >= o->switch_deadline) {
+            o->switch_notice = false;
+            shutdown(o->client_fd, SHUT_RDWR);
+        }
+        pthread_mutex_unlock(&o->lock);
         if (pr <= 0)
             continue;
         if (!(p[0].revents & POLLIN))
@@ -2110,12 +2388,8 @@ static void *origin_main(void *arg)
         fd = ph_sock_accept(o->listen_fd, &peer);
         if (fd < 0)
             continue;
-        pthread_mutex_lock(&o->lock);
-        inet_ntop(AF_INET, &peer.sin_addr, o->peer, sizeof o->peer);
-        pthread_mutex_unlock(&o->lock);
-        serve_client(o, fd);
-        ph_tls_end();
-        ph_sock_close(fd);
+        if (!start_connection(o, fd, &peer))
+            ph_sock_close(fd);
     }
     return NULL;
 }
@@ -2140,6 +2414,9 @@ ph_origin *ph_origin_start(char *hint, size_t hint_len, ph_origin_start_status *
     if (!o)
         return NULL;
     o->push_fd = -1;
+    o->client_fd = -1;
+    for (int i = 0; i < PH_ORIGIN_CONNECTIONS; i++)
+        o->connection_fds[i] = -1;
     o->pairing_generation = 1;
     o->phone_audio = -1;
     o->apns_enabled = ph_apns_load(&o->apns);
@@ -2209,8 +2486,12 @@ bool ph_origin_refresh_address(ph_origin *o, char *hint, size_t hint_len)
 
 /* Revoke active channels before switching profile. The lock prevents new work
  * from being queued against the previous phone while the socket is closing. */
-static void invalidate_session(ph_origin *o)
+/* switched: the iPhone in session hears SWITCHED, so it waits instead of
+ * reconnecting; otherwise its connection closes now. */
+static void invalidate_session(ph_origin *o, bool switched)
 {
+    if (o->claim.pending)
+        o->claim.answer = -1; /* the person chose here; another iPhone's request ends */
     o->disconnect_requested = false;
     o->channels_paused = false;
     o->screen_live = false;
@@ -2238,8 +2519,13 @@ static void invalidate_session(ph_origin *o)
     free(o->out_data);
     o->out_data = NULL;
     o->out_pending = false;
-    if (o->client_fd >= 0)
+    if (o->client_fd >= 0 && switched) {
+        o->switch_notice = true;
+        o->switch_deadline = ph_metrics_now_ms() + 1500;
+    } else if (o->client_fd >= 0) {
         shutdown(o->client_fd, SHUT_RDWR);
+    }
+    pthread_cond_broadcast(&o->cond);
 }
 
 static void remove_phone(ph_paired_phones *phones, int i)
@@ -2279,8 +2565,10 @@ static bool open_pairing_code(ph_origin *o, bool replace, char *hint, size_t hin
         return false;
     }
     o->phones = next;
-    invalidate_session(o);
+    /* A phone kept for Add iPhone waits; one New code replaced is forgotten. */
+    invalidate_session(o, !replace);
     use_selected_phone(o);
+    o->selection_serial++;
     snprintf(o->token, sizeof o->token, "%s", token);
     memset(o->failures, 0, sizeof o->failures);
     o->code_open = true;
@@ -2315,11 +2603,7 @@ static ph_origin_phone_choice choose_phone(ph_origin *o, const char *id, bool fo
         result = PH_ORIGIN_PHONE_SELECTED;
     } else if (for_send && (!idle || o->push_busy || o->screen_live || o->results)) {
         result = PH_ORIGIN_PHONE_BUSY;
-    } else if (ph_paired_phones_save(&next)) {
-        invalidate_session(o);
-        o->phones = next;
-        use_selected_phone(o);
-        o->code_open = false;
+    } else if (select_phone(o, next.selected)) {
         result = PH_ORIGIN_PHONE_CHANGED;
     } else {
         result = PH_ORIGIN_PHONE_UNAVAILABLE;
@@ -2375,6 +2659,42 @@ bool ph_origin_remove_saved_phone(ph_origin *o, const char *id)
     }
     pthread_mutex_unlock(&o->lock);
     return ok;
+}
+
+bool ph_origin_switch_request(ph_origin *o, unsigned *serial, char *name, size_t len)
+{
+    if (!o)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool pending = o->claim.pending && !o->claim.answer;
+    if (pending && serial)
+        *serial = o->claim.serial;
+    if (pending && name && len)
+        snprintf(name, len, "%s", o->claim.name);
+    pthread_mutex_unlock(&o->lock);
+    return pending;
+}
+
+void ph_origin_answer_switch(ph_origin *o, unsigned serial, bool accept)
+{
+    if (!o)
+        return;
+    pthread_mutex_lock(&o->lock);
+    if (o->claim.pending && o->claim.serial == serial && !o->claim.answer) {
+        o->claim.answer = accept ? 1 : -1;
+        pthread_cond_broadcast(&o->cond);
+    }
+    pthread_mutex_unlock(&o->lock);
+}
+
+unsigned ph_origin_selection_serial(ph_origin *o)
+{
+    if (!o)
+        return 0;
+    pthread_mutex_lock(&o->lock);
+    unsigned serial = o->selection_serial;
+    pthread_mutex_unlock(&o->lock);
+    return serial;
 }
 
 void ph_origin_sessions(ph_origin *o, ph_session_state *state)
@@ -2512,12 +2832,19 @@ void ph_origin_stop(ph_origin *o)
     pthread_mutex_lock(&o->lock);
     o->stop = true;
     client = o->client_fd;
-    pthread_cond_signal(&o->cond);
+    pthread_cond_broadcast(&o->cond);
     if (client >= 0)
         shutdown(client, SHUT_RDWR);
     pthread_mutex_unlock(&o->lock);
     shutdown(o->listen_fd, SHUT_RDWR);
     pthread_join(o->thread, NULL);
+    pthread_mutex_lock(&o->lock);
+    for (int i = 0; i < PH_ORIGIN_CONNECTIONS; i++)
+        if (o->connection_fds[i] >= 0)
+            shutdown(o->connection_fds[i], SHUT_RDWR);
+    while (o->connections > 0)
+        pthread_cond_wait(&o->cond, &o->lock);
+    pthread_mutex_unlock(&o->lock);
     if (o->send_thread_started)
         pthread_join(o->send_thread, NULL);
     ph_sock_close(o->listen_fd);
@@ -2653,7 +2980,7 @@ bool ph_origin_ask(ph_origin *o, uint64_t hash, double aspect, const uint8_t *th
         o->ready_id = 0;
         o->path[0] = 0;
         o->ask = true;
-        pthread_cond_signal(&o->cond);
+        pthread_cond_broadcast(&o->cond);
         ok = true;
     }
     pthread_mutex_unlock(&o->lock);
@@ -2718,7 +3045,7 @@ bool ph_origin_put_clip(ph_origin *o, char kind, const void *data, size_t len)
     o->out_len = len;
     o->out_kind = kind;
     o->out_pending = true;
-    pthread_cond_signal(&o->cond);
+    pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
     return true;
 }
@@ -2773,7 +3100,7 @@ void ph_origin_ask_clip(ph_origin *o)
     o->ask_clip = true;
     o->clip_wait = true;
     o->ask_clip_ms = now_ms();
-    pthread_cond_signal(&o->cond);
+    pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
 }
 

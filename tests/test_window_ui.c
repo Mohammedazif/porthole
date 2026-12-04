@@ -311,6 +311,48 @@ static void test_manual_pairing(const char *dir)
     }
 }
 
+/* The switch prompt fits from a phone-sized window to a wide one. */
+static void test_switch_prompt(const char *dir)
+{
+    const SDL_Rect areas[] = {{0, 0, 1120, 650}, {0, 0, 460, 700}, {0, 0, 300, 540}};
+    for (size_t i = 0; i < SDL_arraysize(areas); i++) {
+        SDL_Rect area = areas[i];
+        SDL_Surface *surface =
+            SDL_CreateRGBSurfaceWithFormat(0, area.w, area.h, 32, SDL_PIXELFORMAT_RGBA32);
+        CHECK(surface);
+        SDL_Renderer *renderer = SDL_CreateSoftwareRenderer(surface);
+        CHECK(renderer && ph_text_attach(renderer));
+        ph_workspace *workspace = ph_workspace_create();
+        CHECK(workspace);
+        ph_workspace_live live = {.pc = "Porthole Windows", .paired = true, .connected = true,
+                                  .mirroring = true};
+        ph_workspace_control control;
+        ph_workspace_set_switch_prompt(workspace, "Work iPhone", "Home iPhone");
+        ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_SWITCH_PHONE, &live);
+        const char *const buttons[] = {"Switch", "Not now"};
+        const ph_workspace_action actions[] = {PH_WORKSPACE_SWITCH_ACCEPT, PH_WORKSPACE_SWITCH_DECLINE};
+        for (size_t b = 0; b < SDL_arraysize(buttons); b++) {
+            CHECK(named_control(workspace, buttons[b], &control));
+            CHECK(control.bounds.x >= 0 && control.bounds.y >= 0 &&
+                  control.bounds.x + control.bounds.w <= area.w &&
+                  control.bounds.y + control.bounds.h <= area.h);
+            click_control(workspace, &control);
+            CHECK(ph_workspace_take_action(workspace, NULL) == actions[b]);
+            ph_workspace_draw(workspace, renderer, area, PH_WORKSPACE_SWITCH_PHONE, &live);
+        }
+        SDL_RenderPresent(renderer);
+        char label[40];
+        snprintf(label, sizeof label, "switch-iphone-%d", area.w);
+        screenshot_renderer(renderer, dir, label);
+        ph_workspace_destroy(workspace);
+        ph_ui_release_drawing(renderer);
+        ph_icon_release(renderer);
+        ph_text_detach(renderer);
+        SDL_DestroyRenderer(renderer);
+        SDL_FreeSurface(surface);
+    }
+}
+
 static bool reddish(const SDL_Surface *surface, SDL_Rect area)
 {
     for (int y = area.y; y < area.y + area.h; y++)
@@ -2291,6 +2333,24 @@ int main(int argc, char **argv)
     workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
     CHECK(!ph_window_send_target_open(w));
     CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_CANCEL_DEVICE_SEND);
+    /* Another saved iPhone asks to take over from the one sharing its screen. */
+    CHECK(ph_window_open_switch_prompt(w, "Work iPhone", "Home iPhone"));
+    CHECK(ph_window_switch_prompt_open(w));
+    screenshot(w, dir, "08-switch-iphone");
+    click_workspace(w, PH_WORKSPACE_SWITCH_ACCEPT);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_SWITCH_ACCEPT);
+    CHECK(!ph_window_switch_prompt_open(w));
+    CHECK(ph_window_open_switch_prompt(w, "Work iPhone", "Home iPhone"));
+    click_workspace(w, PH_WORKSPACE_SWITCH_DECLINE);
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_SWITCH_DECLINE);
+    CHECK(ph_window_open_switch_prompt(w, "Work iPhone", "Home iPhone"));
+    workspace_key(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    CHECK(!ph_window_switch_prompt_open(w));
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_SWITCH_DECLINE);
+    CHECK(ph_window_open_switch_prompt(w, "Work iPhone", "Home iPhone"));
+    ph_window_close_switch_prompt(w);
+    CHECK(!ph_window_switch_prompt_open(w));
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_NONE);
     ph_window_set_pull_hint(w, "");
     ph_window_set_share_available(w, false);
     screenshot(w, dir, "08-sharing-unavailable");
@@ -2298,6 +2358,7 @@ int main(int argc, char **argv)
     CHECK(!ph_workspace_target(workspace, PH_WORKSPACE_NEW_CODE, &tx, &ty));
     test_scaled_workspace(history, dir);
     test_manual_pairing(dir);
+    test_switch_prompt(dir);
     test_history_pictures(dir);
     ph_thumbs_stop();
     ph_history_close(history);

@@ -166,6 +166,14 @@ typedef struct app {
     bool companion_connected;
     char request_id[129];
     Uint64 session_poll;
+    unsigned selection_serial; /* the iPhone selection the window shows */
+    unsigned switch_serial;    /* the other iPhone's request the switch prompt answers */
+    bool switch_asking;
+#ifdef _WIN32
+    char switch_send_id[65]; /* switch_files wait for this iPhone until the person answers */
+    wchar_t *switch_files;
+    size_t switch_file_chars;
+#endif
     ph_decoder *dec;
     ph_receiver *rx;
     ph_audio *audio;
@@ -1687,8 +1695,9 @@ static void record_transfer(app *a, const char *path, bool incoming, ph_transfer
         PH_LOGW("Unable to save transfer history");
 }
 /* A Windows notification for files that arrived; false where there is no tray icon,
- * and the card shows instead. where is "Downloads" or "the Desktop". */
-static bool tray_notice(app *a, const char *path, int count, const char *where)
+ * and the card shows instead. where is "Downloads" or "the Desktop". sender names
+ * the iPhone; NULL means the selected one. */
+static bool tray_notice(app *a, const char *path, int count, const char *where, const char *sender)
 {
     char title[200], text[256], shown[96];
     const char *name = path ? ph_path_base(path) : "";
@@ -1701,8 +1710,11 @@ static bool tray_notice(app *a, const char *path, int count, const char *where)
     for (; name[i] && i + 1 < sizeof shown; i++)
         shown[i] = name[i];
     shown[i] = '\0';
-    char phone[64];
-    ph_origin_phone_name(a->origin, phone, sizeof phone);
+    char phone[80];
+    if (sender)
+        snprintf(phone, sizeof phone, "%s", sender);
+    else
+        ph_origin_phone_name(a->origin, phone, sizeof phone);
     if (!phone[0])
         snprintf(phone, sizeof phone, "iPhone");
     if (count > 1) {
@@ -1773,7 +1785,7 @@ static void end_pull(app *a)
         if (!strchr(offer, '\n'))
             record_transfer(a, offer, true, PH_TRANSFER_COMPLETE);
         if (landed)
-            tray_notice(a, offer, 1, place);
+            tray_notice(a, offer, 1, place, NULL);
         if (a->card) {
             ph_transfer_card_place(a->card, landed ? place : NULL);
             ph_transfer_card_show(a->card, offer, 1, 1, true, SDL_GetTicks64());
@@ -3190,6 +3202,13 @@ static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, c
     ph_history_add_file(history, &entry);
 }
 
+/* The selected iPhone's batch keeps the card while it arrives. */
+static bool card_free_for_other_phone(app *a)
+{
+    return a->card && ph_workspace_notifications(ph_window_workspace(a->win)) &&
+           !(a->inbox_total > 0 && a->inbox_saved < a->inbox_total && ph_inbox_receiving(a->inbox));
+}
+
 /* A saved iPhone that isn't selected sent a file with its own upload grant: it
  * goes in that phone's File history, and the person hears where it came from. */
 static void inbox_from_other_phone(app *a, const inbox_other *other, bool saved)
@@ -3206,12 +3225,29 @@ static void inbox_from_other_phone(app *a, const inbox_other *other, bool saved)
         ph_history_close(history);
         if (other->item.message[0])
             ph_window_set_detail(a->win, other->item.message);
+        if (card_free_for_other_phone(a)) {
+            ph_transfer_card_set_phone(a->card, name);
+            if (other->item.state == PH_INBOX_RECEIVING)
+                ph_transfer_card_receiving(a->card, other->item.name, other->item.bytes, other->item.total, 0,
+                                           1, SDL_GetTicks64());
+            else if (other->item.state != PH_INBOX_STORED)
+                ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
+        }
         return;
     }
     char label[128] = "", note[200];
     ph_place_save_label(label, sizeof label);
     ph_window_note_received(a->win, 1);
-    tray_notice(a, other->path, 1, label);
+    bool notified = tray_notice(a, other->path, 1, label, name);
+    if (card_free_for_other_phone(a)) {
+        ph_transfer_card_set_phone(a->card, name);
+        if (notified) {
+            ph_transfer_card_dismiss(a->card, SDL_GetTicks64());
+        } else {
+            ph_transfer_card_place(a->card, label[0] ? label : NULL);
+            ph_transfer_card_saved(a->card, other->path, 1, true, SDL_GetTicks64());
+        }
+    }
     snprintf(note, sizeof note, "Received %.100s from %.60s", ph_path_base(other->path), name);
     ph_window_note_transfer(a->win, note);
     ph_window_set_detail(a->win, note);
@@ -3389,7 +3425,7 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
              * the card counting up as each item is saved. */
             int saved = ++a->inbox_saved;
             bool last = a->inbox_total <= 0 || saved >= a->inbox_total;
-            bool notified = last && tray_notice(a, path, saved, label);
+            bool notified = last && tray_notice(a, path, saved, label, NULL);
             if (notified && a->card)
                 ph_transfer_card_dismiss(a->card, SDL_GetTicks64());
             else if (a->card && ph_workspace_notifications(ph_window_workspace(a->win))) {
@@ -4482,6 +4518,31 @@ static ph_explorer_send_result pick_explorer_destination(app *a, const wchar_t *
     return PH_EXPLORER_SEND_ACCEPTED;
 }
 
+/* Only screen sharing stands in the way: hold the files and ask whether to
+ * switch to their iPhone. */
+static bool ask_before_sending(app *a, const char *id, const wchar_t *files, size_t chars)
+{
+    if (a->switch_asking || a->switch_send_id[0] || strlen(id) >= sizeof a->switch_send_id)
+        return false;
+    char phone[80] = "", active[64] = "";
+    wchar_t *copy = malloc(chars * sizeof *copy);
+    if (!copy || !ph_origin_saved_phone_name(a->origin, id, phone, sizeof phone)) {
+        free(copy);
+        return false;
+    }
+    ph_origin_phone_name(a->origin, active, sizeof active);
+    if (!ph_window_open_switch_prompt(a->win, phone, active)) {
+        free(copy);
+        return false;
+    }
+    memcpy(copy, files, chars * sizeof *copy);
+    a->switch_files = copy;
+    a->switch_file_chars = chars;
+    snprintf(a->switch_send_id, sizeof a->switch_send_id, "%s", id);
+    show_main_window(a);
+    return true;
+}
+
 static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *recipient,
                                                   const wchar_t *files, size_t count)
 {
@@ -4493,9 +4554,12 @@ static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *rec
         return PH_EXPLORER_SEND_REJECTED;
     sync_pairing_history(a);
     track_push(a);
-    bool idle = !atomic_load(&a->screen_on) && !atomic_load(&a->airplay_on) &&
-                !a->pull.armed && !a->pull.pulling && !ph_inbox_receiving(a->inbox);
-    ph_origin_phone_choice choice = ph_origin_choose_phone_for_send(a->origin, id, idle);
+    bool sharing = atomic_load(&a->screen_on);
+    bool working = atomic_load(&a->airplay_on) || a->pull.armed || a->pull.pulling ||
+                   ph_inbox_receiving(a->inbox) || ph_origin_push_busy(a->origin, NULL, 0);
+    ph_origin_phone_choice choice = ph_origin_choose_phone_for_send(a->origin, id, !sharing && !working);
+    if (choice == PH_ORIGIN_PHONE_BUSY && sharing && !working && ask_before_sending(a, id, files, count))
+        return PH_EXPLORER_SEND_ACCEPTED;
     if (choice == PH_ORIGIN_PHONE_BUSY)
         return PH_EXPLORER_SEND_BUSY;
     if (choice == PH_ORIGIN_PHONE_UNAVAILABLE)
@@ -4771,6 +4835,95 @@ static void do_window_action(app *a, ph_window_action action, bool *running)
     }
 }
 
+#ifdef _WIN32
+static void note_send_result(app *a, ph_explorer_send_result result)
+{
+    if (a->switch_send_id[0])
+        return; /* the switch prompt asks first */
+    if (result == PH_EXPLORER_SEND_BUSY)
+        ph_window_set_detail(a->win, "Finish the active transfer or screen sharing before sending to another iPhone.");
+    else if (result == PH_EXPLORER_SEND_UNKNOWN_PHONE)
+        ph_window_set_detail(a->win, "This iPhone is no longer available.");
+    else if (result == PH_EXPLORER_SEND_PARTIAL)
+        ph_window_set_detail(a->win, "Some files couldn’t be queued. Check File history.");
+    else if (result == PH_EXPLORER_SEND_ACCEPTED)
+        ph_window_set_detail(a->win, "Files queued.");
+}
+#endif
+
+/* Another saved iPhone is now the active one, chosen here or by its request. */
+static void phone_selection_changed(app *a)
+{
+    char name[129];
+    release_everything(a);
+    ph_screen_disconnect(a->screen); /* the previous iPhone's shared screen */
+    sync_pairing_history(a);
+    ph_window_set_code_open(a->win, ph_origin_code_open(a->origin));
+    ph_origin_phone_name(a->origin, name, sizeof name);
+    ph_window_set_phone_name(a->win, name);
+}
+
+/* The switch prompt's answer, for another iPhone's request or for files sent to it. */
+static void answer_switch(app *a, bool accept)
+{
+#ifdef _WIN32
+    if (a->switch_send_id[0]) {
+        char id[sizeof a->switch_send_id];
+        wchar_t recipient[sizeof a->switch_send_id], *files = a->switch_files;
+        size_t chars = a->switch_file_chars;
+        memcpy(id, a->switch_send_id, sizeof id);
+        a->switch_send_id[0] = 0;
+        a->switch_files = NULL;
+        a->switch_file_chars = 0;
+        if (accept && ph_origin_choose_phone(a->origin, id) &&
+            MultiByteToWideChar(CP_UTF8, 0, id, -1, recipient, ARRAYSIZE(recipient)))
+            note_send_result(a, send_from_explorer(a, recipient, files, chars));
+        free(files);
+        return;
+    }
+#endif
+    if (a->switch_asking) {
+        ph_origin_answer_switch(a->origin, a->switch_serial, accept);
+        a->switch_asking = false;
+    }
+}
+
+/* Another saved iPhone took over, or asks to while this one shares its screen. */
+static void follow_phone_switch(app *a)
+{
+    if (!a->origin)
+        return;
+    unsigned selection = ph_origin_selection_serial(a->origin);
+    if (selection != a->selection_serial) {
+        a->selection_serial = selection;
+        phone_selection_changed(a);
+    }
+    bool sending = false;
+#ifdef _WIN32
+    sending = a->switch_send_id[0] != 0;
+#endif
+    if ((a->switch_asking || sending) && !ph_window_switch_prompt_open(a->win)) {
+        answer_switch(a, false); /* closed without an answer */
+        sending = false;
+    }
+    unsigned serial = 0;
+    char phone[64] = "";
+    bool asking = ph_origin_switch_request(a->origin, &serial, phone, sizeof phone);
+    if (a->switch_asking && (!asking || serial != a->switch_serial)) {
+        /* The iPhone stopped waiting, or the PC switched anyway. */
+        a->switch_asking = false;
+        ph_window_close_switch_prompt(a->win);
+    } else if (asking && !a->switch_asking && !sending && serial != a->switch_serial) {
+        char active[64];
+        ph_origin_phone_name(a->origin, active, sizeof active);
+        if (ph_window_open_switch_prompt(a->win, phone, active)) {
+            a->switch_serial = serial;
+            a->switch_asking = true;
+            show_main_window(a);
+        }
+    }
+}
+
 static void retry_pairing(app *a)
 {
     char hint[96];
@@ -4819,21 +4972,17 @@ static void apply_window_action(app *a, bool *running)
     ph_workspace *ui = ph_window_workspace(a->win);
     const char *device = ph_workspace_device(ui), *value = ph_workspace_value(ui);
     const char *phone_id = strncmp(device, "phone:", 6) == 0 ? device + 6 : NULL;
+    if (action == PH_WORKSPACE_SWITCH_ACCEPT || action == PH_WORKSPACE_SWITCH_DECLINE) {
+        answer_switch(a, action == PH_WORKSPACE_SWITCH_ACCEPT);
+        return;
+    }
 #ifdef _WIN32
     if (action == PH_WORKSPACE_SEND_TO_DEVICE || action == PH_WORKSPACE_CANCEL_DEVICE_SEND) {
         if (action == PH_WORKSPACE_SEND_TO_DEVICE && a->explorer_files && phone_id) {
             wchar_t recipient[65];
             if (MultiByteToWideChar(CP_UTF8, 0, phone_id, -1, recipient, ARRAYSIZE(recipient))) {
-                ph_explorer_send_result result = send_from_explorer(a, recipient, a->explorer_files,
-                                                                       a->explorer_file_chars);
-                if (result == PH_EXPLORER_SEND_BUSY)
-                    ph_window_set_detail(a->win, "Finish the active transfer or screen sharing before sending to another iPhone.");
-                else if (result == PH_EXPLORER_SEND_UNKNOWN_PHONE)
-                    ph_window_set_detail(a->win, "This iPhone is no longer available.");
-                else if (result == PH_EXPLORER_SEND_PARTIAL)
-                    ph_window_set_detail(a->win, "Some files couldn’t be queued. Check File history.");
-                else if (result == PH_EXPLORER_SEND_ACCEPTED)
-                    ph_window_set_detail(a->win, "Files queued.");
+                note_send_result(a, send_from_explorer(a, recipient, a->explorer_files,
+                                                       a->explorer_file_chars));
             }
         }
         free(a->explorer_files);
@@ -5424,6 +5573,7 @@ int ph_app_run(const ph_app_options *opt)
         }
         sync_pairing_history(&a);
         apply_window_action(&a, &running);
+        follow_phone_switch(&a);
         follow_tray(&a, &running);
         if (!running || stop_requested)
             break;

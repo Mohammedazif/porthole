@@ -2704,6 +2704,34 @@ bool ph_window_send_target_open(const ph_window *w)
     return w && w->page == PH_WORKSPACE_SEND_TARGET;
 }
 
+bool ph_window_open_switch_prompt(ph_window *w, const char *phone, const char *active)
+{
+    if (!w || !w->workspace || w->setup.visible || w->snip_open || ph_window_send_target_open(w))
+        return false;
+    ph_workspace_set_switch_prompt(w->workspace, phone, active);
+    if (w->page != PH_WORKSPACE_SWITCH_PHONE)
+        open_view(w, PH_WORKSPACE_SWITCH_PHONE, mirror_chrome(w) || w->settings_visible,
+                  ph_workspace_current_section(w->workspace));
+    return true;
+}
+
+bool ph_window_switch_prompt_open(const ph_window *w)
+{
+    return w && w->page == PH_WORKSPACE_SWITCH_PHONE;
+}
+
+void ph_window_close_switch_prompt(ph_window *w)
+{
+    if (ph_window_switch_prompt_open(w))
+        close_view(w);
+}
+
+/* Pages that ask one question over the live picture. */
+static bool prompt_open(const ph_window *w)
+{
+    return ph_window_send_target_open(w) || ph_window_switch_prompt_open(w);
+}
+
 void ph_window_set_transfer_percent(ph_window *w, int percent)
 {
     if (!w || w->transfer_percent == percent)
@@ -2891,7 +2919,7 @@ bool ph_window_help_visible(const ph_window *w)
 
 bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint16 modifiers)
 {
-    if (!w || !w->settings_visible || !mirror_chrome(w) || w->snip_open || ph_window_send_target_open(w) ||
+    if (!w || !w->settings_visible || !mirror_chrome(w) || w->snip_open || prompt_open(w) ||
         ph_workspace_current_section(w->workspace) == PH_SETTINGS_HELP ||
         ph_workspace_owns_keyboard(w->workspace))
         return false;
@@ -4523,7 +4551,7 @@ static bool pointer_preview(const ph_window *w)
 {
     /* A side pane can retain keyboard focus after Settings closes. Its
      * hit area is separate from the live picture. */
-    return mirror_chrome(w) && w->page != PH_WORKSPACE_SEND_TARGET;
+    return mirror_chrome(w) && !prompt_open(w);
 }
 
 static bool picture_point(const ph_window *w, int x, int y, double *vx, double *vy,
@@ -4594,11 +4622,15 @@ static void dispatch_workspace_action(ph_window *w)
     case PH_WORKSPACE_CLOSE:
         if (ph_window_send_target_open(w))
             w->workspace_action = PH_WORKSPACE_CANCEL_DEVICE_SEND;
+        else if (ph_window_switch_prompt_open(w))
+            w->workspace_action = PH_WORKSPACE_SWITCH_DECLINE;
         close_view(w);
         break;
     case PH_WORKSPACE_SEND_TO_DEVICE:
+    case PH_WORKSPACE_SWITCH_ACCEPT:
+    case PH_WORKSPACE_SWITCH_DECLINE:
         close_view(w);
-        w->workspace_action = PH_WORKSPACE_SEND_TO_DEVICE;
+        w->workspace_action = action;
         break;
     case PH_WORKSPACE_STATS:
         ph_window_toggle_statistics(w);

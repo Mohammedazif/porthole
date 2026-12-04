@@ -112,18 +112,23 @@ static int dial(unsigned short port)
     return -1;
 }
 
-static void line(int fd, char *buf, size_t cap)
+/* Reads one line; a failure names the caller's line. */
+static void read_line_at(int fd, char *buf, size_t cap, int caller)
 {
     size_t n = 0;
     while (n + 1 < cap) {
         char c;
-        CHECK(read_peer(fd, &c, 1, 0) == 1);
+        if (read_peer(fd, &c, 1, 0) != 1) {
+            fprintf(stderr, "%s:%d: no line from the PC\n", __FILE__, caller);
+            exit(1);
+        }
         if (c == '\n')
             break;
         buf[n++] = c;
     }
     buf[n] = 0;
 }
+#define line(fd, buf, cap) read_line_at(fd, buf, cap, __LINE__)
 
 static void say(int fd, const char *text)
 {
@@ -165,12 +170,9 @@ static void take_push(int fd, const char *name, size_t size, bool update_control
     }
 }
 
-static int reconnect_phone(const char *token)
+static void welcome(int fd)
 {
-    int fd = dial(PH_PULL_PORT);
-    char hello[64], response[256];
-    snprintf(hello, sizeof hello, "HELLO %s\n", token);
-    say(fd, hello);
+    char response[256];
     line(fd, response, sizeof response);
     CHECK(sscanf(response, "OK %64[0-9a-f]", ticket) == 1 && strlen(ticket) == 64);
     line(fd, response, sizeof response);
@@ -184,7 +186,135 @@ static int reconnect_phone(const char *token)
     say(fd, "FILES 2\nRESUME?\n");
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "RESUME 2"));
+}
+
+static int reconnect_phone(const char *token)
+{
+    int fd = dial(PH_PULL_PORT);
+    char hello[64];
+    snprintf(hello, sizeof hello, "HELLO %s\n", token);
+    say(fd, hello);
+    welcome(fd);
     return fd;
+}
+
+/* A saved iPhone that isn't selected, opened by the person: it asks to become
+ * the active iPhone. */
+static int ask_to_switch(const char *key)
+{
+    int fd = dial(PH_PULL_PORT);
+    char hello[64], reply[32];
+    snprintf(hello, sizeof hello, "HELLO %s\n", key);
+    say(fd, hello);
+    line(fd, reply, sizeof reply);
+    CHECK(!strcmp(reply, "PAIR OTHER"));
+    say(fd, "USE\n");
+    return fd;
+}
+
+/* The person is asked by the iPhone's saved name. */
+static unsigned wait_for_switch_request_named(ph_origin *origin, const char *expected)
+{
+    unsigned serial = 0;
+    char name[64] = "";
+    for (int attempt = 0; attempt < 500 && !ph_origin_switch_request(origin, &serial, name, sizeof name);
+         attempt++)
+        nap(10);
+    CHECK(ph_origin_switch_request(origin, &serial, name, sizeof name) && !strcmp(name, expected));
+    return serial;
+}
+
+static unsigned wait_for_switch_request(ph_origin *origin)
+{
+    return wait_for_switch_request_named(origin, "Work iPhone");
+}
+
+static void expect_selected(ph_origin *origin, const char *id)
+{
+    char selected[65];
+    CHECK(ph_origin_selected_id(origin, selected) && !strcmp(selected, id));
+}
+
+static void expect_switched(int fd)
+{
+    char reply[32];
+    line(fd, reply, sizeof reply);
+    CHECK(!strcmp(reply, "SWITCHED"));
+    CHECK(read_peer(fd, reply, 1, 0) <= 0);
+    close_peer(fd);
+}
+
+static void expect_rejected_credential(const char *credential, const char *reason);
+
+/* Saved iPhones keep their pairing while another one is active. One the person
+ * opens takes over at once when nothing would stop; while a screen is shared,
+ * the PC asks first. */
+static void test_switch_request(ph_origin *origin, const char *first_key, const char *second_key,
+                                const char *first_id, const char *second_id)
+{
+    char reply[32];
+    unsigned selection = ph_origin_selection_serial(origin);
+    int first = reconnect_phone(first_key);
+    ph_origin_screen_live(origin, ph_origin_generation(origin, NULL), true);
+
+    /* Known only as "iPhone", it is looked up on the network first; loopback
+     * has no answer, so the prompt keeps that name. */
+    int second = ask_to_switch(second_key);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "WAIT"));
+    ph_origin_answer_switch(origin, wait_for_switch_request_named(origin, "iPhone"), false);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "PAIR BUSY"));
+    close_peer(second);
+    CHECK(ph_origin_rename_phone(origin, second_id, "Work iPhone"));
+
+    second = ask_to_switch(second_key);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "WAIT"));
+    ph_origin_answer_switch(origin, wait_for_switch_request(origin), false);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "PAIR BUSY"));
+    close_peer(second);
+    CHECK(!ph_origin_switch_request(origin, NULL, NULL, 0));
+    expect_selected(origin, first_id);
+    CHECK(ph_origin_selection_serial(origin) == selection);
+
+    /* An iPhone that stops waiting takes its request back. */
+    second = ask_to_switch(second_key);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "WAIT"));
+    wait_for_switch_request(origin);
+    close_peer(second);
+    for (int attempt = 0; attempt < 200 && ph_origin_switch_request(origin, NULL, NULL, 0); attempt++)
+        nap(10);
+    CHECK(!ph_origin_switch_request(origin, NULL, NULL, 0));
+    expect_selected(origin, first_id);
+
+    second = ask_to_switch(second_key);
+    line(second, reply, sizeof reply);
+    CHECK(!strcmp(reply, "WAIT"));
+    ph_origin_answer_switch(origin, wait_for_switch_request(origin), true);
+    expect_switched(first);
+    welcome(second);
+    expect_selected(origin, second_id);
+    CHECK(ph_origin_selection_serial(origin) != selection);
+
+    /* Nothing shared now: the first iPhone takes over without asking. */
+    first = ask_to_switch(first_key);
+    welcome(first);
+    expect_switched(second);
+    expect_selected(origin, first_id);
+    close_peer(first);
+
+    /* Reconnecting on its own, a saved iPhone leaves the active one alone. */
+    expect_rejected_credential(second_key, "OTHER");
+    expect_selected(origin, first_id);
+
+    /* As before: the second iPhone connected last, the first is selected. */
+    second = ask_to_switch(second_key);
+    welcome(second);
+    CHECK(ph_origin_choose_phone(origin, first_id));
+    expect_switched(second);
 }
 
 static void test_control_verification(ph_origin *origin, int fd)
@@ -894,9 +1024,9 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     CHECK(strcmp(first_id, next_id));
     CHECK(ph_origin_rename_phone(origin, first_id, "Saved test phone"));
     CHECK(ph_origin_choose_phone(origin, first_id));
-    CHECK(read_peer(fd, response, 1, 0) <= 0);
-    close_peer(fd);
-    reject_credential(second_key);
+    expect_switched(fd);
+    expect_rejected_credential(second_key, "OTHER");
+    test_switch_request(origin, key, second_key, first_id, next_id);
 
     /* Starting and abandoning a new pairing preserves the last phone that connected. */
     CHECK(ph_origin_add_phone(origin, hint, sizeof hint) && ph_origin_code_open(origin));

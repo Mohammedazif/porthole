@@ -179,6 +179,15 @@ bool ph_window_inline_phone_shortcut(const ph_window *w, SDL_Scancode key, Uint1
 bool ph_window_open_send_target(ph_window *w, size_t files) { (void)w; (void)files; return false; }
 bool ph_window_send_target_open(const ph_window *w) { (void)w; return false; }
 #endif
+bool ph_window_open_switch_prompt(ph_window *w, const char *phone, const char *active)
+{
+    (void)w;
+    (void)phone;
+    (void)active;
+    return false;
+}
+bool ph_window_switch_prompt_open(const ph_window *w) { (void)w; return false; }
+void ph_window_close_switch_prompt(ph_window *w) { (void)w; }
 void ph_window_set_setup(ph_window *w, const ph_setup *setup) { (void)w; (void)setup; }
 ph_setup_action ph_window_setup_click(const ph_window *w, int x, int y)
 { (void)w; (void)x; (void)y; return PH_SETUP_ACTION_NONE; }

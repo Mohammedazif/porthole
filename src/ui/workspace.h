@@ -15,7 +15,8 @@ typedef enum ph_workspace_view {
     PH_WORKSPACE_HISTORY,
     PH_WORKSPACE_CLIPBOARD,
     PH_WORKSPACE_FILES,
-    PH_WORKSPACE_SEND_TARGET
+    PH_WORKSPACE_SEND_TARGET,
+    PH_WORKSPACE_SWITCH_PHONE /* another saved iPhone asks to take over screen sharing */
 } ph_workspace_view;
 enum { PH_SETTINGS_CONTROLS = 2, PH_SETTINGS_HELP = 5, PH_SETTINGS_DEVICES = 7,
        PH_SETTINGS_ABOUT, PH_SETTINGS_COUNT };
@@ -79,7 +80,9 @@ typedef enum ph_workspace_action {
     PH_WORKSPACE_COPY_DIAGNOSTICS, /* Connection check: copy the allowlisted report */
     PH_WORKSPACE_SEND_TO_DEVICE,
     PH_WORKSPACE_CANCEL_DEVICE_SEND,
-    PH_WORKSPACE_SAVED_IPHONES
+    PH_WORKSPACE_SAVED_IPHONES,
+    PH_WORKSPACE_SWITCH_ACCEPT,
+    PH_WORKSPACE_SWITCH_DECLINE
 } ph_workspace_action;
 typedef struct ph_workspace_live {
     char bluetooth_peer[128];
@@ -123,6 +126,8 @@ void ph_workspace_set_history(ph_workspace *ui, ph_history *history);
 void ph_workspace_open_pairing(ph_workspace *ui);
 /* Shows the Connect manually dialog the next time the pairing screen is drawn. */
 void ph_workspace_open_manual_pairing(ph_workspace *ui);
+/* The switch prompt's iPhones: phone asks to take over from active. */
+void ph_workspace_set_switch_prompt(ph_workspace *ui, const char *phone, const char *active);
 void ph_workspace_draw(ph_workspace *ui, SDL_Renderer *renderer, SDL_Rect rect,
                        ph_workspace_view view, const ph_workspace_live *live);
 bool ph_workspace_hover(ph_workspace *ui, int x, int y, Uint64 now);

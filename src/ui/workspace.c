@@ -90,6 +90,7 @@ struct ph_workspace {
     size_t cursor, anchor;
     ph_session_state sessions;
     size_t send_count;
+    char switch_phone[64], switch_active[64];
     char device_id[129], edit_value[129];
     bool section_menu, date_menu;
     int date_range;
@@ -3341,6 +3342,39 @@ static void send_target_page(ph_workspace *u)
     settings_scrollbar(u, viewport);
 }
 
+void ph_workspace_set_switch_prompt(ph_workspace *u, const char *phone, const char *active)
+{
+    if (!u)
+        return;
+    snprintf(u->switch_phone, sizeof u->switch_phone, "%s", phone && *phone ? phone : "iPhone");
+    snprintf(u->switch_active, sizeof u->switch_active, "%s",
+             active && *active ? active : "the current iPhone");
+    u->revision++;
+}
+
+/* Another saved iPhone asks to take over while this one shares its screen. */
+static void switch_prompt_page(ph_workspace *u)
+{
+    SDL_Rect b = u->rect;
+    int width = SDL_min(420, b.w - 40);
+    int x = b.x + (b.w - width) / 2;
+    char title[96], detail[128];
+    snprintf(title, sizeof title, "Switch to %s?", u->switch_phone);
+    snprintf(detail, sizeof detail, "Screen sharing from %s will stop.", u->switch_active);
+    close_button(u, b.x + b.w - 44, b.y + 10, PH_WORKSPACE_CLOSE);
+    int height = 52 + ph_text_height(title, width, PH_TEXT(23, PH_FONT_MEDIUM)) + 8 +
+                 ph_text_height(detail, width, PH_TEXT(13, PH_FONT_REGULAR)) + 24 + 34;
+    int y = SDL_max(b.y + 48, b.y + (b.h - height) / 2);
+    ph_icon_badge(u->renderer, PH_ICON_PHONE, (SDL_Rect){x, y, 36, 36}, 18, ph_workspace_dark(u));
+    y = text(u, title, x, y + 52, width, 23, true, u->ink) + 8;
+    y = text(u, detail, x, y, width, 13, false, u->muted) + 24;
+    int button_w = SDL_min(150, (width - 12) / 2);
+    action_button(u, (SDL_Rect){x, y, button_w, 34}, "Switch", PH_WORKSPACE_SWITCH_ACCEPT, 0, true,
+                  true, true, -1);
+    action_button(u, (SDL_Rect){x + button_w + 12, y, button_w, 34}, "Not now",
+                  PH_WORKSPACE_SWITCH_DECLINE, 0, false, true, true, -1);
+}
+
 static void draw_page(ph_workspace *u)
 {
     SDL_Rect b = u->rect;
@@ -3366,6 +3400,8 @@ static void draw_page(ph_workspace *u)
         files_panel(u, true);
     else if (view == PH_WORKSPACE_SEND_TARGET)
         send_target_page(u);
+    else if (view == PH_WORKSPACE_SWITCH_PHONE)
+        switch_prompt_page(u);
     else
         clipboard_page(u);
 }
@@ -3904,7 +3940,8 @@ bool ph_workspace_event(ph_workspace *u, const SDL_Event *event, float content_s
     }
     if (event->type == SDL_KEYDOWN && symbol == SDLK_ESCAPE &&
         (u->confirm || u->date_menu || u->history_open || u->view == PH_WORKSPACE_SETTINGS ||
-         u->view == PH_WORKSPACE_CLIPBOARD || u->view == PH_WORKSPACE_SEND_TARGET || u->focused.action)) {
+         u->view == PH_WORKSPACE_CLIPBOARD || u->view == PH_WORKSPACE_SEND_TARGET ||
+         u->view == PH_WORKSPACE_SWITCH_PHONE || u->focused.action)) {
         if (u->confirm)
             u->confirm = 0;
         else if (u->date_menu)

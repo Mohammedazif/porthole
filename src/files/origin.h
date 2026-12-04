@@ -57,6 +57,14 @@ typedef enum ph_origin_phone_choice {
 /* An Explorer send can select another saved phone only while the current one is idle. */
 ph_origin_phone_choice ph_origin_choose_phone_for_send(ph_origin *origin, const char *id, bool idle);
 bool ph_origin_rename_phone(ph_origin *origin, const char *id, const char *name);
+/* Another saved iPhone asks to become the active one while the selected one is
+ * sharing its screen or receiving a file. True while it waits for an answer;
+ * serial tells one request from the next. Without a request, a saved iPhone that
+ * asks becomes the active one at once. */
+bool ph_origin_switch_request(ph_origin *origin, unsigned *serial, char *name, size_t len);
+void ph_origin_answer_switch(ph_origin *origin, unsigned serial, bool accept);
+/* Changes whenever another iPhone is selected, here or by such a request. */
+unsigned ph_origin_selection_serial(ph_origin *origin);
 bool ph_origin_remove_saved_phone(ph_origin *origin, const char *id);
 bool ph_origin_selected_id(ph_origin *origin, char id[65]);
 bool ph_origin_companion_connected(ph_origin *origin);

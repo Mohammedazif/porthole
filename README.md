@@ -22,7 +22,9 @@ The matching companion uses TLS 1.3 for pairing, clipboard, file transfers and s
 Unused codes expire after ten minutes. After pairing, the iPhone reconnects with a separate
 saved credential. **New code** replaces the selected pairing. Use **Add iPhone** to save
 another pairing, then choose **Select iPhone** to switch the active companion. Each
-pairing keeps its own transfer and clipboard history.
+pairing keeps its own transfer and clipboard history. Every saved iPhone can share files
+to the PC. Opening Porthole on a saved iPhone makes it the active companion. If the active
+iPhone is sharing its screen, the PC asks first: **Switch** or **Not now**.
 
 Drop files onto the connected device or select **Send files**. Incoming transfers show the
 filename and progress. **History** shows transfers across days. Select a record to reveal
