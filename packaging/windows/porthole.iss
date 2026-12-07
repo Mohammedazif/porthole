@@ -3,7 +3,7 @@
 #define BuildDir "."
 #endif
 #ifndef PortholeVersion
-#define PortholeVersion "0.1.0"
+#define PortholeVersion "0.2.0"
 #endif
 #define ExplorerPackageFile "Porthole.Explorer.msix"
 #if FileExists(AddBackslash(BuildDir) + ExplorerPackageFile)
