@@ -709,10 +709,18 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     uint8_t *body;
 
     *consumed = false;
-    /* A line for this log about what the iPhone did. */
+    /* A line for this log about what the iPhone did. It can name files, so
+     * only a verbose log keeps it, with control characters replaced. */
     if (!strncmp(line, "LOG ", 4)) {
         *consumed = true;
-        PH_LOGI("iPhone: %.300s", line + 4);
+        if (ph_log_get_level() <= PH_LOG_DEBUG) {
+            char text[301];
+            size_t n = 0;
+            for (const char *c = line + 4; *c && n < sizeof text - 1; c++)
+                text[n++] = (*c >= 0x20 && *c < 0x7f) || (unsigned char)*c >= 0x80 ? *c : '?';
+            text[n] = 0;
+            PH_LOGD("iPhone: %s", text);
+        }
         return true;
     }
     /* The person cancelled the arriving file on the iPhone. */
@@ -1275,7 +1283,7 @@ static bool end_chunked_push(ph_origin *o, int fd, ph_origin_send *job, bool by_
 {
     char ended[64];
     int length = snprintf(ended, sizeof ended, "ENDPUSH %s\n", job->id);
-    PH_LOGI("send: %s cancelled%s", job->name, by_phone ? " on the iPhone" : "");
+    PH_LOGI("send: %s cancelled%s", ph_log_private(job->name), by_phone ? " on the iPhone" : "");
     finish_ticket(job->resume_key);
     push_result(o, PH_SEND_CANCELED, job);
     return send_all(fd, ended, (size_t)length);
@@ -1448,7 +1456,7 @@ static bool send_push(ph_origin *o, int fd)
         char paused[64];
         int length = snprintf(paused, sizeof paused, "PAUSEPUSH %s\n", ticket);
         job.confirmed = (unsigned long long)size - left;
-        PH_LOGI("send: %s paused for a drag at %llu of %lld bytes; it continues right after", job.name,
+        PH_LOGI("send: %s paused for a drag at %llu of %lld bytes; it continues right after", ph_log_private(job.name),
                 (unsigned long long)job.confirmed, size);
         pthread_mutex_lock(&o->lock);
         if (o->client_generation == o->pairing_generation && o->push_count < PH_PUSH_QUEUE) {
@@ -1488,12 +1496,12 @@ static bool send_push(ph_origin *o, int fd)
         /* Cancelled on the iPhone just as the last bytes went. */
         if (chunked)
             return end_chunked_push(o, fd, &job, true);
-        PH_LOGI("send: %s cancelled on the iPhone", job.name);
+        PH_LOGI("send: %s cancelled on the iPhone", ph_log_private(job.name));
         finish_ticket(job.resume_key);
         push_result(o, PH_SEND_CANCELED, &job);
         return true;
     }
-    PH_LOGW("send: the iPhone did not accept %s", job.name);
+    PH_LOGW("send: the iPhone did not accept %s", ph_log_private(job.name));
     push_result(o, PH_SEND_FAILED, &job);
     return true;
 }
@@ -2096,7 +2104,7 @@ static void serve_client(ph_origin *o, int fd, const char *peer)
             const char *why = strchr(line, ' ');
             why = why ? strchr(why + 1, ' ') : NULL;
             why = why ? strchr(why + 1, ' ') : NULL;
-            PH_LOGI("photo pull: original %s%s%s%s", path, why ? " (scores " : "", why ? why + 1 : "",
+            PH_LOGI("photo pull: original %s%s%s%s", ph_log_private(path), why ? " (scores " : "", why ? why + 1 : "",
                     why ? ")" : "");
             PH_LOGI("photo pull: iPhone searched %.1f s, sent the file in %.1f s",
                     (answer_at - sent_at) / 1000, (now_ms() - answer_at) / 1000);
@@ -2281,7 +2289,7 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
     refresh_queued_push(o);
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
-    PH_LOGI("send: queued %s", path);
+    PH_LOGI("send: queued %s", ph_log_private(path));
     return NULL;
 
 reject:

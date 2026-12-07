@@ -57,6 +57,26 @@ static BOOL regular_file(const wchar_t *path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+/* A log already past this size moves aside to *.old.log at launch, so a log
+ * appended across launches never grows without limit. */
+#define LOG_LIMIT (16ULL * 1024 * 1024)
+
+static void retire_large_log(const wchar_t *path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!path || !GetFileAttributesExW(path, GetFileExInfoStandard, &info)) return;
+    ULONGLONG size = ((ULONGLONG)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    if (size <= LOG_LIMIT) return;
+    size_t length = wcslen(path);
+    wchar_t *old = calloc(length + 9, sizeof(*old));
+    if (!old) return;
+    wcscpy(old, path);
+    if (length >= 4 && !_wcsicmp(old + length - 4, L".log")) old[length - 4] = L'\0';
+    wcscat(old, L".old.log");
+    MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+    free(old);
+}
+
 /* Keep the connection log easy to find. Read-only launch locations retain the
  * private TEMP log selected by create_base instead. Existing logs are appended. */
 static void prefer_adjacent_log(portable *p)
@@ -258,6 +278,7 @@ static BOOL launch(portable *p, wchar_t *environment)
         free(exe); free(helper); SetLastError(ERROR_FILE_NOT_FOUND); return FALSE;
     }
     free(helper);
+    retire_large_log(p->log);
     SECURITY_ATTRIBUTES sa = {.nLength = sizeof(sa), .bInheritHandle = TRUE};
     HANDLE log = CreateFileW(p->log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

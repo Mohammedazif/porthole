@@ -3,6 +3,11 @@ target_link_libraries(test_hid_reports PRIVATE porthole_core)
 porthole_set_warnings(test_hid_reports)
 add_test(NAME hid_reports COMMAND test_hid_reports)
 
+add_executable(test_log test_log.c)
+target_link_libraries(test_log PRIVATE porthole_core)
+porthole_set_warnings(test_log)
+add_test(NAME log COMMAND test_log)
+
 add_executable(test_clip test_clip.c)
 target_link_libraries(test_clip PRIVATE porthole_core)
 porthole_set_warnings(test_clip)

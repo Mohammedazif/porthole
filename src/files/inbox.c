@@ -374,7 +374,7 @@ static void cancel_here(ph_inbox *in, int fd, const char *base, const char *name
     }
     snprintf(path, sizeof path, "%s.cancelled", base);
     write_line_file(path, "cancelled");
-    PH_LOGI("share: %s: cancelled here; what arrived was deleted", name);
+    PH_LOGI("share: %s: cancelled here; what arrived was deleted", ph_log_private(name));
     in->item.state = PH_INBOX_CANCELED;
     in->item.bytes = 0;
     if (in->cb.item)
@@ -414,7 +414,7 @@ static bool drop_partial(ph_inbox *in, int fd, const char *line)
             ph_remove(path);
         }
         if (name[0]) {
-            PH_LOGI("share: %s: cancelled on the iPhone; what arrived was deleted", name);
+            PH_LOGI("share: %s: cancelled on the iPhone; what arrived was deleted", ph_log_private(name));
             in->item = (ph_inbox_item){.total = size, .state = PH_INBOX_CANCELED};
             memcpy(in->item.id, id, sizeof id);
             snprintf(in->item.name, sizeof in->item.name, "%s", name);
@@ -498,12 +498,12 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
     long long existing = ph_file_size(part);
     unsigned long long offset = existing < 0 ? 0 : (unsigned long long)existing;
     if (offset > size) {
-        PH_LOGW("share: %s: %llu bytes kept, more than the %llu announced", name, offset, size);
+        PH_LOGW("share: %s: %llu bytes kept, more than the %llu announced", ph_log_private(name), offset, size);
         return false;
     }
     if (!staging_has_space(in->dir, part, prefix, size) ||
         !volume_has_space(in->dir, size - offset + INBOX_FREE_RESERVE)) {
-        PH_LOGW("share: %s (%llu bytes): not enough space on this PC", name, size);
+        PH_LOGW("share: %s (%llu bytes): not enough space on this PC", ph_log_private(name), size);
         snprintf(in->item.message, sizeof in->item.message,
                  "Receive storage limit reached. Free space and retry from your iPhone.");
         return false;
@@ -532,9 +532,9 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         return false;
     }
     if (offset)
-        PH_LOGI("share: %s (%llu bytes): continuing from %llu", name, size, offset);
+        PH_LOGI("share: %s (%llu bytes): continuing from %llu", ph_log_private(name), size, offset);
     else
-        PH_LOGI("share: %s (%llu bytes): receiving", name, size);
+        PH_LOGI("share: %s (%llu bytes): receiving", ph_log_private(name), size);
     snprintf(info, sizeof info, "OFFSET %llu\n", offset);
     in->item.bytes = offset;
     if (in->cb.item)
@@ -560,7 +560,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         if (!read_line(in, fd, said, sizeof said) || strncmp(said, "SUM ", 4) || strlen(said) != 68 ||
             strspn(said + 4, "0123456789abcdef") != 64) {
             EVP_MD_CTX_free(hash);
-            PH_LOGW("share: %s: the iPhone didn't send its checksum (kept, it continues from there)", name);
+            PH_LOGW("share: %s: the iPhone didn't send its checksum (kept, it continues from there)", ph_log_private(name));
             return false;
         }
         memcpy(digest, said + 4, 65);
@@ -578,7 +578,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         if (!done || strcmp(hex, digest)) {
             ph_remove(part);
             in->item.bytes = 0;
-            PH_LOGW("share: %s: the received file doesn't match the iPhone's checksum; removed", name);
+            PH_LOGW("share: %s: the received file doesn't match the iPhone's checksum; removed", ph_log_private(name));
             snprintf(in->item.message, sizeof in->item.message,
                      "File integrity check failed. Retry from your iPhone.");
             return false;
@@ -637,7 +637,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
          * second copy of a large file); copied otherwise. */
         bool moved = ph_rename(part, temporary) == 0;
         if (!moved && !copy_complete(part, temporary)) {
-            PH_LOGW("share: %s: could not write it into the receive folder", name);
+            PH_LOGW("share: %s: could not write it into the receive folder", ph_log_private(name));
             return false;
         }
         if (!ph_tls_authorized() || !ph_publish_new(temporary, location)) {
@@ -658,7 +658,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         in->cb.item(in->cb.user, &in->item);
     if (in->cb.saved)
         in->cb.saved(in->cb.user, location);
-    PH_LOGI("share: %s (%llu bytes) saved", name, size);
+    PH_LOGI("share: %s (%llu bytes) saved", ph_log_private(name), size);
     return send_text(fd, "OK\n");
 }
 

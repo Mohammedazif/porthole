@@ -1532,7 +1532,7 @@ static void remove_pull_stage(app *a, const char *source, bool remove_file)
     if (!from_pull_dir(a, source))
         return;
     if (remove_file && ph_path_exists(source) && ph_remove(source) != 0)
-        PH_LOGW("photo pull: could not remove the staged original at %s", source);
+        PH_LOGW("photo pull: could not remove the staged original at %s", ph_log_private(source));
     size_t length = (size_t)(ph_path_base(source) - source) - 1;
     char dir[1024];
     if (length > strlen(a->pull_dir) && length < sizeof dir) {
@@ -1625,7 +1625,7 @@ static int save_pull_files(app *a, char *paths, const char *folder, char *first,
             copied++;
             if (first && first_cap && !first[0])
                 snprintf(first, first_cap, "%s", dest);
-            PH_LOGI("photo pull: original saved to %s", dest);
+            PH_LOGI("photo pull: original saved to %s", ph_log_private(dest));
         } else if (!*cancelled) {
             PH_LOGW("photo pull: original stayed at %s", line);
         }
@@ -4773,7 +4773,7 @@ static void resume_interrupted_sends(app *a)
             continue;
         ph_file_entry copy = *entry; /* the retry rewrites the history */
         if (retry_history_file(a, &copy, false)) {
-            PH_LOGI("send: continuing %s (%llu bytes) now the iPhone is back", copy.name,
+            PH_LOGI("send: continuing %s (%llu bytes) now the iPhone is back", ph_log_private(copy.name),
                     (unsigned long long)copy.bytes);
             resumed++;
             i = (size_t)-1; /* the history changed: start over (the retried one is queued now) */

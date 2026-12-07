@@ -27,6 +27,17 @@ ph_log_level ph_log_get_level(void);
 
 void ph_log(ph_log_level level, const char *fmt, ...) PH_PRINTF_FMT(2, 3);
 
+/* A file name or path for a log line. Only a verbose (debug) log shows it;
+ * otherwise it reads "[file]", so an ordinary log never records what was
+ * sent or where it was saved. */
+const char *ph_log_private(const char *text);
+
+/* Keeps a log file written through stderr under max_bytes from now on. When a
+ * line takes it past the limit, the file starts again from empty; a file that
+ * can't be emptied (opened for appending only) keeps what it has and takes no
+ * more lines. 0 removes the limit. */
+void ph_log_limit_file(long long max_bytes);
+
 #define PH_LOGD(...) ph_log(PH_LOG_DEBUG, __VA_ARGS__)
 #define PH_LOGI(...) ph_log(PH_LOG_INFO, __VA_ARGS__)
 #define PH_LOGW(...) ph_log(PH_LOG_WARN, __VA_ARGS__)

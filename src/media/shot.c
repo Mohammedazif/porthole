@@ -109,7 +109,7 @@ int ph_shot_write_png(const struct AVFrame *frame, const char *path)
         return -1;
     FILE *out = ph_fopen(path, "wb");
     if (!out) {
-        PH_LOGW("couldn't create PNG %s", path);
+        PH_LOGW("couldn't create PNG %s", ph_log_private(path));
         free(png);
         return -1;
     }

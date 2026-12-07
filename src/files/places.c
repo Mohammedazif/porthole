@@ -98,7 +98,7 @@ bool ph_place_move_file(const char *source, const char *folder, const char *targ
             free(copy);
             if (moved) {
                 if (ph_remove(source) != 0)
-                    PH_LOGW("photo pull: could not remove the staged original at %s", source);
+                    PH_LOGW("photo pull: could not remove the staged original at %s", ph_log_private(source));
             } else {
                 ph_remove(staged);
             }

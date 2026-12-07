@@ -81,6 +81,9 @@ static void print_version(void)
 #ifdef _WIN32
 #include <io.h>
 
+/* A log file Porthole keeps for itself stays under this size. */
+#define LOG_FILE_LIMIT (16LL * 1024 * 1024)
+
 /* Started from the Start menu, Porthole has nowhere to print its log. Keep it
  * in the settings folder as porthole.log (the previous run's as
  * porthole.old.log) so a problem can be reported. A console or a redirect
@@ -88,8 +91,12 @@ static void print_version(void)
 static void keep_log_file(void)
 {
     HANDLE current = GetStdHandle(STD_ERROR_HANDLE);
-    if (current && current != INVALID_HANDLE_VALUE && GetFileType(current) != FILE_TYPE_UNKNOWN)
+    if (current && current != INVALID_HANDLE_VALUE && GetFileType(current) != FILE_TYPE_UNKNOWN) {
+        /* The portable launcher hands over its own log file: limit that too. */
+        if (GetFileType(current) == FILE_TYPE_DISK && getenv("PORTHOLE_PORTABLE_DEST"))
+            ph_log_limit_file(LOG_FILE_LIMIT);
         return;
+    }
     char dir[480], path[512], old[520];
     if (!ph_config_dir(dir, sizeof dir) ||
         snprintf(path, sizeof path, "%s\\porthole.log", dir) >= (int)sizeof path ||
@@ -106,6 +113,7 @@ static void keep_log_file(void)
     HANDLE handle = (HANDLE)_get_osfhandle(_fileno(stderr));
     if (handle != INVALID_HANDLE_VALUE)
         SetStdHandle(STD_ERROR_HANDLE, handle);
+    ph_log_limit_file(LOG_FILE_LIMIT);
 }
 #endif
 

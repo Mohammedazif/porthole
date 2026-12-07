@@ -635,7 +635,7 @@ static void open_external(const char *path)
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
         ;
 #endif
-    PH_LOGI("transfer: open %s", path);
+    PH_LOGI("transfer: open %s", ph_log_private(path));
 }
 
 
@@ -796,7 +796,7 @@ void ph_transfer_card_show(ph_transfer_card *c, const char *path, int done, int 
     fit_height(c);
     paint(c, now);
     if (c->received)
-        PH_LOGI("transfer: received %s", c->name[0] ? c->name : "a file");
+        PH_LOGI("transfer: received %s", c->name[0] ? ph_log_private(c->name) : "a file");
     else
         PH_LOGI("transfer: receiving %d of %d", done, total);
 }
@@ -881,7 +881,7 @@ void ph_transfer_card_saved(ph_transfer_card *c, const char *path, int total, bo
         if (c->item_count > 1)
             PH_LOGI("transfer: received %d items", c->item_count);
         else
-            PH_LOGI("transfer: received %s", c->name[0] ? c->name : "a file");
+            PH_LOGI("transfer: received %s", c->name[0] ? ph_log_private(c->name) : "a file");
     }
     c->touch = now;
     c->dirty = true;
