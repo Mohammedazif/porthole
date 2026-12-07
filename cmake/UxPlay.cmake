@@ -3,7 +3,7 @@
 #
 # Only UxPlay's protocol core is used (RTSP server, pairing, FairPlay, stream decryption);
 # its GStreamer renderers and uxplay.cpp front end are not built.
-# UxPlay is GPL-3.0, which is why Porthole is GPL-3.0 too (see third_party/UxPlay/LICENSE).
+# UxPlay is GPL-3.0 (see third_party/UxPlay/LICENSE).
 
 set(UXPLAY_DIR ${PROJECT_SOURCE_DIR}/third_party/UxPlay)
 

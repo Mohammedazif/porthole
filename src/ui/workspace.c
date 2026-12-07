@@ -3079,7 +3079,7 @@ static void settings_navigation(ph_workspace *u, SDL_Rect box, bool compact, boo
         settings_scrollbar(u, clip);
     }
     if (footer)
-        text(u, "Porthole " PORTHOLE_VERSION " · GPL-3.0", box.x + 27, box.y + box.h - 31,
+        text(u, "Porthole " PORTHOLE_VERSION, box.x + 27, box.y + box.h - 31,
              box.w - 40, 10, false, u->muted);
 }
 
@@ -3175,8 +3175,7 @@ static void settings(ph_workspace *u)
         case 6: y = statistics_settings(u, x, y, width); break;
         case PH_SETTINGS_DEVICES: y = device_settings(u, x, y, width); break;
         case PH_SETTINGS_ABOUT: {
-            setting_row about[] = {value_row("Porthole", NULL, PORTHOLE_VERSION),
-                                   value_row("License", NULL, "GPL-3.0")};
+            setting_row about[] = {value_row("Porthole", NULL, PORTHOLE_VERSION)};
             y = setting_group(u, x, y, width, "APPLICATION", about, SDL_arraysize(about));
             break;
         }

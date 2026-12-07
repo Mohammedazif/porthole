@@ -504,8 +504,7 @@ static const setting_row setting_rows[SET_ROWS] = {
     [SET_COPY] = {"PAIRING", "Pairing details", NULL, SET_BUTTON, "Copy", NULL},
     [SET_FORGET] = {NULL, "Forget this iPhone", "It needs the pairing code again to connect.",
                     SET_BUTTON, "Forget", NULL},
-    [SET_QUIT] = {"ABOUT", "Porthole " PORTHOLE_VERSION, "Free software under GPL-3.0.", SET_BUTTON,
-                  "Quit", NULL},
+    [SET_QUIT] = {"ABOUT", "Porthole " PORTHOLE_VERSION, NULL, SET_BUTTON, "Quit", NULL},
 };
 
 static bool setting_on(const ph_window *w, int row)

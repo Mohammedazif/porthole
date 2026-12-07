@@ -166,7 +166,7 @@ on Private networks, limited to the local subnet. No firewall changes run on lau
 
 Corresponding project/UxPlay and dependency sources are in the matching -sources
 artifact with the same revision. DEPENDENCIES.txt records exact runtime packages;
-licenses/ contains their installed copyright/license files. See LICENSE (GPL-3.0).
+licenses/ contains their installed copyright/license files. See LICENSE.
 TEXT
 (cd "$package_dir" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
 (cd "$source_dir" && sha256sum -- *.tar.gz *.tar.zst > SHA256SUMS.txt)
