@@ -265,6 +265,30 @@ begin
   SwitchOff.Free;
 end;
 
+{ Porthole adds itself to Send to each time it starts. Remove that shortcut
+  when it opens this installation; a shortcut to another copy stays. }
+procedure RemoveSendToShortcut;
+var
+  Link, Target: String;
+  Shell, Shortcut: Variant;
+begin
+  Link := ExpandConstant('{usersendto}\iPhone (Porthole).lnk');
+  if not FileExists(Link) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(Link);
+    Target := Shortcut.TargetPath;
+  except
+    Log('Could not read the Send to shortcut.');
+    Exit;
+  end;
+  if CompareText(Target, ExpandConstant('{app}\porthole.exe')) <> 0 then
+    Exit;
+  if not DeleteFile(Link) then
+    Log('Could not remove the Send to shortcut.');
+end;
+
 { Pairings, settings and history live in %APPDATA%\Porthole. Updates never
   run the uninstaller, so they keep it; a silent uninstall keeps it too. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -280,9 +304,10 @@ begin
       'Paired iPhones, settings and history will be deleted from this PC. Received files are kept.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, Labels, 0) = IDYES;
   end
-  else if (CurUninstallStep = usPostUninstall) and RemoveUserData then
+  else if CurUninstallStep = usPostUninstall then
   begin
-    if not DelTree(ExpandConstant('{userappdata}\Porthole'), True, True, True) then
+    RemoveSendToShortcut;
+    if RemoveUserData and not DelTree(ExpandConstant('{userappdata}\Porthole'), True, True, True) then
       Log('Could not remove all Porthole data.');
   end;
 end;

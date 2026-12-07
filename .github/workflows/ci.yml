@@ -434,12 +434,16 @@ jobs:
           if ($optOut.ExitCode -ne 0 -or (Test-Path $startupShortcut)) { throw 'Could not turn off launch at sign-in' }
           $reinstall = Start-Process -FilePath $installer.FullName -ArgumentList $installArguments -Wait -PassThru
           if ($reinstall.ExitCode -ne 0 -or (Test-Path $startupShortcut)) { throw 'Setup ignored the saved sign-in choice' }
+          $sendTo = Join-Path ([Environment]::GetFolderPath('SendTo')) 'iPhone (Porthole).lnk'
+          $hadSendTo = Test-Path -LiteralPath $sendTo
           $uninstaller = Get-Item (Join-Path $destination 'unins*.exe')
           $removed = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           if ($removed.ExitCode -ne 0 -or (Test-Path (Join-Path $destination 'porthole.exe'))) {
             throw "Uninstallation failed: $($removed.ExitCode)"
           }
           if (Test-Path $startupShortcut) { throw 'Uninstall left the startup shortcut installed' }
+          if (Test-Path -LiteralPath $sendTo) { throw 'Uninstall left the Send to shortcut installed' }
+          Write-Output "Send to shortcut before uninstall: $hadSendTo; after uninstall: none"
           foreach ($name in $firewallRules) {
             if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) {
               throw "Uninstall left the firewall rule installed: $name"
