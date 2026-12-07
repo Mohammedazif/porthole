@@ -4714,7 +4714,7 @@ static void track_push(app *a)
         if (state == PH_SEND_STORED)
             snprintf(line, sizeof line, "Sent %s", name);
         else if (state == PH_SEND_CANCELED)
-            snprintf(line, sizeof line, "Cancelled %s", name);
+            snprintf(line, sizeof line, "Canceled %s", name);
         else if (state == PH_SEND_CHANGED)
             snprintf(line, sizeof line, "Source changed: %.96s", name);
         else

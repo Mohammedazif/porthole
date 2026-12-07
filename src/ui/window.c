@@ -3566,7 +3566,7 @@ static transfer_row read_transfer(const char *line, const char *phone)
         snprintf(sent, sizeof sent, "Sent to %.80s", phone);
         row.sub = sent;
     }
-    else if (!strncmp(line, "Cancelled ", 10)) { row.title = line + 10; row.sub = "Cancelled"; }
+    else if (!strncmp(line, "Canceled ", 9)) { row.title = line + 9; row.sub = "Canceled"; }
     else if (!strncmp(line, "Could not send ", 15)) {
         row.title = line + 15;
         row.sub = "Could not send";
