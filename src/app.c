@@ -3557,14 +3557,45 @@ static void remember_verified_controls(app *a)
         PH_LOGI("Bluetooth: the verified iPhone is back; controls work without the code");
 }
 
+/* Name lookups run detached and can outlive the app. They never touch it:
+ * each carries its event type, and posts only while the app is open, under
+ * this lock, so nothing arrives after teardown has drained the queue. */
+static pthread_mutex_t name_lookup_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool name_lookup_open;
+
+typedef struct {
+    char address[64];
+    Uint32 type;
+} name_lookup;
+
+static void set_name_lookup_open(bool open)
+{
+    pthread_mutex_lock(&name_lookup_lock);
+    name_lookup_open = open;
+    pthread_mutex_unlock(&name_lookup_lock);
+}
+
 /* The phone's name from its own network host name, off the main thread. */
 static void *lookup_phone_name(void *arg)
 {
-    char *address = arg, name[64];
-    app *a = *(app **)(address + 64);
-    char *found = ph_mdns_lookup_device_name(address, name, sizeof name, 1500) ? strdup(name) : NULL;
-    free(address);
-    if (found && !push_event(a, EV_PHONE_NETWORK_NAME, found))
+    name_lookup *job = arg;
+    char name[64];
+    char *found = ph_mdns_lookup_device_name(job->address, name, sizeof name, 1500) ? strdup(name) : NULL;
+    Uint32 type = job->type;
+    free(job);
+    if (!found)
+        return NULL;
+    bool posted = false;
+    pthread_mutex_lock(&name_lookup_lock);
+    if (name_lookup_open) {
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = type;
+        e.user.data1 = found;
+        posted = SDL_PushEvent(&e) == 1;
+    }
+    pthread_mutex_unlock(&name_lookup_lock);
+    if (!posted)
         free(found);
     return NULL;
 }
@@ -3615,14 +3646,14 @@ static void learn_phone_name(app *a)
     a->name_lookup_done = true;
     a->name_lookup_tries++;
     a->name_lookup_at = now;
-    char *arg = malloc(64 + sizeof(app *));
+    name_lookup *job = malloc(sizeof *job);
     pthread_t thread;
-    if (!arg)
+    if (!job)
         return;
-    snprintf(arg, 64, "%s", address);
-    memcpy(arg + 64, &a, sizeof a);
-    if (pthread_create(&thread, NULL, lookup_phone_name, arg) != 0) {
-        free(arg);
+    snprintf(job->address, sizeof job->address, "%s", address);
+    job->type = a->ev_base + EV_PHONE_NETWORK_NAME;
+    if (pthread_create(&thread, NULL, lookup_phone_name, job) != 0) {
+        free(job);
         return;
     }
     pthread_detach(thread);
@@ -5381,6 +5412,7 @@ int ph_app_run(const ph_app_options *opt)
     pthread_mutex_init(&a.src_lock, NULL);
     ph_src_switch_init(&a.src);
     a.ev_base = SDL_RegisterEvents(EV_COUNT);
+    set_name_lookup_open(a.ev_base != (Uint32)-1);
     frame = av_frame_alloc();
     a.view_frame = av_frame_alloc();
     a.pointer_baseline = av_frame_alloc();
@@ -5740,6 +5772,7 @@ done:
     ph_decoder_stop(a.dec);
     if (a.screen_dec)
         ph_decoder_stop(a.screen_dec);
+    set_name_lookup_open(false);
     discard_pending_events(&a); /* all event producers have stopped */
     ph_thumbs_stop();
     ph_window_destroy(a.win);
