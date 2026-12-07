@@ -1914,7 +1914,7 @@ static void pairing_saved_phones(ph_workspace *u, int count)
         row += row_height;
     }
     if (paged) {
-        char label[24];
+        char label[32]; /* room for two full ints, so -Wformat-truncation stays quiet */
         snprintf(label, sizeof label, "%d of %d", page + 1, pages);
         int pager = row + 4;
         if (page > 0)
