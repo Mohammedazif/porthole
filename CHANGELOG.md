@@ -20,6 +20,7 @@
 - Native Windows title bar buttons, new icons and simpler settings.
 - Pointer settings apply right away.
 - A photo dropped in File Explorer is saved in that folder, and a file with the same name is kept.
+- The log no longer records file names or paths, except in a verbose log. On Windows, it stays under 16 MB.
 
 ### Fixed
 
@@ -27,6 +28,9 @@
 - The window fits the screen again after it's restored.
 - Sound stays in sync with the picture during screen sharing.
 - Canceling on the iPhone as a file finishes is handled correctly.
+- A possible crash while Porthole looks up the iPhone's name.
+- Uninstalling removes Porthole from Send to.
+- "Canceled" is spelled the same everywhere.
 
 ## 0.1.0 — November 29, 2026
 
