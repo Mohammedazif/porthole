@@ -15,9 +15,9 @@ packages=(
     libssl-dev libplist-dev libavahi-compat-libdnssd-dev
     # Video/audio decoding and the mirror window (Phase 1)
     libsdl2-dev libfreetype-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-    # USB capture (Phase 4)
+    # USB capture
     libusb-1.0-0-dev
-    # Bluetooth HID experiments on Linux (spikes S3/S5)
+    # Bluetooth mouse and keyboard helper
     bluez python3-dbus python3-gi
     # Screen snip: local text recognition (English) and the Wayland image clipboard
     tesseract-ocr tesseract-ocr-eng wl-clipboard
