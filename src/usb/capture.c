@@ -190,12 +190,14 @@ int ph_usb_capture_poll(ph_usb_capture *cap, ph_usb_sample *out, uint8_t *copy_b
 
 #ifdef PH_USB_HAVE_LIBUSB
 
-enum { PH_USB_IFACE_CAP = 32 };
-
 typedef struct ph_usb_dev {
     libusb_context *ctx;
     libusb_device_handle *handle;
     int iface;
+    int previous_configuration;
+    bool configuration_changed;
+    bool interface_claimed;
+    bool driver_detached;
     uint8_t in_ep;
     uint8_t out_ep;
     const atomic_bool *stop;
@@ -224,7 +226,20 @@ static void usb_dev_release(void *user)
     if (!dev)
         return;
     if (dev->handle) {
-        libusb_release_interface(dev->handle, dev->iface);
+        bool restored = false;
+        if (dev->interface_claimed)
+            libusb_release_interface(dev->handle, dev->iface);
+        if (dev->configuration_changed) {
+            int rc = libusb_set_configuration(dev->handle, dev->previous_configuration);
+            restored = rc == 0;
+            if (rc != 0 && rc != LIBUSB_ERROR_NO_DEVICE)
+                PH_LOGW("couldn't restore USB configuration: %s", libusb_error_name(rc));
+        }
+        if (dev->driver_detached && !restored) {
+            int rc = libusb_attach_kernel_driver(dev->handle, dev->iface);
+            if (rc != 0 && rc != LIBUSB_ERROR_NO_DEVICE)
+                PH_LOGW("couldn't reattach USB driver: %s", libusb_error_name(rc));
+        }
         libusb_close(dev->handle);
     }
     if (dev->ctx)
@@ -284,100 +299,92 @@ static bool ep_is_bulk_out(uint8_t attr, uint8_t addr)
            (addr & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_OUT;
 }
 
-static ph_usb_dev *claim_apple(libusb_context *ctx, libusb_device *device)
+static bool find_capture_iface(libusb_device *device, int configurations, int active,
+                               ph_usb_iface *selected)
 {
-    struct libusb_device_descriptor desc;
-    ph_usb_iface ifaces[PH_USB_IFACE_CAP];
-    int cfg_values[PH_USB_IFACE_CAP];
-    int count = 0;
-    int selected;
-    int chosen = -1;
-    libusb_device_handle *handle = NULL;
-    ph_usb_dev *dev;
-    uint8_t c;
+    bool found = false;
 
-    if (libusb_get_device_descriptor(device, &desc) != 0)
-        return NULL;
-    if (desc.idVendor != PH_USB_APPLE_VID)
-        return NULL;
-
-    for (c = 0; c < desc.bNumConfigurations && count < PH_USB_IFACE_CAP; c++) {
+    for (int c = 0; c < configurations; c++) {
         struct libusb_config_descriptor *cfg = NULL;
-        int i;
-        if (libusb_get_config_descriptor(device, c, &cfg) != 0)
+        if (libusb_get_config_descriptor(device, (uint8_t)c, &cfg) != 0)
             continue;
-        for (i = 0; i < cfg->bNumInterfaces && count < PH_USB_IFACE_CAP; i++) {
-            const struct libusb_interface_descriptor *alt;
-            ph_usb_iface *iface;
-            int e;
-            if (cfg->interface[i].num_altsetting < 1)
-                continue;
-            alt = &cfg->interface[i].altsetting[0];
-            iface = &ifaces[count];
-            memset(iface, 0, sizeof *iface);
-            iface->number = alt->bInterfaceNumber;
-            iface->cls = alt->bInterfaceClass;
-            iface->subclass = alt->bInterfaceSubClass;
-            iface->protocol = alt->bInterfaceProtocol;
-            for (e = 0; e < alt->bNumEndpoints; e++) {
-                const struct libusb_endpoint_descriptor *ep = &alt->endpoint[e];
-                if (iface->in_ep == 0 && ep_is_bulk_in(ep->bmAttributes, ep->bEndpointAddress)) {
-                    iface->in_ep = ep->bEndpointAddress;
-                    iface->bulk_in = true;
-                } else if (iface->out_ep == 0 &&
-                           ep_is_bulk_out(ep->bmAttributes, ep->bEndpointAddress)) {
-                    iface->out_ep = ep->bEndpointAddress;
+        for (int i = 0; i < cfg->bNumInterfaces; i++) {
+            const struct libusb_interface *iface = &cfg->interface[i];
+            for (int a = 0; a < iface->num_altsetting; a++) {
+                const struct libusb_interface_descriptor *alt = &iface->altsetting[a];
+                ph_usb_iface candidate = {.configuration = cfg->bConfigurationValue,
+                                          .number = alt->bInterfaceNumber,
+                                          .alternate = alt->bAlternateSetting,
+                                          .cls = alt->bInterfaceClass};
+                for (int e = 0; e < alt->bNumEndpoints; e++) {
+                    const struct libusb_endpoint_descriptor *ep = &alt->endpoint[e];
+                    uint8_t addr = ep->bEndpointAddress;
+                    if ((addr & 0x70) || (addr & 0x0f) == 0)
+                        continue;
+                    if (!candidate.in_ep && ep_is_bulk_in(ep->bmAttributes, addr))
+                        candidate.in_ep = addr;
+                    if (!candidate.out_ep && ep_is_bulk_out(ep->bmAttributes, addr))
+                        candidate.out_ep = addr;
+                }
+                if (ph_usb_prefer_capture(&candidate, found ? selected : NULL, active)) {
+                    *selected = candidate;
+                    found = true;
                 }
             }
-            cfg_values[count] = cfg->bConfigurationValue;
-            count++;
         }
         libusb_free_config_descriptor(cfg);
     }
+    return found;
+}
 
-    selected = ph_usb_select_capture(ifaces, count);
-    if (selected < 0)
-        return NULL;
-    for (c = 0; c < count; c++) {
-        if (ifaces[c].number == selected && ifaces[c].cls == PH_USB_VENDOR_CLASS &&
-            ifaces[c].bulk_in && ifaces[c].in_ep != PH_USB_NOT_SCREEN_EP && ifaces[c].number > 0)
-            chosen = (int)c;
-    }
-    if (chosen < 0 || ifaces[chosen].out_ep == 0)
-        return NULL;
-    if (libusb_open(device, &handle) != 0)
-        return NULL;
+static ph_usb_dev *claim_apple(libusb_context *ctx, libusb_device *device)
+{
+    struct libusb_device_descriptor desc;
+    ph_usb_iface selected;
+    ph_usb_dev *dev;
+    int active;
+    int rc;
 
-    (void)libusb_set_auto_detach_kernel_driver(handle, 1);
-    {
-        int active = -1;
-        if (libusb_get_configuration(handle, &active) != 0 || active != cfg_values[chosen]) {
-            if (libusb_set_configuration(handle, cfg_values[chosen]) != 0) {
-                libusb_close(handle);
-                return NULL;
-            }
-        }
-    }
-    if (libusb_claim_interface(handle, ifaces[chosen].number) != 0) {
-        (void)libusb_detach_kernel_driver(handle, ifaces[chosen].number);
-        if (libusb_claim_interface(handle, ifaces[chosen].number) != 0) {
-            libusb_close(handle);
-            return NULL;
-        }
-    }
+    if (libusb_get_device_descriptor(device, &desc) != 0 || desc.idVendor != PH_USB_APPLE_VID)
+        return NULL;
 
     dev = calloc(1, sizeof *dev);
-    if (!dev) {
-        libusb_release_interface(handle, ifaces[chosen].number);
-        libusb_close(handle);
+    if (!dev)
         return NULL;
+    if (libusb_open(device, &dev->handle) != 0 ||
+        libusb_get_configuration(dev->handle, &active) != 0 ||
+        !find_capture_iface(device, desc.bNumConfigurations, active, &selected))
+        goto fail;
+
+    dev->iface = selected.number;
+    dev->previous_configuration = active ? active : -1;
+    if (active != selected.configuration) {
+        if (libusb_set_configuration(dev->handle, selected.configuration) != 0)
+            goto fail;
+        dev->configuration_changed = true;
     }
+    rc = libusb_claim_interface(dev->handle, dev->iface);
+    if (rc == LIBUSB_ERROR_BUSY &&
+        libusb_kernel_driver_active(dev->handle, dev->iface) == 1 &&
+        libusb_detach_kernel_driver(dev->handle, dev->iface) == 0) {
+        dev->driver_detached = true;
+        rc = libusb_claim_interface(dev->handle, dev->iface);
+    }
+    if (rc != 0)
+        goto fail;
+    dev->interface_claimed = true;
+    if (selected.alternate != 0 &&
+        libusb_set_interface_alt_setting(dev->handle, dev->iface, selected.alternate) != 0)
+        goto fail;
+
     dev->ctx = ctx;
-    dev->handle = handle;
-    dev->iface = ifaces[chosen].number;
-    dev->in_ep = (uint8_t)ifaces[chosen].in_ep;
-    dev->out_ep = (uint8_t)ifaces[chosen].out_ep;
+    dev->in_ep = (uint8_t)selected.in_ep;
+    dev->out_ep = (uint8_t)selected.out_ep;
     return dev;
+
+fail:
+    usb_dev_release(dev);
+    return NULL;
 }
 
 static ph_usb_dev *try_claim(libusb_context *ctx, const atomic_bool *stop)
@@ -483,49 +490,25 @@ int ph_usb_write_winusb_inf(const char *path)
     }
     for (i = 0; i < n && wrote != 0; i++) {
         struct libusb_device_descriptor desc;
-        ph_usb_iface ifaces[PH_USB_IFACE_CAP];
-        int count = 0;
-        int selected;
-        uint8_t c;
+        struct libusb_config_descriptor *cfg = NULL;
+        ph_usb_iface selected;
+        int active = -1;
 
         if (libusb_get_device_descriptor(list[i], &desc) != 0)
             continue;
         if (desc.idVendor != PH_USB_APPLE_VID)
             continue;
-        for (c = 0; c < desc.bNumConfigurations && count < PH_USB_IFACE_CAP; c++) {
-            struct libusb_config_descriptor *cfg = NULL;
-            int iface_i;
-            if (libusb_get_config_descriptor(list[i], c, &cfg) != 0)
-                continue;
-            for (iface_i = 0; iface_i < cfg->bNumInterfaces && count < PH_USB_IFACE_CAP; iface_i++) {
-                const struct libusb_interface_descriptor *alt;
-                ph_usb_iface *iface;
-                int e;
-                if (cfg->interface[iface_i].num_altsetting < 1)
-                    continue;
-                alt = &cfg->interface[iface_i].altsetting[0];
-                iface = &ifaces[count];
-                memset(iface, 0, sizeof *iface);
-                iface->number = alt->bInterfaceNumber;
-                iface->cls = alt->bInterfaceClass;
-                for (e = 0; e < alt->bNumEndpoints; e++) {
-                    const struct libusb_endpoint_descriptor *ep = &alt->endpoint[e];
-                    if (iface->in_ep == 0 && ep_is_bulk_in(ep->bmAttributes, ep->bEndpointAddress)) {
-                        iface->in_ep = ep->bEndpointAddress;
-                        iface->bulk_in = true;
-                    }
-                }
-                count++;
-            }
+        if (libusb_get_active_config_descriptor(list[i], &cfg) == 0) {
+            active = cfg->bConfigurationValue;
             libusb_free_config_descriptor(cfg);
         }
-        selected = ph_usb_select_capture(ifaces, count);
-        if (selected < 0)
+        if (!find_capture_iface(list[i], desc.bNumConfigurations, active, &selected))
             continue;
         {
             char text[2048];
             FILE *file;
-            if (ph_usb_winusb_inf(text, sizeof text, desc.idVendor, desc.idProduct, selected) != 0)
+            if (ph_usb_winusb_inf(text, sizeof text, desc.idVendor, desc.idProduct,
+                                  selected.number) != 0)
                 continue;
             file = ph_fopen(path, "w");
             if (!file)

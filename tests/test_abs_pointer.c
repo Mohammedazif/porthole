@@ -284,6 +284,16 @@ int main(void)
     run_until(&a, now_ + 4000);
     CHECK(presses() == 3 && log_[count_ - 1].buttons == 0);
 
+    /* A complete gesture, including its release, must fit before enqueueing. */
+    fresh(&a);
+    for (int i = 0; i < 6; i++)
+        CHECK(ph_abs_swipe(&a, .5, .8, .5, .2, 300, 0, now_));
+    unsigned queued = a.count;
+    CHECK(!ph_abs_swipe(&a, .5, .8, .5, .2, 300, 0, now_) && a.count == queued);
+    while (ph_abs_tap(&a, .2, .3, 2, 60, now_))
+        queued = a.count;
+    CHECK(a.count == queued && a.steps[(a.head + a.count - 1) % PH_ABS_STEPS].buttons == 0);
+
     /* Scripts never start over a held finger; a real press cancels a script. */
     fresh(&a);
     ph_abs_move(&a, .5, .5, now_);

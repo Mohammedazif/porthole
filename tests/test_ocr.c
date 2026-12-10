@@ -123,8 +123,13 @@ int main(int argc, char **argv)
         CHECK(ocr);
         if (i)
             SDL_Delay((Uint32)(i * 20));
+        Uint64 started = SDL_GetTicks64();
         ph_ocr_cancel(ocr);
+        CHECK(SDL_GetTicks64() - started < 2000);
     }
+    CHECK(read_text(frame, 0, 60, 900, 52, &result) == PH_OCR_DONE && result && result->count == 1);
+    CHECK(!strcmp(result->words[0].text, "1Z999AA10123456784"));
+    ph_ocr_result_free(result);
 
     /* Tesseract without its English model. */
 #ifndef _WIN32
@@ -155,12 +160,16 @@ int main(int argc, char **argv)
         ph_ocr_cancel(ocr);
         SDL_setenv("PORTHOLE_TESSERACT", "", 1);
         SDL_setenv("PORTHOLE_TESSDATA", "", 1);
-    }
+        puts("ocr: missing English model handled");
+    } else
+        puts("ocr: missing model check skipped because no PATH executable was found");
     ph_rmdir(empty);
+#else
+    puts("ocr: missing model check skipped on Windows");
 #endif
     free(png);
     av_frame_free(&frame);
     SDL_Quit();
-    puts("ocr: label, tracking number, lines, selection, no text, cancel and missing model passed");
+    puts("ocr: label, tracking number, lines, selection, no text and restart after cancellation passed");
     return 0;
 }

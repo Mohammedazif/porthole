@@ -403,7 +403,11 @@ void ph_window_set_transfer_percent(ph_window *w, int percent) { (void)w; (void)
 bool ph_window_set_active_transfer(ph_window *w, const char *line)
 { (void)w; (void)line; return false; }
 void ph_window_show_transfers(ph_window *w) { (void)w; }
-bool ph_window_take_cancel(ph_window *w) { (void)w; return false; }
+void ph_window_set_transfer_identity(ph_window *w, uint64_t sending, uint64_t receiving)
+{ (void)w; (void)sending; (void)receiving; }
+void ph_window_pump_accessibility(ph_window *w) { (void)w; }
+void ph_window_note_received_for(ph_window *w, const char *profile, unsigned files)
+{ (void)w; (void)profile; (void)files; }
 
 void ph_decoder_limit_edge(ph_decoder *d, int long_edge) { (void)d, (void)long_edge; }
 ph_drag_ghost *ph_drag_ghost_create(void) { return NULL; }
@@ -505,7 +509,7 @@ void ph_window_destroy(ph_window *w)
 }
 unsigned int ph_window_id(const ph_window *w) { (void)w; return 1; }
 
-void ph_window_present(ph_window *w, const AVFrame *frame, const ph_rect *screen)
+bool ph_window_present(ph_window *w, const AVFrame *frame, const ph_rect *screen)
 {
     (void)w, (void)frame;
     if (controls_mode == CONTROLS_PRESENTATION) {
@@ -520,7 +524,10 @@ void ph_window_present(ph_window *w, const AVFrame *frame, const ph_rect *screen
         SDL_Delay(3200);
     }
     initial_frame = true;
+    return true;
 }
+
+bool ph_window_picture_presented(const ph_window *w) { (void)w; return initial_frame; }
 
 void ph_window_video_size(const ph_window *w, int *width, int *height)
 {
@@ -1622,7 +1629,8 @@ int main(int argc, char **argv)
     rmdir(config);
     if (pointer_mode_switch) {
         bool passed = !result && !timed_out && !lifecycle_bad && lifecycle_stage == 4
-                      && calibration_written && !presses && link_starts == 3 && stop_requests == 2;
+                      && calibration_written && !presses && !abs_presses && !held_buttons
+                      && link_starts == 3 && stop_requests == 2;
         fprintf(passed ? stdout : stderr, "pointer mode switch: pass=%d stage=%u starts=%u stops=%u\n",
                 passed, lifecycle_stage, link_starts, stop_requests);
         return passed ? 0 : 1;

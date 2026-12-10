@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <process.h>
+#include <sddl.h>
 #include <stdatomic.h>
 #include <wchar.h>
 
@@ -30,7 +31,7 @@ typedef struct win_frame {
 } win_frame;
 
 struct ph_hid_link {
-    HANDLE process, reader, to_helper, from_helper, write_event, read_event;
+    HANDLE process, reader, to_helper, from_helper, write_event, read_event, stop_event;
     OVERLAPPED write_io;
     bool write_pending, dead, stop_requested, terminated;
     DWORD write_offset;
@@ -127,18 +128,97 @@ fail:
     return NULL;
 }
 
+static wchar_t *win_child_environment(HANDLE stop_event)
+{
+    static const wchar_t key[] = L"PORTHOLE_HID_STOP_HANDLE=";
+    wchar_t setting[80];
+    int size = swprintf(setting, sizeof setting / sizeof setting[0], L"%ls%llx", key,
+                        (unsigned long long)(uintptr_t)stop_event);
+    if (size < 0)
+        return NULL;
+    wchar_t *original = GetEnvironmentStringsW();
+    if (!original)
+        return NULL;
+    size_t length = (size_t)size + 2;
+    size_t key_length = sizeof key / sizeof key[0] - 1;
+    for (const wchar_t *entry = original; *entry; entry += wcslen(entry) + 1)
+        if (_wcsnicmp(entry, key, key_length))
+            length += wcslen(entry) + 1;
+    wchar_t *environment = malloc(length * sizeof *environment);
+    if (!environment) {
+        FreeEnvironmentStringsW(original);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    wchar_t *next = environment;
+    bool inserted = false;
+    for (const wchar_t *entry = original; *entry; entry += wcslen(entry) + 1) {
+        if (!_wcsnicmp(entry, key, key_length))
+            continue;
+        if (!inserted && CompareStringOrdinal(setting, (int)key_length, entry, -1, TRUE) == CSTR_LESS_THAN) {
+            memcpy(next, setting, ((size_t)size + 1) * sizeof *next);
+            next += size + 1;
+            inserted = true;
+        }
+        size_t count = wcslen(entry) + 1;
+        memcpy(next, entry, count * sizeof *next);
+        next += count;
+    }
+    if (!inserted) {
+        memcpy(next, setting, ((size_t)size + 1) * sizeof *next);
+        next += size + 1;
+    }
+    *next = L'\0';
+    FreeEnvironmentStringsW(original);
+    return environment;
+}
+
+static PSECURITY_DESCRIPTOR win_pipe_security(void)
+{
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return NULL;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenLogonSid, NULL, 0, &size);
+    TOKEN_GROUPS *logon = size ? malloc(size) : NULL;
+    DWORD error = logon ? ERROR_SUCCESS : size ? ERROR_NOT_ENOUGH_MEMORY : GetLastError();
+    PSECURITY_DESCRIPTOR security = NULL;
+    wchar_t *sid = NULL;
+    if (logon && GetTokenInformation(token, TokenLogonSid, logon, size, &size) &&
+        logon->GroupCount == 1 && ConvertSidToStringSidW(logon->Groups[0].Sid, &sid)) {
+        wchar_t sddl[256];
+        int length = swprintf(sddl, sizeof sddl / sizeof sddl[0], L"D:P(A;;GA;;;%ls)", sid);
+        if (length < 0)
+            error = ERROR_INVALID_DATA;
+        else if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
+                                                                       &security, NULL))
+            error = GetLastError();
+    } else if (logon) {
+        error = GetLastError();
+    }
+    if (sid)
+        LocalFree(sid);
+    free(logon);
+    CloseHandle(token);
+    if (!security)
+        SetLastError(error ? error : ERROR_INVALID_DATA);
+    return security;
+}
+
 /* Parent endpoints are overlapped and noninheritable; only synchronous child
  * endpoints go in CreateProcess's explicit handle inheritance list. */
-static bool win_pipe(HANDLE *parent, HANDLE *child, HANDLE event, bool input)
+static bool win_pipe(HANDLE *parent, HANDLE *child, HANDLE event, bool input,
+                     PSECURITY_DESCRIPTOR security)
 {
     static LONG serial;
     wchar_t name[128];
     swprintf(name, sizeof name / sizeof name[0], L"\\\\.\\pipe\\porthole-%lu-%ld",
              GetCurrentProcessId(), InterlockedIncrement(&serial));
     DWORD access = input ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND;
+    SECURITY_ATTRIBUTES attributes = {sizeof attributes, security, FALSE};
     *parent = CreateNamedPipeW(name, access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1,
-                               WIN_PIPE_BYTES, WIN_PIPE_BYTES, 0, NULL);
+                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                               WIN_PIPE_BYTES, WIN_PIPE_BYTES, 0, &attributes);
     if (*parent == INVALID_HANDLE_VALUE) {
         *parent = NULL;
         return false;
@@ -244,6 +324,8 @@ static void win_pump(ph_hid_link *l)
                     return;
                 l->write_pending = false;
                 win_io_failed(l, error);
+            } else if (l->stop_requested) {
+                l->write_pending = false;
             } else {
                 l->write_pending = false;
                 if (!written || !l->queued
@@ -259,7 +341,7 @@ static void win_pump(ph_hid_link *l)
                 }
             }
         }
-        if (atomic_load(&l->child_reaped)) {
+        if (l->stop_requested || atomic_load(&l->child_reaped)) {
             l->queued = 0;
             l->write_offset = 0;
         }
@@ -289,7 +371,12 @@ void ph_hid_link_request_stop(ph_hid_link *l)
     l->dead = true;
     l->stop_requested = true;
     l->stop_deadline = ph_metrics_now_ms() + WIN_EOF_GRACE_MS;
-    if (!l->write_pending && !l->queued)
+    SetEvent(l->stop_event);
+    l->queued = 0;
+    l->write_offset = 0;
+    if (l->write_pending)
+        CancelIoEx(l->to_helper, &l->write_io);
+    else
         win_close(&l->to_helper);
 }
 
@@ -330,6 +417,7 @@ void ph_hid_link_stop(ph_hid_link *l)
     win_close(&l->from_helper);
     win_close(&l->write_event);
     win_close(&l->read_event);
+    win_close(&l->stop_event);
     win_close(&l->process);
     free(l);
 }
@@ -356,7 +444,9 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
     }
     free(program);
     ph_hid_link *l = calloc(1, sizeof *l);
-    HANDLE input = NULL, output = NULL, error_output = NULL;
+    HANDLE input = NULL, output = NULL, error_output = NULL, child_stop = NULL;
+    wchar_t *environment = NULL;
+    PSECURITY_DESCRIPTOR security = NULL;
     STARTUPINFOEXW startup = {0};
     bool attributes_ready = false;
     SIZE_T attributes_size = 0;
@@ -369,10 +459,17 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
     atomic_init(&l->reader_finished, true);
     l->write_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     l->read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!l->write_event || !l->read_event
-        || !win_pipe(&l->to_helper, &input, l->write_event, true)
-        || !win_pipe(&l->from_helper, &output, l->read_event, false))
+    l->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!l->write_event || !l->read_event || !l->stop_event
+        || !DuplicateHandle(GetCurrentProcess(), l->stop_event, GetCurrentProcess(), &child_stop,
+                            SYNCHRONIZE, TRUE, 0)
+        || !(environment = win_child_environment(child_stop))
+        || !(security = win_pipe_security())
+        || !win_pipe(&l->to_helper, &input, l->write_event, true, security)
+        || !win_pipe(&l->from_helper, &output, l->read_event, false, security))
         goto fail;
+    LocalFree(security);
+    security = NULL;
 
     HANDLE parent_error = GetStdHandle(STD_ERROR_HANDLE);
     if (!parent_error || parent_error == INVALID_HANDLE_VALUE) {
@@ -393,7 +490,7 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
         || !InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributes_size))
         goto fail;
     attributes_ready = true;
-    HANDLE inherited[] = {input, output, error_output};
+    HANDLE inherited[] = {input, output, error_output, child_stop};
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    inherited, sizeof inherited, NULL, NULL))
         goto fail;
@@ -405,7 +502,7 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
     PROCESS_INFORMATION process = {0};
     if (!CreateProcessW(executable, command, NULL, NULL, TRUE,
                          CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                         NULL, NULL, &startup.StartupInfo, &process))
+                         environment, NULL, &startup.StartupInfo, &process))
         goto fail;
     l->process = process.hProcess;
     CloseHandle(process.hThread);
@@ -414,7 +511,8 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
     startup.lpAttributeList = NULL;
     attributes_ready = false;
     win_close(&input); win_close(&output); win_close(&error_output);
-    free(command); free(executable);
+    win_close(&child_stop);
+    free(command); free(executable); free(environment);
     command = executable = NULL;
     atomic_store(&l->reader_finished, false);
     l->reader = (HANDLE)_beginthreadex(NULL, 0, win_reader, l, 0, NULL);
@@ -427,16 +525,20 @@ ph_hid_link *ph_hid_link_start(char *const argv[], ph_hid_link_status_fn on_stat
     return l;
 fail:
     PH_LOGE("couldn't start Bluetooth helper (Windows error %lu)", GetLastError());
+    if (security)
+        LocalFree(security);
     if (attributes_ready)
         DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
     win_close(&input); win_close(&output); win_close(&error_output);
+    win_close(&child_stop);
     if (l) {
         win_close(&l->to_helper); win_close(&l->from_helper);
         win_close(&l->write_event); win_close(&l->read_event);
+        win_close(&l->stop_event);
         free(l);
     }
-    free(command); free(executable);
+    free(command); free(executable); free(environment);
     return NULL;
 }
 

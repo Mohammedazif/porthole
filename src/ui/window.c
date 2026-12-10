@@ -59,8 +59,12 @@ struct ph_window {
     bool desktop_resize;
     Uint64 next_scale_check;
     ph_workspace *workspace;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
     ph_accessibility *accessibility;
+#endif
+    ph_workspace_control *accessible_controls;
+    int accessible_count, chrome_focus;
+#ifdef _WIN32
     HWND hwnd;
     HICON small_icon, large_icon;
     BOOL (WINAPI *is_arranged)(HWND);
@@ -78,6 +82,7 @@ struct ph_window {
     uint64_t action_item;
     char incoming_file[128];
     uint64_t incoming_bytes, incoming_size;
+    uint64_t sending_id, receiving_id;
     int settings_width, windowed_pane_width, pane_expansion, rail_expansion;
     int full_settings_width, full_transfers_width;
     int settings_height_expansion; /* extra height Settings added, removed on close */
@@ -101,12 +106,13 @@ struct ph_window {
     char snip_note[96];
     ph_snip_request snip_request;
     unsigned snip_request_serial;
+    ph_rect snip_request_area;
     unsigned unread_files;
     char unread_key[80];
     SDL_Texture *texture;
     int tex_w, tex_h;
     SDL_YUV_CONVERSION_MODE yuv_mode;
-    bool has_picture;
+    bool has_picture, picture_presented;
     SDL_Rect screen;          /* phone-screen part of the texture */
     int fit_w, fit_h;         /* screen size the window was last fitted to */
     int pending_w, pending_h; /* a different size waiting to settle */
@@ -150,7 +156,6 @@ struct ph_window {
     int transfer_percent;
     int sized_w, sized_h; /* window size after the last aspect fit */
     Uint64 aspect_resize_at;
-    bool transfer_cancel;
     Uint64 copied_until;
     int modal_scroll, modal_max_scroll;
     int chrome_hover;
@@ -173,8 +178,12 @@ static void set_minimum_size(ph_window *w, SDL_Rect usable);
 static void update_minimum_size(ph_window *w);
 static ph_window_insets frame_insets(SDL_Window *window);
 static SDL_HitTestResult hit_edges(SDL_Window *window, const SDL_Point *p, void *data);
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
+static bool accessible_action(void *context, const ph_workspace_control *control,
+                              bool focus_only, const char *value);
+#endif
+static void activate_chrome(ph_window *w, int action);
 #ifdef _WIN32
-static void accessible_action(void *context);
 static bool install_native_caption(ph_window *w);
 static LRESULT CALLBACK native_caption_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
                                              UINT_PTR id, DWORD_PTR context);
@@ -213,7 +222,6 @@ enum {
     CHROME_COPY,
     CHROME_NEW_CODE,
     CHROME_SETTINGS,
-    CHROME_CANCEL,
     CHROME_STOP_RECORDING,
     CHROME_DISMISS_STATS,
     CHROME_RAIL,
@@ -223,8 +231,39 @@ enum {
     CHROME_PANEL,
     CHROME_DIVIDER,
     CHROME_SET = 40,
-    CHROME_ACT = 100
+    CHROME_ACT = 100,
+    CHROME_SETUP_CLOSE = 130,
+    CHROME_SETUP_BACK,
+    CHROME_SETUP_NEXT,
+    CHROME_SNIP_FIRST,
+    CHROME_SNIP_SECOND,
+    CHROME_SNIP_THIRD
 };
+
+static void accessible_chrome(ph_window *w, SDL_Rect bounds, int action, uint64_t revision,
+                              const char *name, const char *value, bool disabled, bool toggle,
+                              bool checked)
+{
+    if (!w->accessible_controls || w->accessible_count >= PH_ACCESSIBILITY_MAX_CONTROLS ||
+        bounds.w <= 0 || bounds.h <= 0)
+        return;
+    ph_workspace_control *control = &w->accessible_controls[w->accessible_count++];
+    *control = (ph_workspace_control){.bounds = bounds, .action = action, .window_action = true,
+                                      .revision = revision, .disabled = disabled, .toggle = toggle,
+                                      .checked = checked, .static_text = action == CHROME_NONE,
+                                      .focused = action && action == w->chrome_focus};
+    SDL_utf8strlcpy(control->name, name, sizeof control->name);
+    if (value)
+        SDL_utf8strlcpy(control->value, value, sizeof control->value);
+}
+
+static void draw_chrome_focus(ph_window *w, SDL_Rect box, int action, SDL_Color color)
+{
+    if (w->chrome_focus == action) {
+        SDL_SetRenderDrawColor(w->renderer, color.r, color.g, color.b, color.a);
+        SDL_RenderDrawRect(w->renderer, &box);
+    }
+}
 
 static int text_height(const char *text, int width, int scale)
 {
@@ -1156,7 +1195,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
 #ifndef _WIN32
         body = "On iPhone: Settings > Bluetooth.\n"
                "Select Porthole under Other Devices.\n\n"
-               "Wait until the controls connect.\n"
+               "Wait for Bluetooth to connect, then choose Next.\n"
                "If pairing fails, forget the old Porthole entry and pair again.";
 #endif
         break;
@@ -1212,7 +1251,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         error = "Screen sharing stopped. Start the broadcast again on your iPhone.";
         break;
     case PH_SETUP_CONTROLS_LOST:
-        error = "Bluetooth controls stopped. Reconnect Bluetooth and verify it in Porthole on your iPhone.";
+        error = "Bluetooth controls stopped. Reconnect Bluetooth, then open Mouse and keyboard in Porthole on your iPhone and tap Verify Bluetooth if available.";
         break;
     case PH_SETUP_CONTROL_TIMEOUT:
         error = "Bluetooth did not acknowledge the pointer movement. Check the connection in Bluetooth setup.";
@@ -1248,7 +1287,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         snprintf(instructions, sizeof instructions,
                  "Open Porthole on your iPhone. Scan this PC’s QR code or select it if it’s saved.\n\n%s"
                  "Select Share screen, then Start Broadcast. Keep both devices on the same Wi-Fi network.",
-                 s->controls ? "Under Settings > Mouse and keyboard, select Verify Bluetooth.\n\n" : "");
+                 s->controls ? "Open Mouse and keyboard and tap Verify Bluetooth if available.\n\n" : "");
         if (w->code_open && w->pull_hint[0]) {
             size_t used = strlen(instructions);
             snprintf(instructions + used, sizeof instructions - used, "\n\n%s · %s",
@@ -1260,6 +1299,7 @@ static void draw_setup(ph_window *w, int width, int height, int top)
         snprintf(instructions, sizeof instructions,
                  "On iPhone: Settings > Bluetooth.\n"
                  "Select %s under Other Devices and accept the Windows pairing prompt.\n\n"
+                 "Wait for Bluetooth to connect, then choose Next.\n"
                  "If pairing fails, remove the old entry on both devices and pair again.", pc);
         body = instructions;
 #endif
@@ -1292,11 +1332,28 @@ static void draw_setup(ph_window *w, int width, int height, int top)
                        : s->calibrating ? "Wait"
                        : s->step == PH_SETUP_CALIBRATE && !s->calibrated
                              ? s->error != PH_SETUP_OK ? "Retry check" : "Start" : "Next";
-    const char *labels[] = {NULL, "Back", next};
+    const char *labels[] = {"Close setup", "Back", next};
+    accessible_chrome(w, (SDL_Rect){margin, top + 22, content_width, title_y + badge - top - 22},
+                      CHROME_NONE, (uint64_t)s->step, heading, title, false, false, false);
+    if (body[0])
+        accessible_chrome(w, viewport, CHROME_NONE, (uint64_t)s->step, "Setup instructions", body,
+                          false, false, false);
+    if (error[0])
+        accessible_chrome(w, viewport, CHROME_NONE, (uint64_t)s->step, "Setup error", error,
+                          false, false, false);
+    if (status[0])
+        accessible_chrome(w, viewport, CHROME_NONE, (uint64_t)s->step, "Setup status", status,
+                          false, false, false);
     dismiss_icon(w->renderer, buttons[0], ui.accent_line);
     for (int i = 1; i < 3; i++)
         draw_button(w, buttons[i], labels[i], i == 2,
                     i == 2 && primary == PH_SETUP_ACTION_NONE, false);
+    for (int i = 0; i < 3; i++) {
+        int action = CHROME_SETUP_CLOSE + i;
+        accessible_chrome(w, buttons[i], action, (uint64_t)s->step, labels[i], NULL,
+                          i == 2 && primary == PH_SETUP_ACTION_NONE, false, false);
+        draw_chrome_focus(w, buttons[i], action, ui.accent_line);
+    }
 
 }
 
@@ -1345,6 +1402,13 @@ static void draw_diagnostics(ph_window *w, int width, int height, int top)
                   12 + text_height(note, inner, 1);
     if (panel_h > height - top - 2 * margin) panel_h = height - top - 2 * margin;
     SDL_Rect panel = {margin, top + margin, width - 2 * margin, panel_h};
+    accessible_chrome(w, panel, CHROME_NONE, 0, "Connection statistics", note,
+                      false, false, false);
+    for (size_t index = 0; index < SDL_arraysize(lines); index++)
+        accessible_chrome(w, panel, CHROME_NONE, 0, lines[index], NULL, false, false, false);
+    SDL_Rect close = {width - 58, top + 20, 28, 28};
+    accessible_chrome(w, close, CHROME_DISMISS_STATS, 0, "Close connection statistics", NULL,
+                      false, false, false);
     rounded(w->renderer, panel, 9, ui.edge);
     rounded(w->renderer, (SDL_Rect){panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2}, 8,
             ui.surface);
@@ -1362,7 +1426,8 @@ static void draw_diagnostics(ph_window *w, int width, int height, int top)
     y = left > right ? left : right;
     draw_text(w->renderer, note, clip.x, y + 12, inner, 1, ui.muted);
     SDL_RenderSetClipRect(w->renderer, NULL);
-    dismiss_icon(w->renderer, (SDL_Rect){width - 58, top + 20, 28, 28}, ui.accent_line);
+    dismiss_icon(w->renderer, close, ui.accent_line);
+    draw_chrome_focus(w, close, CHROME_DISMISS_STATS, ui.accent_line);
 }
 
 #ifdef _WIN32
@@ -1666,8 +1731,6 @@ static int chrome_at(const ph_window *w, int win_w, int win_h, int x, int y)
                 return CHROME_TAB_FILES;
             if (SDL_PointInRect(&point, &t.clip))
                 return CHROME_TAB_CLIP;
-            if (!w->transfer_tab && w->transfer_active[0] && SDL_PointInRect(&point, &t.cancel))
-                return CHROME_CANCEL;
             return CHROME_PANEL;
         }
     }
@@ -2030,6 +2093,7 @@ static void draw_bar(ph_window *w, int width, int height)
             SDL_RenderSetClipRect(w->renderer, &name_clip);
             draw_text(w->renderer, who, name_x, name_y, 160, name_font, ui.ink);
             SDL_RenderSetClipRect(w->renderer, NULL);
+            accessible_chrome(w, name_clip, CHROME_NONE, 0, "Screen status", who, false, false, false);
         }
         if (w->recording) {
             SDL_Rect stop = {stop_x, 3, 28, 26};
@@ -2039,6 +2103,11 @@ static void draw_bar(ph_window *w, int width, int height)
             if (recording_label)
                 draw_text(w->renderer, "Recording", stop.x - 66, 8, 66, PH_TEXT(11, PH_FONT_MEDIUM),
                           ui.ink);
+            if (!w->setup.visible && !w->diagnostics_visible) {
+                accessible_chrome(w, stop, CHROME_STOP_RECORDING, 0, "Stop recording", NULL,
+                                  false, false, false);
+                draw_chrome_focus(w, stop, CHROME_STOP_RECORDING, ui.ink);
+            }
         }
         bool transfers_active = w->settings_visible ? w->page == PH_WORKSPACE_HISTORY : w->transfers_open;
         bool transfers_hot = w->chrome_hover == CHROME_TRANSFERS;
@@ -2046,6 +2115,16 @@ static void draw_bar(ph_window *w, int width, int height)
         bar_toggle(w->renderer, transfers, 2, transfers_active, transfers_hot, &ui);
         bar_toggle(w->renderer, gear, 0, w->settings_visible && w->page == PH_WORKSPACE_HOME,
                    w->chrome_hover == CHROME_SETTINGS, &ui);
+        if (!w->setup.visible && !w->diagnostics_visible) {
+            accessible_chrome(w, gear, CHROME_SETTINGS, 0, "Settings", NULL, false, true,
+                              w->settings_visible && w->page == PH_WORKSPACE_HOME);
+            accessible_chrome(w, transfers, CHROME_TRANSFERS, 0, "File transfers", NULL, false, true,
+                              transfers_active);
+            accessible_chrome(w, rail, CHROME_RAIL, 0, "Phone controls", NULL, false, true, w->rail_open);
+            draw_chrome_focus(w, gear, CHROME_SETTINGS, ui.ink);
+            draw_chrome_focus(w, transfers, CHROME_TRANSFERS, ui.ink);
+            draw_chrome_focus(w, rail, CHROME_RAIL, ui.ink);
+        }
         if (w->transfers_unseen && !transfers_active) {
             rounded(w->renderer, (SDL_Rect){transfers.x + transfers.w - 10, transfers.y + 1, 10, 10}, 5,
                     transfers_hot ? ui.hover : ui.bar);
@@ -2074,6 +2153,9 @@ static void draw_bar(ph_window *w, int width, int height)
     for (int i = 0; i < 3; i++) {
         int kind = i + CHROME_MIN;
         draw_caption_button(w->renderer, kind, caption[i], hover == kind, restore, ui.ink, ui.hover);
+        const char *label = i == 0 ? "Minimize" : i == 2 ? "Close" : restore ? "Restore" : "Maximize";
+        accessible_chrome(w, caption[i], kind, 0, label, NULL, false, false, false);
+        draw_chrome_focus(w, caption[i], kind, ui.ink);
     }
     if (!live || !dark)
         rounded(w->renderer, (SDL_Rect){0, PH_WINDOW_BAR_PX - 1, width, 1}, 0, ui.divider);
@@ -2309,8 +2391,11 @@ ph_window *ph_window_create(const char *title)
                     (info.flags & SDL_RENDERER_ACCELERATED) ? "gpu" : "software");
     }
     w->workspace = ph_workspace_create();
-#ifdef _WIN32
+    w->accessible_controls = calloc(PH_ACCESSIBILITY_MAX_CONTROLS, sizeof *w->accessible_controls);
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
     w->accessibility = ph_accessibility_attach(w->window, accessible_action, w);
+#endif
+#ifdef _WIN32
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     if (SDL_GetWindowWMInfo(w->window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
@@ -2761,12 +2846,13 @@ void ph_window_show_transfers(ph_window *w)
     toggle_transfers(w);
 }
 
-bool ph_window_take_cancel(ph_window *w)
+void ph_window_set_transfer_identity(ph_window *w, uint64_t sending_id, uint64_t receiving_id)
 {
-    if (!w || !w->transfer_cancel)
-        return false;
-    w->transfer_cancel = false;
-    return true;
+    if (!w || (w->sending_id == sending_id && w->receiving_id == receiving_id))
+        return;
+    w->sending_id = sending_id;
+    w->receiving_id = receiving_id;
+    ph_window_redraw(w);
 }
 
 void ph_window_set_share_available(ph_window *w, bool available)
@@ -2804,6 +2890,12 @@ void ph_window_set_history_profile(ph_window *w, const char *profile)
         snprintf(key, sizeof key, "unread-%s", profile);
     if (!strcmp(key, w->unread_key))
         return;
+    w->sending_id = w->receiving_id = 0;
+    if (w->workspace_action == PH_WORKSPACE_CANCEL_SEND ||
+        w->workspace_action == PH_WORKSPACE_CANCEL_RECEIVE || w->workspace_action == PH_WORKSPACE_DEQUEUE) {
+        w->workspace_action = PH_WORKSPACE_NONE;
+        w->action_item = 0;
+    }
     snprintf(w->unread_key, sizeof w->unread_key, "%s", key);
     char value[24];
     unsigned count;
@@ -2815,14 +2907,41 @@ void ph_window_set_history_profile(ph_window *w, const char *profile)
     ph_window_redraw(w);
 }
 
+static bool received_history_visible(const ph_window *w)
+{
+    Uint32 flags = SDL_GetWindowFlags(w->window);
+    return (flags & SDL_WINDOW_INPUT_FOCUS) && !(flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) &&
+           w->workspace_drawn && !w->setup.visible && !w->help_visible && !w->diagnostics_visible &&
+           !w->snip_open && ph_workspace_received_list_visible(w->workspace);
+}
+
 void ph_window_note_received(ph_window *w, unsigned files)
 {
-    if (!w || !files || w->page == PH_WORKSPACE_HISTORY)
+    if (!w || !files || received_history_visible(w))
         return;
     w->unread_files = SDL_min(w->unread_files + SDL_min(files, 999u), 999u);
     w->transfers_unseen = true;
     save_unread(w);
     ph_window_redraw(w);
+}
+
+void ph_window_note_received_for(ph_window *w, const char *profile, unsigned files)
+{
+    if (!w || !profile || !files || strlen(profile) != 64 || strspn(profile, "0123456789abcdef") != 64)
+        return;
+    char key[sizeof w->unread_key];
+    snprintf(key, sizeof key, "unread-%s", profile);
+    if (!strcmp(key, w->unread_key)) {
+        ph_window_note_received(w, files);
+        return;
+    }
+    char value[24];
+    unsigned count = 0;
+    if (!ph_config_read_line(key, value, sizeof value) || sscanf(value, "%u", &count) != 1)
+        count = 0;
+    snprintf(value, sizeof value, "%u", SDL_min(SDL_min(count, 999u) + SDL_min(files, 999u), 999u));
+    if (!ph_config_write_line(key, value))
+        PH_LOGW("Could not save the unread file count");
 }
 
 static void mark_received_read(ph_window *w)
@@ -2841,7 +2960,6 @@ void ph_window_open_received_history(ph_window *w)
     ph_workspace_open_history(w->workspace, true);
     w->diagnostics_visible = false;
     w->help_visible = false;
-    mark_received_read(w);
     open_view(w, PH_WORKSPACE_HISTORY, w->settings_visible || mirror_chrome(w),
               ph_workspace_current_section(w->workspace));
 }
@@ -3330,40 +3448,68 @@ static void track_size(ph_window *w, int sw, int sh)
     }
 }
 
-void ph_window_present(ph_window *w, const AVFrame *f, const ph_rect *screen)
+bool ph_window_present(ph_window *w, const AVFrame *f, const ph_rect *screen)
 {
+    if (!w)
+        return false;
+    w->picture_presented = false;
+    if (!f || !screen || !f->data[0] || !f->data[1] || !f->data[2] ||
+        (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
+        screen->w <= 0 || screen->h <= 0 || screen->x < 0 || screen->y < 0 ||
+        f->width < screen->w || f->height < screen->h ||
+        screen->x > f->width - screen->w || screen->y > f->height - screen->h)
+        return false;
     SDL_YUV_CONVERSION_MODE mode = yuv_mode_for(f);
-
-    if (!w->texture || f->width != w->tex_w || f->height != w->tex_h || mode != w->yuv_mode) {
-        if (w->texture)
-            SDL_DestroyTexture(w->texture);
+    SDL_Texture *texture = w->texture;
+    bool replace = !texture || f->width != w->tex_w || f->height != w->tex_h || mode != w->yuv_mode;
+    if (replace) {
         SDL_SetYUVConversionMode(mode); /* applies to textures created after this call */
-        w->texture = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_IYUV,
-                                       SDL_TEXTUREACCESS_STREAMING, f->width, f->height);
-        if (!w->texture) {
+        texture = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING,
+                                    f->width, f->height);
+        if (!texture) {
             PH_LOGE("couldn't create a %dx%d video texture: %s", f->width, f->height,
                     SDL_GetError());
-            w->tex_w = w->tex_h = 0;
-            return;
+            if (w->texture)
+                SDL_SetYUVConversionMode(w->yuv_mode);
+            return false;
         }
+    }
+    if (SDL_UpdateYUVTexture(texture, NULL, f->data[0], f->linesize[0], f->data[1],
+                             f->linesize[1], f->data[2], f->linesize[2]) != 0) {
+        if (replace) {
+            SDL_DestroyTexture(texture);
+            if (w->texture)
+                SDL_SetYUVConversionMode(w->yuv_mode);
+        }
+        return false;
+    }
+    if (replace) {
+        if (w->texture)
+            SDL_DestroyTexture(w->texture);
+        w->texture = texture;
         w->tex_w = f->width;
         w->tex_h = f->height;
         w->yuv_mode = mode;
     }
-    SDL_UpdateYUVTexture(w->texture, NULL, f->data[0], f->linesize[0], f->data[1], f->linesize[1],
-                         f->data[2], f->linesize[2]);
     w->screen.x = screen->x;
     w->screen.y = screen->y;
     w->screen.w = screen->w;
     w->screen.h = screen->h;
     bool first_picture = !w->has_picture;
     w->has_picture = true;
+    w->clear_after_snip = false;
     if (first_picture && w->rail_open)
         update_minimum_size(w);
     /* The window keeps its size while a snip holds the earlier picture. */
     if (!w->pairing_visible && !w->snip_open)
         track_size(w, screen->w, screen->h);
     ph_window_redraw(w);
+    return true;
+}
+
+bool ph_window_picture_presented(const ph_window *w)
+{
+    return w && w->picture_presented;
 }
 
 void ph_window_tick(ph_window *w)
@@ -3628,6 +3774,11 @@ static void draw_controls(ph_window *w, int x, int height, const chrome_colors *
         if (i == RAIL_FULLSCREEN || i == RAIL_VOLUME_UP || i == RAIL_FEED)
             rounded(w->renderer, (SDL_Rect){x + 18, box.y - box.h / 5, RAIL_W - 36, 1}, 0, ui->divider);
         draw_action_icon(w->renderer, i, box, on ? ui->accent_text : ui->accent_line);
+        if (!w->setup.visible && !w->diagnostics_visible) {
+            accessible_chrome(w, box, CHROME_ACT + i, 0, action_names[i], action_keys[i],
+                              false, i == RAIL_FULLSCREEN || i == RAIL_FEED || i == RAIL_SNIP, on);
+            draw_chrome_focus(w, box, CHROME_ACT + i, ui->ink);
+        }
     }
 }
 
@@ -3677,6 +3828,11 @@ static void draw_transfers(ph_window *w, int width, int height)
         int font = PH_TEXT(12, selected ? PH_FONT_MEDIUM : PH_FONT_REGULAR);
         draw_text(r, label, tab.x + (tab.w - ph_text_width(label, font)) / 2, tab.y + 5,
                   tab.w - 8, font, selected ? colors->ink : colors->muted);
+        if (!w->setup.visible && !w->diagnostics_visible) {
+            int action = i ? CHROME_TAB_CLIP : CHROME_TAB_FILES;
+            accessible_chrome(w, tab, action, 0, label, NULL, false, true, selected);
+            draw_chrome_focus(w, tab, action, colors->ink);
+        }
     }
     if (w->workspace || w->transfer_tab)
         return;
@@ -3704,9 +3860,6 @@ static void draw_transfers(ph_window *w, int width, int height)
         file_tile(r, t.card.x + 14, t.card.y + 12, name);
         draw_line_fit(r, name, t.card.x + 52, t.card.y + 10, t.card.w - 52 - 76, 1, color_text);
         draw_text(r, status, t.card.x + 52, t.card.y + 30, t.card.w - 120, 1, color_muted);
-        rounded(r, t.cancel, 6, w->chrome_hover == CHROME_CANCEL ? color_line : color_ground);
-        draw_text(r, "Cancel", t.cancel.x + (t.cancel.w - ph_text_width("Cancel", 1)) / 2,
-                  t.cancel.y + 3, t.cancel.w, 1, color_text);
         rounded(r, (SDL_Rect){t.card.x + 14, t.card.y + t.card.h - 14, track, 4}, 2, color_line);
         if (b > a)
             rounded(r, (SDL_Rect){t.card.x + 14 + a, t.card.y + t.card.h - 14, b - a, 4}, 2, color_text);
@@ -3897,6 +4050,8 @@ static void draw_workspace(ph_window *w, SDL_Rect area, ph_workspace_view page)
     snprintf(live.incoming_file, sizeof live.incoming_file, "%s", w->incoming_file);
     live.incoming_bytes = w->incoming_bytes;
     live.incoming_size = w->incoming_size;
+    live.receiving_id = w->receiving_id;
+    live.sending_id = w->sending_id;
     snprintf(live.active_file, sizeof live.active_file, "%s", w->transfer_active);
     snprintf(live.detail, sizeof live.detail, "%s", w->control_detail);
     ph_workspace_draw(w->workspace, w->renderer, area, page, &live);
@@ -4077,6 +4232,8 @@ static void draw_snip(ph_window *w, int width, int height)
         draw_text(w->renderer, label, buttons[i].x + (buttons[i].w - tw) / 2,
                   buttons[i].y + (buttons[i].h - ph_text_line_height(font)) / 2, tw + 2, font,
                   primary ? color_stage : enabled ? color_on_ink : color_stage_muted);
+        accessible_chrome(w, buttons[i], CHROME_SNIP_FIRST + i, w->snip.serial, label, NULL,
+                          !enabled, false, false);
     }
     const char *note = w->snip_note[0] ? w->snip_note
                        : !w->snip_text ? "Text selection needs Tesseract on this PC." : NULL;
@@ -4153,8 +4310,19 @@ static void snip_select_all_text(ph_window *w)
 
 static void snip_request(ph_window *w, ph_snip_request request)
 {
+    ph_rect area = {0};
+    if (request == PH_SNIP_COPY_IMAGE || request == PH_SNIP_READ_TEXT || request == PH_SNIP_COPY_ALL_TEXT) {
+        ph_snip selection = w->snip;
+        if (!ph_snip_has_selection(&selection))
+            ph_snip_select_all(&selection);
+        if (!ph_snip_crop(&selection, &area)) {
+            ph_window_snip_note(w, "Choose a larger area.", false);
+            return;
+        }
+    }
     w->snip_request = request;
     w->snip_request_serial = w->snip.serial;
+    w->snip_request_area = area;
 }
 
 static void snip_activate(ph_window *w, int button)
@@ -4379,14 +4547,9 @@ ph_snip_request ph_window_take_snip(ph_window *w, ph_rect *area, unsigned *seria
     w->snip_request = PH_SNIP_NONE;
     if (serial)
         *serial = w->snip_request_serial;
-    if ((request == PH_SNIP_COPY_IMAGE || request == PH_SNIP_READ_TEXT ||
-         request == PH_SNIP_COPY_ALL_TEXT) && area &&
-        !ph_snip_crop(&w->snip, area)) {
-        ph_snip whole = w->snip;
-        ph_snip_select_all(&whole);
-        if (!ph_snip_crop(&whole, area))
-            return PH_SNIP_CANCEL;
-    }
+    if (area && (request == PH_SNIP_COPY_IMAGE || request == PH_SNIP_READ_TEXT ||
+                 request == PH_SNIP_COPY_ALL_TEXT))
+        *area = w->snip_request_area;
     return request;
 }
 
@@ -4426,6 +4589,9 @@ void ph_window_snip_note(ph_window *w, const char *note, bool reading)
 void ph_window_redraw(ph_window *w)
 {
     int out_w, out_h, top, width, height;
+    bool drew_picture = false;
+    w->picture_presented = false;
+    w->accessible_count = 0;
 
     bool dark = ph_workspace_dark(w->workspace);
     if (w->dark != dark) {
@@ -4460,7 +4626,9 @@ void ph_window_redraw(ph_window *w)
             SDL_Rect dst = fit_rect(pic_out_w, content.h - footer, source.w, source.h);
             paint(w->renderer, content, 11, 12, 13, 255);
             dst.y += top;
-            SDL_RenderCopy(w->renderer, w->snip_open ? w->snip_texture : w->texture, &source, &dst);
+            drew_picture = dst.w > 0 && dst.h > 0 &&
+                           SDL_RenderCopy(w->renderer, w->snip_open ? w->snip_texture : w->texture,
+                                          &source, &dst) == 0;
         }
     }
     /* Draw chrome in window points so text, spacing and hit areas agree on
@@ -4521,10 +4689,36 @@ void ph_window_redraw(ph_window *w)
     if (chrome_visible(w))
         draw_bar(w, width, height);
     SDL_RenderSetScale(w->renderer, 1, 1);
-#ifdef _WIN32
-    ph_accessibility_update(w->accessibility, w->workspace_drawn ? w->workspace : NULL);
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
+    if (w->accessible_controls && w->workspace_drawn && !w->setup.visible && !w->diagnostics_visible) {
+        int count = ph_workspace_accessible_count(w->workspace);
+        for (int i = 0; i < count && w->accessible_count < PH_ACCESSIBILITY_MAX_CONTROLS; i++) {
+            ph_workspace_control *entry = &w->accessible_controls[w->accessible_count];
+            if (ph_workspace_accessible_control(w->workspace, i, entry)) {
+                if (w->chrome_focus)
+                    entry->focused = false;
+                w->accessible_count++;
+            }
+        }
+    }
+    ph_accessibility_update(w->accessibility, w->accessible_controls, w->accessible_count);
 #endif
     SDL_RenderPresent(w->renderer);
+    if (received_history_visible(w))
+        mark_received_read(w);
+    w->picture_presented = drew_picture && !w->help_visible && !w->diagnostics_visible &&
+                           !w->setup.visible && !w->snip_open &&
+                           !(SDL_GetWindowFlags(w->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+}
+
+void ph_window_pump_accessibility(ph_window *w)
+{
+#ifdef PH_HAVE_ATK
+    if (w)
+        ph_accessibility_pump(w->accessibility);
+#else
+    (void)w;
+#endif
 }
 
 void ph_window_clear(ph_window *w)
@@ -4613,8 +4807,6 @@ static void dispatch_workspace_action(ph_window *w)
         break;
     case PH_WORKSPACE_HISTORY_OPEN:
     case PH_WORKSPACE_CLIPBOARD_OPEN:
-        if (action == PH_WORKSPACE_HISTORY_OPEN)
-            mark_received_read(w);
         open_view(w, action == PH_WORKSPACE_HISTORY_OPEN ? PH_WORKSPACE_HISTORY : PH_WORKSPACE_CLIPBOARD,
                   w->settings_visible || mirror_chrome(w), ph_workspace_current_section(w->workspace));
         break;
@@ -4681,9 +4873,6 @@ static void dispatch_workspace_action(ph_window *w)
         break;
     case PH_WORKSPACE_TOOLBAR:
         toggle_toolbar(w);
-        break;
-    case PH_WORKSPACE_CANCEL_SEND:
-        w->transfer_cancel = true;
         break;
     case PH_WORKSPACE_QUIT:
         w->pending_action = PH_WINDOW_ACTION_QUIT;
@@ -4923,11 +5112,40 @@ static LRESULT CALLBACK native_caption_proc(HWND window, UINT message, WPARAM wp
     return DefSubclassProc(window, message, wp, lp);
 }
 
-static void accessible_action(void *context)
+#endif
+
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
+static bool accessible_action(void *context, const ph_workspace_control *control,
+                              bool focus_only, const char *value)
 {
     ph_window *w = context;
+    if (SDL_GetWindowFlags(w->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
+        return false;
+    if (control->window_action) {
+        for (int i = 0; i < w->accessible_count; i++) {
+            const ph_workspace_control *current = &w->accessible_controls[i];
+            if (!current->window_action || current->disabled || current->static_text ||
+                current->action != control->action || current->revision != control->revision ||
+                strcmp(current->name, control->name))
+                continue;
+            int action = current->action;
+            w->chrome_focus = focus_only ? action : CHROME_NONE;
+            if (w->snip_open && action >= CHROME_SNIP_FIRST && action <= CHROME_SNIP_THIRD)
+                w->snip_focus = action - CHROME_SNIP_FIRST + 1;
+            if (!focus_only)
+                activate_chrome(w, action);
+            ph_window_redraw(w);
+            return true;
+        }
+        return false;
+    }
+    if (!w->workspace_drawn || w->setup.visible || w->diagnostics_visible ||
+        !ph_workspace_accessible_invoke(w->workspace, control, focus_only, value))
+        return false;
+    w->chrome_focus = CHROME_NONE;
     dispatch_workspace_action(w);
     ph_window_redraw(w);
+    return true;
 }
 #endif
 
@@ -4995,6 +5213,180 @@ static bool pane_resize_event(ph_window *w, const SDL_Event *event)
     return motion && hovered;
 }
 
+static void activate_chrome(ph_window *w, int hit)
+{
+    if (hit == CHROME_SETUP_CLOSE)
+        push_shortcut(w, SDL_SCANCODE_ESCAPE, KMOD_NONE);
+    else if (hit == CHROME_SETUP_BACK)
+        push_shortcut(w, SDL_SCANCODE_BACKSPACE, KMOD_NONE);
+    else if (hit == CHROME_SETUP_NEXT)
+        push_shortcut(w, SDL_SCANCODE_RETURN, KMOD_NONE);
+    else if (hit >= CHROME_SNIP_FIRST && hit <= CHROME_SNIP_THIRD)
+        snip_activate(w, hit - CHROME_SNIP_FIRST);
+    else if (hit == CHROME_MIN) {
+        w->chrome_hover = CHROME_NONE;
+        w->fullscreen_chrome = false;
+        SDL_MinimizeWindow(w->window);
+    } else if (hit == CHROME_STOP_RECORDING)
+        w->workspace_action = PH_WORKSPACE_RECORD;
+    else if (hit == CHROME_DISMISS_STATS)
+        ph_window_toggle_diagnostics(w);
+    else if (hit == CHROME_ACT + RAIL_FULLSCREEN ||
+             (hit == CHROME_MAX && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))) {
+        w->workspace_action = PH_WORKSPACE_FULLSCREEN;
+        w->fullscreen_chrome = false;
+        w->chrome_hover = CHROME_NONE;
+    }
+    else if (hit == CHROME_MAX)
+        toggle_zoom(w->window);
+    else if (hit == CHROME_COPY && w->pull_hint[0]) {
+        if (SDL_SetClipboardText(w->pull_hint) == 0) w->copied_until = SDL_GetTicks64() + 1800;
+        ph_window_redraw(w);
+    }
+    else if (hit == CHROME_NEW_CODE && w->pull_hint[0]) {
+        w->new_code = true;
+        ph_window_redraw(w);
+    }
+    else if (hit == CHROME_SETTINGS) {
+        if (w->settings_visible && w->page == PH_WORKSPACE_HOME)
+            close_view(w);
+        else
+            ph_window_open_settings(w);
+        w->modal_scroll = 0;
+        ph_window_redraw(w);
+    }
+    else if (hit >= CHROME_SET && hit < CHROME_SET + SET_ROWS * 2) {
+        int row = (hit - CHROME_SET) / 2, side = (hit - CHROME_SET) % 2;
+        switch (row) {
+        case SET_POINTER:
+            if (w->relative) {
+                w->relative = false;
+                w->pending_action = PH_WINDOW_ACTION_POINTER_MODE;
+            }
+            break;
+        case SET_WHEEL:
+            if (w->feed_on != (side == 1)) {
+                w->feed_on = side == 1;
+                w->pending_action = PH_WINDOW_ACTION_FEED;
+            }
+            break;
+        case SET_PAUSE:
+            w->paused = !w->paused;
+            w->pending_action = PH_WINDOW_ACTION_PAUSE;
+            break;
+        case SET_GUIDE:
+            push_shortcut(w, SDL_SCANCODE_F2, KMOD_NONE);
+            break;
+        case SET_CTRL:
+            w->ctrl_command = !w->ctrl_command;
+            w->pending_action = PH_WINDOW_ACTION_SAVE;
+            break;
+        case SET_MEDIA:
+            w->media_keys = !w->media_keys;
+            w->pending_action = PH_WINDOW_ACTION_SAVE;
+            break;
+        case SET_BLUR:
+            w->release_blur = !w->release_blur;
+            w->pending_action = PH_WINDOW_ACTION_SAVE;
+            break;
+        case SET_SOUND:
+            w->sound_on = !w->sound_on;
+            w->pending_action = PH_WINDOW_ACTION_MUTE;
+            break;
+        case SET_SAVE:
+            if (side == 1)
+                w->pending_action = PH_WINDOW_ACTION_PICK_FOLDER;
+            else if (w->save_custom)
+                w->pending_action = PH_WINDOW_ACTION_SAVE_DOWNLOADS;
+            break;
+        case SET_COPY:
+            if (w->pull_hint[0] && SDL_SetClipboardText(w->pull_hint) == 0)
+                w->copied_until = SDL_GetTicks64() + 1800;
+            break;
+        case SET_FORGET:
+            w->pending_action = PH_WINDOW_ACTION_FORGET;
+            break;
+        case SET_QUIT:
+            w->pending_action = PH_WINDOW_ACTION_QUIT;
+            break;
+        }
+        ph_window_redraw(w);
+    }
+    else if (hit == CHROME_SETUP)
+        push_shortcut(w, SDL_SCANCODE_F2, KMOD_NONE);
+    else if (hit == CHROME_HELP)
+        push_shortcut(w, SDL_SCANCODE_F1, KMOD_NONE);
+    else if (hit == CHROME_STATS)
+        push_shortcut(w, SDL_SCANCODE_F3, KMOD_NONE);
+    else if (hit == CHROME_RAIL)
+        toggle_toolbar(w);
+    else if (hit == CHROME_TRANSFERS) {
+        if (w->settings_visible && w->page == PH_WORKSPACE_HISTORY) {
+            close_view(w);
+        } else if (w->settings_visible) {
+            open_view(w, PH_WORKSPACE_HISTORY, true, ph_workspace_current_section(w->workspace));
+        } else {
+            toggle_transfers(w);
+        }
+    }
+    else if (hit == CHROME_TAB_FILES || hit == CHROME_TAB_CLIP) {
+        w->transfer_tab = hit == CHROME_TAB_CLIP;
+        ph_window_redraw(w);
+    }
+    else if (hit >= CHROME_ACT && hit < CHROME_ACT + RAIL_ACTIONS) {
+        w->workspace_action = PH_WORKSPACE_PHONE_SHORTCUT;
+        w->action_item = action_shortcuts[hit - CHROME_ACT];
+    }
+    else if (hit == CHROME_CLOSE) {
+        if (w->workspace) {
+            w->workspace_action = PH_WORKSPACE_HIDE;
+            return;
+        }
+        SDL_Event quit;
+        SDL_zero(quit);
+        quit.type = SDL_QUIT;
+        SDL_PushEvent(&quit);
+    }
+}
+
+static bool modal_chrome_key(ph_window *w, const SDL_KeyboardEvent *event)
+{
+    SDL_Scancode key = event->keysym.scancode;
+    if (key == SDL_SCANCODE_TAB && !(event->keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI))) {
+        if (event->type == SDL_KEYDOWN && !event->repeat) {
+            int actions[3], count = 0, focus = -1;
+            for (int i = 0; i < w->accessible_count && count < (int)SDL_arraysize(actions); ++i) {
+                const ph_workspace_control *item = &w->accessible_controls[i];
+                bool target = w->setup.visible ? item->action >= CHROME_SETUP_CLOSE && item->action <= CHROME_SETUP_NEXT
+                                               : item->action == CHROME_DISMISS_STATS;
+                if (!target || item->disabled || item->static_text)
+                    continue;
+                if (w->chrome_focus == item->action)
+                    focus = count;
+                actions[count++] = item->action;
+            }
+            if (count) {
+                int next = event->keysym.mod & KMOD_SHIFT ? (focus <= 0 ? count - 1 : focus - 1)
+                                                         : (focus + 1) % count;
+                w->chrome_focus = actions[next];
+                ph_window_redraw(w);
+            }
+        }
+        return true;
+    }
+    if (w->chrome_focus && (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER ||
+                            key == SDL_SCANCODE_SPACE)) {
+        if (event->type == SDL_KEYDOWN && !event->repeat) {
+            int action = w->chrome_focus;
+            w->chrome_focus = CHROME_NONE;
+            activate_chrome(w, action);
+            ph_window_redraw(w);
+        }
+        return true;
+    }
+    return false;
+}
+
 bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
 {
     int win_w = 1, win_h = 1, x, y, hit;
@@ -5011,8 +5403,11 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
             snip_text_cursor(w, false);
         if (w->snip_open && cancel_press) {
             w->snip_word_drag = false;
+            w->snip.dragging = false;
             w->snip_press = 0;
         }
+        if (cancel_press)
+            w->chrome_focus = CHROME_NONE;
         if (cancel_press && w->chrome_down) {
             w->chrome_down = w->chrome_drag = false;
             w->chrome_press = CHROME_NONE;
@@ -5042,6 +5437,11 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
     }
     if (w->snip_open && snip_event(w, event))
         return true;
+    if ((w->setup.visible || (w->diagnostics_visible && !w->help_visible)) &&
+        (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) && modal_chrome_key(w, &event->key))
+        return true;
+    if (event->type == SDL_MOUSEBUTTONDOWN)
+        w->chrome_focus = CHROME_NONE;
     if (w->settings_visible && mirror_chrome(w) &&
         (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) &&
         event->key.keysym.scancode == SDL_SCANCODE_RETURN && (event->key.keysym.mod & KMOD_LALT)) {
@@ -5215,139 +5615,10 @@ bool ph_window_chrome_event(ph_window *w, const SDL_Event *event)
     w->chrome_down = false;
     w->chrome_drag = false;
     SDL_CaptureMouse(SDL_FALSE);
-    if (hit == w->chrome_press) {
-        if (hit == CHROME_MIN) {
-            w->chrome_hover = CHROME_NONE;
-            w->fullscreen_chrome = false;
-            SDL_MinimizeWindow(w->window);
-        } else if (hit == CHROME_STOP_RECORDING)
-            w->workspace_action = PH_WORKSPACE_RECORD;
-        else if (hit == CHROME_DISMISS_STATS)
-            ph_window_toggle_diagnostics(w);
-        else if (hit == CHROME_ACT + RAIL_FULLSCREEN ||
-                 (hit == CHROME_MAX && (SDL_GetWindowFlags(w->window) & SDL_WINDOW_FULLSCREEN))) {
-            w->workspace_action = PH_WORKSPACE_FULLSCREEN;
-            w->fullscreen_chrome = false;
-            w->chrome_hover = CHROME_NONE;
-        }
-        else if (hit == CHROME_MAX)
-            toggle_zoom(w->window);
-        else if (hit == CHROME_COPY && w->pull_hint[0]) {
-            if (SDL_SetClipboardText(w->pull_hint) == 0) w->copied_until = SDL_GetTicks64() + 1800;
-            ph_window_redraw(w);
-        }
-        else if (hit == CHROME_NEW_CODE && w->pull_hint[0]) {
-            w->new_code = true;
-            ph_window_redraw(w);
-        }
-        else if (hit == CHROME_SETTINGS) {
-            if (w->settings_visible && w->page == PH_WORKSPACE_HOME)
-                close_view(w);
-            else
-                ph_window_open_settings(w);
-            w->modal_scroll = 0;
-            ph_window_redraw(w);
-        }
-        else if (hit == CHROME_CANCEL) {
-            w->transfer_cancel = true;
-            ph_window_redraw(w);
-        }
-        else if (hit >= CHROME_SET && hit < CHROME_SET + SET_ROWS * 2) {
-            int row = (hit - CHROME_SET) / 2, side = (hit - CHROME_SET) % 2;
-            switch (row) {
-            case SET_POINTER:
-                if (w->relative) {
-                    w->relative = false;
-                    w->pending_action = PH_WINDOW_ACTION_POINTER_MODE;
-                }
-                break;
-            case SET_WHEEL:
-                if (w->feed_on != (side == 1)) {
-                    w->feed_on = side == 1;
-                    w->pending_action = PH_WINDOW_ACTION_FEED;
-                }
-                break;
-            case SET_PAUSE:
-                w->paused = !w->paused;
-                w->pending_action = PH_WINDOW_ACTION_PAUSE;
-                break;
-            case SET_GUIDE:
-                push_shortcut(w, SDL_SCANCODE_F2, KMOD_NONE);
-                break;
-            case SET_CTRL:
-                w->ctrl_command = !w->ctrl_command;
-                w->pending_action = PH_WINDOW_ACTION_SAVE;
-                break;
-            case SET_MEDIA:
-                w->media_keys = !w->media_keys;
-                w->pending_action = PH_WINDOW_ACTION_SAVE;
-                break;
-            case SET_BLUR:
-                w->release_blur = !w->release_blur;
-                w->pending_action = PH_WINDOW_ACTION_SAVE;
-                break;
-            case SET_SOUND:
-                w->sound_on = !w->sound_on;
-                w->pending_action = PH_WINDOW_ACTION_MUTE;
-                break;
-            case SET_SAVE:
-                if (side == 1)
-                    w->pending_action = PH_WINDOW_ACTION_PICK_FOLDER;
-                else if (w->save_custom)
-                    w->pending_action = PH_WINDOW_ACTION_SAVE_DOWNLOADS;
-                break;
-            case SET_COPY:
-                if (w->pull_hint[0] && SDL_SetClipboardText(w->pull_hint) == 0)
-                    w->copied_until = SDL_GetTicks64() + 1800;
-                break;
-            case SET_FORGET:
-                w->pending_action = PH_WINDOW_ACTION_FORGET;
-                break;
-            case SET_QUIT:
-                w->pending_action = PH_WINDOW_ACTION_QUIT;
-                break;
-            }
-            ph_window_redraw(w);
-        }
-        else if (hit == CHROME_SETUP)
-            push_shortcut(w, SDL_SCANCODE_F2, KMOD_NONE);
-        else if (hit == CHROME_HELP)
-            push_shortcut(w, SDL_SCANCODE_F1, KMOD_NONE);
-        else if (hit == CHROME_STATS)
-            push_shortcut(w, SDL_SCANCODE_F3, KMOD_NONE);
-        else if (hit == CHROME_RAIL)
-            toggle_toolbar(w);
-        else if (hit == CHROME_TRANSFERS) {
-            w->transfers_unseen = false;
-            if (w->settings_visible && w->page == PH_WORKSPACE_HISTORY) {
-                close_view(w);
-            } else if (w->settings_visible) {
-                mark_received_read(w);
-                open_view(w, PH_WORKSPACE_HISTORY, true, ph_workspace_current_section(w->workspace));
-            } else {
-                toggle_transfers(w);
-            }
-        }
-        else if (hit == CHROME_TAB_FILES || hit == CHROME_TAB_CLIP) {
-            w->transfer_tab = hit == CHROME_TAB_CLIP;
-            ph_window_redraw(w);
-        }
-        else if (hit >= CHROME_ACT && hit < CHROME_ACT + RAIL_ACTIONS) {
-            w->workspace_action = PH_WORKSPACE_PHONE_SHORTCUT;
-            w->action_item = action_shortcuts[hit - CHROME_ACT];
-        }
-        else if (hit == CHROME_CLOSE) {
-            if (w->workspace) {
-                w->workspace_action = PH_WORKSPACE_HIDE;
-                return true;
-            }
-            SDL_Event quit;
-            SDL_zero(quit);
-            quit.type = SDL_QUIT;
-            SDL_PushEvent(&quit);
-        }
-    }
+    int pressed = w->chrome_press;
     w->chrome_press = CHROME_NONE;
+    if (hit == pressed)
+        activate_chrome(w, hit);
     return true;
 }
 
@@ -5358,8 +5629,11 @@ void ph_window_destroy(ph_window *w)
 #ifdef _WIN32
     if (w->native_buttons && w->hwnd)
         RemoveWindowSubclass(w->hwnd, native_caption_proc, 2);
+#endif
+#if defined(_WIN32) || defined(PH_HAVE_ATK)
     ph_accessibility_detach(w->accessibility);
 #endif
+    free(w->accessible_controls);
     if (w->pane_resize_cursor) {
         if (SDL_GetCursor() == w->pane_resize_cursor)
             SDL_SetCursor(SDL_GetDefaultCursor());

@@ -27,6 +27,21 @@
 #include "video/codecs.h"
 
 #define PASTE_MAX 2048
+#define RECORD_QUEUE_BYTES (16u * 1024u * 1024u)
+#define RECORD_QUEUE_PACKETS 64u
+
+typedef struct record_packet {
+    struct record_packet *next;
+    size_t len;
+    uint64_t pts_ns;
+    uint8_t data[];
+} record_packet;
+
+typedef struct touch_action {
+    double x1, y1, x2, y2;
+    uint64_t generation;
+    bool tap;
+} touch_action;
 
 struct ph_polish {
     pthread_mutex_t lock;
@@ -36,13 +51,23 @@ struct ph_polish {
     ph_placement place;
     ph_audio *audio;
     ph_record *record;
+    pthread_cond_t record_wake;
+    pthread_t record_thread;
+    record_packet *record_head, *record_tail;
+    size_t record_bytes, record_count;
+    bool record_stop, record_done;
     char recording_path[640];
     const char *capture_notice;
     const char *record_failure;
     ph_src stream_source, record_source;
     ph_codec stream_codec;
-    ph_wda *wda;
-    ph_wda_tcp *tcp;
+    pthread_t touch_thread;
+    pthread_cond_t touch_wake;
+    char touch_host[256];
+    int touch_port;
+    touch_action touch;
+    uint64_t touch_generation, press_generation;
+    bool touch_worker, touch_stop, touch_pending;
     char allow_path[512];
     char current_id[129];
     char pin[8];
@@ -51,10 +76,13 @@ struct ph_polish {
     bool precise;
     bool pin_required;
     double press_x, press_y;
+    int press_w, press_h;
     bool pressed;
     ph_paste_event paste[PASTE_MAX];
     size_t paste_i, paste_n;
 };
+
+static void finish_recording(ph_polish *polish, bool wait);
 
 static bool keyframe_annexb(const uint8_t *data, size_t len)
 {
@@ -128,29 +156,97 @@ static void write_autostart(const char *exe)
 #endif
 }
 
-static void parse_wda(const char *text, char *host, size_t host_len, int *port)
+static void cancel_touch_locked(ph_polish *polish)
 {
-    const char *colon;
-    size_t n;
+    polish->touch_generation++;
+    polish->touch_pending = false;
+}
 
-    *port = 8100;
-    if (!text || !text[0]) {
-        host[0] = '\0';
+void ph_polish_cancel_touch(ph_polish *polish)
+{
+    if (!polish)
         return;
+    pthread_mutex_lock(&polish->lock);
+    cancel_touch_locked(polish);
+    pthread_mutex_unlock(&polish->lock);
+}
+
+typedef struct touch_write_guard {
+    ph_polish *polish;
+    uint64_t generation;
+} touch_write_guard;
+
+static bool begin_touch_write(void *user)
+{
+    touch_write_guard *guard = user;
+    ph_polish *polish = guard->polish;
+    pthread_mutex_lock(&polish->lock);
+    if (guard->generation == polish->touch_generation && !polish->touch_stop)
+        return true;
+    pthread_mutex_unlock(&polish->lock);
+    return false;
+}
+
+static void end_touch_write(void *user)
+{
+    touch_write_guard *guard = user;
+    pthread_mutex_unlock(&guard->polish->lock);
+}
+
+static void *precise_touch_worker(void *user)
+{
+    ph_polish *polish = user;
+    ph_wda *wda = ph_wda_create(polish->touch_host, polish->touch_port);
+    ph_wda_tcp *tcp = wda ? ph_wda_tcp_open(wda, polish->touch_host, polish->touch_port) : NULL;
+    bool ready = tcp && ph_wda_create_session(wda) == 0;
+
+    pthread_mutex_lock(&polish->lock);
+    polish->precise = ready && !polish->touch_stop;
+    if (polish->precise)
+        PH_LOGI("precise touch via WebDriverAgent at %s:%d", polish->touch_host, polish->touch_port);
+    while (polish->precise) {
+        while (!polish->touch_pending && !polish->touch_stop)
+            pthread_cond_wait(&polish->touch_wake, &polish->lock);
+        if (polish->touch_stop)
+            break;
+        touch_action action = polish->touch;
+        polish->touch_pending = false;
+        pthread_mutex_unlock(&polish->lock);
+
+        touch_write_guard guard = {polish, action.generation};
+        ph_wda_tcp_set_write_guard(tcp, begin_touch_write, end_touch_write, &guard);
+        int result = action.tap ? ph_wda_tap(wda, action.x1, action.y1)
+                                : ph_wda_drag(wda, action.x1, action.y1, action.x2, action.y2, 0.25);
+        ph_wda_tcp_set_write_guard(tcp, NULL, NULL, NULL);
+
+        pthread_mutex_lock(&polish->lock);
+        if (action.generation == polish->touch_generation)
+            polish->precise = result == 0;
     }
-    colon = strrchr(text, ':');
-    if (!colon || colon == text) {
-        snprintf(host, host_len, "%s", text);
-        return;
+    bool failed = !polish->touch_stop;
+    polish->precise = false;
+    polish->touch_pending = false;
+    pthread_mutex_unlock(&polish->lock);
+
+    if (failed)
+        PH_LOGW("precise touch unavailable; clicks use the normal pointer");
+    ph_wda_tcp_close(tcp);
+    ph_wda_destroy(wda);
+    return NULL;
+}
+
+static bool start_precise_touch(ph_polish *polish, const char *endpoint)
+{
+    if (ph_wda_parse_endpoint(endpoint, polish->touch_host, sizeof polish->touch_host,
+                              &polish->touch_port) != 0 ||
+        pthread_cond_init(&polish->touch_wake, NULL) != 0)
+        return false;
+    if (pthread_create(&polish->touch_thread, NULL, precise_touch_worker, polish) != 0) {
+        pthread_cond_destroy(&polish->touch_wake);
+        return false;
     }
-    n = (size_t)(colon - text);
-    if (n >= host_len)
-        n = host_len - 1;
-    memcpy(host, text, n);
-    host[n] = '\0';
-    *port = atoi(colon + 1);
-    if (*port <= 0 || *port > 65535)
-        *port = 8100;
+    polish->touch_worker = true;
+    return true;
 }
 
 ph_polish *ph_polish_create(const ph_polish_options *opt)
@@ -160,7 +256,15 @@ ph_polish *ph_polish_create(const ph_polish_options *opt)
 
     if (!polish)
         return NULL;
-    pthread_mutex_init(&polish->lock, NULL);
+    if (pthread_mutex_init(&polish->lock, NULL) != 0) {
+        free(polish);
+        return NULL;
+    }
+    if (pthread_cond_init(&polish->record_wake, NULL) != 0) {
+        pthread_mutex_destroy(&polish->lock);
+        free(polish);
+        return NULL;
+    }
     polish->gate = ph_gate_create();
     polish->devices = ph_devices_create();
     polish->tray = ph_tray_create();
@@ -186,24 +290,8 @@ ph_polish *ph_polish_create(const ph_polish_options *opt)
         ph_placement_parse(line, &polish->place);
     if (opt && opt->autostart)
         write_autostart(opt->exe_path);
-    if (opt && opt->precise_touch && opt->precise_touch[0]) {
-        char host[256];
-        int port = 8100;
-        parse_wda(opt->precise_touch, host, sizeof host, &port);
-        polish->wda = ph_wda_create(host, port);
-        if (polish->wda)
-            polish->tcp = ph_wda_tcp_open(polish->wda, host, port);
-        if (polish->tcp && ph_wda_create_session(polish->wda) == 0) {
-            polish->precise = true;
-            PH_LOGI("precise touch via WebDriverAgent at %s:%d", host, port);
-        } else {
-            PH_LOGW("precise touch unavailable; mouse control stays on Bluetooth");
-            ph_wda_tcp_close(polish->tcp);
-            polish->tcp = NULL;
-            ph_wda_destroy(polish->wda);
-            polish->wda = NULL;
-        }
-    }
+    if (opt && opt->precise_touch && !start_precise_touch(polish, opt->precise_touch))
+        PH_LOGW("precise touch unavailable; clicks use the normal pointer");
     return polish;
 }
 
@@ -212,13 +300,21 @@ void ph_polish_destroy(ph_polish *polish)
     if (!polish)
         return;
     ph_polish_stop_recording(polish);
+    finish_recording(polish, true);
     if (polish->allow_path[0])
         ph_gate_save(polish->gate, polish->allow_path);
-    ph_wda_tcp_close(polish->tcp);
-    ph_wda_destroy(polish->wda);
+    if (polish->touch_worker) {
+        pthread_mutex_lock(&polish->lock);
+        polish->touch_stop = true;
+        pthread_cond_signal(&polish->touch_wake);
+        pthread_mutex_unlock(&polish->lock);
+        pthread_join(polish->touch_thread, NULL);
+        pthread_cond_destroy(&polish->touch_wake);
+    }
     ph_tray_destroy(polish->tray);
     ph_devices_destroy(polish->devices);
     ph_gate_destroy(polish->gate);
+    pthread_cond_destroy(&polish->record_wake);
     pthread_mutex_destroy(&polish->lock);
     free(polish);
 }
@@ -375,6 +471,7 @@ void ph_polish_disconnected(ph_polish *polish)
     if (polish->current_id[0])
         ph_devices_disconnect(polish->devices, polish->current_id);
     polish->current_id[0] = '\0';
+    cancel_touch_locked(polish);
     pthread_mutex_unlock(&polish->lock);
 }
 
@@ -544,6 +641,79 @@ bool ph_polish_copy_pin(ph_polish *polish, char *out, size_t out_len)
     return have;
 }
 
+static record_packet *take_record_packet(ph_polish *polish)
+{
+    record_packet *packet = polish->record_head;
+    if (packet) {
+        polish->record_head = packet->next;
+        if (!polish->record_head)
+            polish->record_tail = NULL;
+        polish->record_bytes -= packet->len;
+        polish->record_count--;
+    }
+    return packet;
+}
+
+static const char *queue_record_packet(ph_polish *polish, const uint8_t *data, size_t len,
+                                       uint64_t pts_ns)
+{
+    if (len > RECORD_QUEUE_BYTES - polish->record_bytes || polish->record_count >= RECORD_QUEUE_PACKETS)
+        return "Recording stopped because storage could not keep up.";
+    record_packet *packet = malloc(sizeof *packet + len);
+    if (!packet)
+        return "Recording stopped because it ran out of memory.";
+    *packet = (record_packet){.len = len, .pts_ns = pts_ns};
+    memcpy(packet->data, data, len);
+    if (polish->record_tail)
+        polish->record_tail->next = packet;
+    else
+        polish->record_head = packet;
+    polish->record_tail = packet;
+    polish->record_bytes += len;
+    polish->record_count++;
+    pthread_cond_signal(&polish->record_wake);
+    return NULL;
+}
+
+static void *record_video_worker(void *user)
+{
+    ph_polish *polish = user;
+    pthread_mutex_lock(&polish->lock);
+    while (true) {
+        while (!polish->record_head && !polish->record_stop && !polish->record_failure)
+            pthread_cond_wait(&polish->record_wake, &polish->lock);
+        record_packet *packet = take_record_packet(polish);
+        if (!packet)
+            break;
+        pthread_mutex_unlock(&polish->lock);
+        int rc = ph_record_video(polish->record, packet->data, packet->len, packet->pts_ns,
+                                 keyframe_annexb(packet->data, packet->len));
+        free(packet);
+        pthread_mutex_lock(&polish->lock);
+        if (rc < 0) {
+            polish->record_failure = rc == PH_RECORD_FORMAT_CHANGED
+                ? "Recording stopped because the video format changed."
+                : "Recording stopped after a write error. Check available storage.";
+            while ((packet = take_record_packet(polish)))
+                free(packet);
+            break;
+        }
+    }
+    const char *failure = polish->record_failure;
+    pthread_mutex_unlock(&polish->lock);
+    if (ph_record_close(polish->record) != 0) {
+        if (ph_file_size(polish->recording_path) == 0)
+            ph_remove(polish->recording_path);
+        if (!failure)
+            failure = "Recording could not be finalized. Check available storage.";
+    }
+    pthread_mutex_lock(&polish->lock);
+    polish->record_failure = failure;
+    polish->record_done = true;
+    pthread_mutex_unlock(&polish->lock);
+    return NULL;
+}
+
 void ph_polish_on_video(ph_polish *polish, ph_src source, const uint8_t *annexb, size_t len,
                         uint64_t pts_ns)
 {
@@ -558,18 +728,15 @@ void ph_polish_on_video(ph_polish *polish, ph_src source, const uint8_t *annexb,
         ? ph_codec_from_annexb(annexb, len) : ph_codec_leading_nal(annexb, len);
     if (detected != PH_CODEC_UNKNOWN)
         polish->stream_codec = detected;
-    if (polish->record && !polish->record_failure) {
+    if (polish->record && !polish->record_stop && !polish->record_failure) {
         if (source != polish->record_source) {
             polish->record_failure = "Recording stopped because the screen source changed.";
         } else if (polish->stream_codec == PH_CODEC_H265) {
             polish->record_failure = "Recording requires an H.264 stream.";
-        } else {
-            int rc = ph_record_video(polish->record, annexb, len, pts_ns, keyframe_annexb(annexb, len));
-            if (rc == PH_RECORD_FORMAT_CHANGED)
-                polish->record_failure = "Recording stopped because the video format changed.";
-            else if (rc < 0)
-                polish->record_failure = "Recording stopped after a write error. Check available storage.";
-        }
+        } else
+            polish->record_failure = queue_record_packet(polish, annexb, len, pts_ns);
+        if (polish->record_failure)
+            pthread_cond_signal(&polish->record_wake);
     }
     pthread_mutex_unlock(&polish->lock);
 }
@@ -772,6 +939,15 @@ static bool open_record(ph_polish *polish)
     polish->record = record;
     polish->record_source = polish->stream_source;
     polish->record_failure = NULL;
+    polish->record_stop = false;
+    polish->record_done = false;
+    if (pthread_create(&polish->record_thread, NULL, record_video_worker, polish) != 0) {
+        polish->record = NULL;
+        pthread_mutex_unlock(&polish->lock);
+        ph_record_close(record);
+        ph_remove(polish->recording_path);
+        return false;
+    }
     pthread_mutex_unlock(&polish->lock);
     ph_tray_invoke(polish->tray, PH_TRAY_TOGGLE_RECORD);
     polish->capture_notice = "Recording started.";
@@ -783,21 +959,32 @@ void ph_polish_stop_recording(ph_polish *polish)
     if (!polish)
         return;
     pthread_mutex_lock(&polish->lock);
-    ph_record *record = polish->record;
+    if (!polish->record || polish->record_stop) {
+        pthread_mutex_unlock(&polish->lock);
+        return;
+    }
+    polish->record_stop = true;
+    pthread_cond_signal(&polish->record_wake);
+    pthread_mutex_unlock(&polish->lock);
+    polish->capture_notice = "Saving recording…";
+    if (ph_tray_recording(polish->tray))
+        ph_tray_invoke(polish->tray, PH_TRAY_TOGGLE_RECORD);
+}
+
+static void finish_recording(ph_polish *polish, bool wait)
+{
+    pthread_mutex_lock(&polish->lock);
+    bool can_join = polish->record && (wait || polish->record_done);
+    pthread_mutex_unlock(&polish->lock);
+    if (!can_join)
+        return;
+    pthread_join(polish->record_thread, NULL);
+    pthread_mutex_lock(&polish->lock);
     const char *failure = polish->record_failure;
     polish->record = NULL;
     polish->record_failure = NULL;
     pthread_mutex_unlock(&polish->lock);
-    if (!record)
-        return;
-    if (ph_record_close(record) == 0) {
-        polish->capture_notice = failure ? failure : "Recording saved to Captures.";
-    } else {
-        if (ph_file_size(polish->recording_path) == 0)
-            ph_remove(polish->recording_path);
-        polish->capture_notice = failure
-            ? failure : "Recording could not be finalized. Check available storage.";
-    }
+    polish->capture_notice = failure ? failure : "Recording saved to Captures.";
     if (ph_tray_recording(polish->tray))
         ph_tray_invoke(polish->tray, PH_TRAY_TOGGLE_RECORD);
 }
@@ -806,11 +993,7 @@ const char *ph_polish_capture_notice(ph_polish *polish)
 {
     if (!polish)
         return NULL;
-    pthread_mutex_lock(&polish->lock);
-    bool failed = polish->record_failure != NULL;
-    pthread_mutex_unlock(&polish->lock);
-    if (failed)
-        ph_polish_stop_recording(polish);
+    finish_recording(polish, false);
     const char *notice = polish->capture_notice;
     polish->capture_notice = NULL;
     return notice;
@@ -890,7 +1073,8 @@ bool ph_polish_key(ph_polish *polish, const SDL_KeyboardEvent *event, ph_input *
         return true;
     }
     if (sc == SDL_SCANCODE_V) {
-        queue_paste(polish);
+        if (input && input->enabled)
+            queue_paste(polish);
         return true;
     }
     if (sc == SDL_SCANCODE_M) {
@@ -923,10 +1107,20 @@ void ph_polish_tick(ph_polish *polish, ph_input *input)
 
     if (!polish || !input || polish->paste_i >= polish->paste_n)
         return;
-    if (!input->enabled)
+    if (!input->enabled) {
+        ph_polish_cancel_paste(polish);
         return;
+    }
     event = polish->paste[polish->paste_i++];
     ph_input_type(input, event.usage, event.modifiers);
+}
+
+void ph_polish_cancel_paste(ph_polish *polish)
+{
+    if (polish) {
+        polish->paste_i = 0;
+        polish->paste_n = 0;
+    }
 }
 
 bool ph_polish_quit(const ph_polish *polish)
@@ -934,35 +1128,53 @@ bool ph_polish_quit(const ph_polish *polish)
     return polish && ph_tray_quit_requested(polish->tray);
 }
 
-bool ph_polish_precise(const ph_polish *polish)
+bool ph_polish_precise(ph_polish *polish)
 {
-    return polish && polish->precise;
+    if (!polish)
+        return false;
+    pthread_mutex_lock(&polish->lock);
+    bool precise = polish->precise;
+    pthread_mutex_unlock(&polish->lock);
+    return precise;
 }
 
 bool ph_polish_click(ph_polish *polish, bool down, double nx, double ny, int video_w, int video_h)
 {
-    double x, y;
-
-    if (!polish || !polish->precise || !polish->wda || video_w <= 0 || video_h <= 0)
+    if (!polish)
         return false;
-    x = nx * video_w;
-    y = ny * video_h;
-    if (down) {
-        polish->press_x = x;
-        polish->press_y = y;
-        polish->pressed = true;
-        return true;
+    bool on_picture = video_w > 0 && video_h > 0 &&
+                      nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0;
+    pthread_mutex_lock(&polish->lock);
+    bool handled = down ? polish->precise && on_picture : polish->pressed;
+    if (down && handled) {
+        polish->press_x = nx * video_w;
+        polish->press_y = ny * video_h;
+        polish->press_w = video_w;
+        polish->press_h = video_h;
+        polish->press_generation = polish->touch_generation;
     }
-    if (!polish->pressed)
-        return false;
-    polish->pressed = false;
-    if ((x - polish->press_x) * (x - polish->press_x) +
-            (y - polish->press_y) * (y - polish->press_y) < 64.0)
-        return ph_wda_tap(polish->wda, polish->press_x, polish->press_y) == 0;
-    return ph_wda_drag(polish->wda, polish->press_x, polish->press_y, x, y, 0.25) == 0;
+    polish->pressed = down && handled;
+    if (!down && handled && polish->precise && on_picture &&
+        polish->press_generation == polish->touch_generation &&
+        video_w == polish->press_w && video_h == polish->press_h) {
+        if (polish->touch_pending) {
+            PH_LOGW("precise touch action queue is busy");
+        } else {
+            double x = nx * video_w, y = ny * video_h;
+            double dx = x - polish->press_x, dy = y - polish->press_y;
+            polish->touch = (touch_action){.x1 = polish->press_x, .y1 = polish->press_y,
+                                           .x2 = x, .y2 = y,
+                                           .generation = polish->touch_generation,
+                                           .tap = dx * dx + dy * dy < 64.0};
+            polish->touch_pending = true;
+            pthread_cond_signal(&polish->touch_wake);
+        }
+    }
+    pthread_mutex_unlock(&polish->lock);
+    return handled;
 }
 
 bool ph_polish_recording(ph_polish *polish)
 {
-    return polish && polish->record;
+    return polish && polish->record && !polish->record_stop;
 }

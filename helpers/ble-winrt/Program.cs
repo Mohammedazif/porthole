@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Reflection;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using Porthole.Ble.Core;
 
 namespace Porthole.Ble.WinRT;
@@ -8,6 +10,35 @@ namespace Porthole.Ble.WinRT;
 internal static class Program
 {
     private static readonly object OutputLock = new();
+
+    private sealed class ParentStopEvent : WaitHandle
+    {
+        private ParentStopEvent(nint handle) => SafeWaitHandle = new SafeWaitHandle(handle, ownsHandle: true);
+
+        public static ParentStopEvent? Open()
+        {
+            string? value = Environment.GetEnvironmentVariable("PORTHOLE_HID_STOP_HANDLE");
+            if (value is null) return null;
+            if (!nuint.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var inherited)
+                || inherited == 0 || inherited == nuint.MaxValue)
+                throw new InvalidOperationException("Invalid Bluetooth helper stop handle.");
+            return new ParentStopEvent((nint)inherited);
+        }
+    }
+
+    private static async Task WatchParentAsync(WaitHandle stop, CancellationTokenSource shutdown)
+    {
+        var signaled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wait = ThreadPool.RegisterWaitForSingleObject(stop,
+            (_, _) => signaled.TrySetResult(), null, Timeout.Infinite, executeOnlyOnce: true);
+        try
+        {
+            await signaled.Task.WaitAsync(shutdown.Token);
+            shutdown.Cancel();
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        finally { wait.Unregister(null); }
+    }
 
     private static void Status(string line)
     {
@@ -67,8 +98,17 @@ internal static class Program
         Console.CancelKeyPress += onCancel;
         using var gate = new SessionGate(Status);
         await using var peripheral = new WinRtHidPeripheral(gate, Status, Diagnostic);
+        ParentStopEvent? parentStop = null;
+        Task watch = Task.CompletedTask;
         try
         {
+            parentStop = args.Length == 0 ? ParentStopEvent.Open() : null;
+            if (parentStop is not null)
+            {
+                if (parentStop.WaitOne(0)) shutdown.Cancel();
+                else watch = WatchParentAsync(parentStop, shutdown);
+            }
+            shutdown.Token.ThrowIfCancellationRequested();
             await peripheral.InitializeAsync(shutdown.Token);
             if (probe)
             {
@@ -86,7 +126,10 @@ internal static class Program
             }
             using Stream input = Console.OpenStandardInput();
             using var phoneAudio = new PhoneAudioReceiver(Status, Diagnostic);
-            var runner = new ProtocolRunner(gate, peripheral, Status) { PhoneAudio = phoneAudio.SetEnabled };
+            var runner = new ProtocolRunner(gate, peripheral, Status,
+                options: new RunnerOptions { DiscardInputOnEof = true },
+                parentStopRequested: parentStop is null ? null : () => parentStop.WaitOne(0))
+            { PhoneAudio = phoneAudio.SetEnabled };
             Task running = runner.RunAsync(input, shutdown.Token);
             if (!peripheral.Failure.IsCompleted)
                 await Task.WhenAny(running, peripheral.Failure);
@@ -115,7 +158,12 @@ internal static class Program
         finally
         {
             shutdown.Cancel();
-            Console.CancelKeyPress -= onCancel;
+            try { await watch; }
+            finally
+            {
+                parentStop?.Dispose();
+                Console.CancelKeyPress -= onCancel;
+            }
         }
     }
 

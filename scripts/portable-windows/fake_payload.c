@@ -22,9 +22,11 @@ static BOOL write_marker(const wchar_t *file, const char *text)
     CloseHandle(h); return ok;
 }
 
+int wmain(int argc, wchar_t **argv);
+
 int wmain(int argc, wchar_t **argv)
 {
-    wchar_t self[CAP], dest[CAP], archive[CAP], file[CAP], mode[80];
+    wchar_t self[CAP], dest[CAP], archive[CAP], file[CAP], mode[80] = {0};
     GetModuleFileNameW(NULL, self, CAP);
     GetEnvironmentVariableW(L"PORTHOLE_PORTABLE_TEST_MODE", mode, 80);
     if (argc > 1 && wcscmp(argv[1], L"-NoLogo") == 0) {
@@ -37,6 +39,12 @@ int wmain(int argc, wchar_t **argv)
         BOOL valid = ReadFile(zip, magic, 4, &n, NULL) && n == 4 && memcmp(magic, "PK\003\004", 4) == 0;
         CloseHandle(zip);
         if (!valid) return 20;
+        if (wcscmp(mode, L"cancel") == 0) {
+            HWND launcher = FindWindowW(L"PortholePortableBootstrap", NULL);
+            if (!launcher || !PostMessageW(launcher, WM_CLOSE, 0, 0)) return 25;
+            Sleep(60000);
+            return 26;
+        }
         path(file, dest, L"porthole.exe");
         if (!CopyFileW(self, file, TRUE)) return 21;
         if (wcscmp(mode, L"missing-helper") != 0) {
@@ -69,5 +77,10 @@ int wmain(int argc, wchar_t **argv)
     if (!WriteFile(log, error, sizeof(error) - 1, &n, NULL)) return 35;
     if (!GetEnvironmentVariableW(L"PORTHOLE_PORTABLE_TEST_MARKER", marker, CAP) ||
         !write_marker(marker, "NATIVE_APP_RAN\n")) return 36;
+    if (wcscmp(mode, L"slow") == 0) {
+        Sleep(1600);
+        if (GetFileAttributesW(self) == INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesW(cache) == INVALID_FILE_ATTRIBUTES) return 38;
+    }
     return wcscmp(mode, L"app-fail") == 0 ? 37 : 0;
 }

@@ -19,11 +19,16 @@
 
 #define PAYLOAD_RESOURCE 101
 #define WM_PORTABLE_DONE (WM_APP + 1)
+#define WM_PORTABLE_READY (WM_APP + 2)
 #define PATH_CAP 32768
+
+enum { PREPARING, CANCELLED, STARTING };
 
 typedef struct {
     HWND window;
     HINSTANCE instance;
+    HANDLE cancel;
+    volatile LONG phase;
     wchar_t *base, *archive, *appdir, *log, *extractlog, *cache;
     wchar_t error[2048];
     BOOL ok;
@@ -45,10 +50,9 @@ static void fail(portable *p, const wchar_t *message, DWORD code)
     wchar_t reason[512] = L"";
     FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    NULL, code, 0, reason, 512, NULL);
-    swprintf(p->error, 2048, L"%ls\n\nCode: %lu %ls\n\nLog: %ls\nExtraction log: %ls\n\nKeep this folder when reporting the problem. Check available disk space, then retry the portable file.",
+    swprintf(p->error, 2048, L"%ls\n\nCode: %lu %ls\n\nLog: %ls",
              message, (unsigned long)code, reason,
-             p->log ? p->log : L"Not created; Windows TEMP directory unavailable",
-             p->extractlog ? p->extractlog : L"Not created");
+             p->log ? p->log : L"Unavailable");
 }
 
 static BOOL regular_file(const wchar_t *path)
@@ -77,22 +81,42 @@ static void retire_large_log(const wchar_t *path)
     free(old);
 }
 
-/* Keep the connection log easy to find. Read-only launch locations retain the
- * private TEMP log selected by create_base instead. Existing logs are appended. */
-static void prefer_adjacent_log(portable *p)
+static BOOL choose_log(portable *p, const wchar_t *path)
+{
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    CloseHandle(file);
+    p->log = _wcsdup(path);
+    return p->log != NULL;
+}
+
+/* Keep the log separate from the disposable runtime. */
+static BOOL select_log(portable *p, const wchar_t *tmp)
 {
     wchar_t path[PATH_CAP];
     DWORD length = GetModuleFileNameW(p->instance, path, PATH_CAP);
-    if (!length || length >= PATH_CAP - 5) return;
-    wchar_t *slash = wcsrchr(path, L'\\'), *dot = wcsrchr(path, L'.');
-    if (dot && (!slash || dot > slash)) *dot = L'\0';
-    wcscat(path, L".log");
-    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return;
-    CloseHandle(file);
-    wchar_t *copy = _wcsdup(path);
-    if (copy) { free(p->log); p->log = copy; }
+    if (length && length < PATH_CAP - 5) {
+        wchar_t *slash = wcsrchr(path, L'\\'), *dot = wcsrchr(path, L'.');
+        if (dot && (!slash || dot > slash)) *dot = L'\0';
+        wcscat(path, L".log");
+        if (choose_log(p, path)) return TRUE;
+    }
+    length = GetEnvironmentVariableW(L"LOCALAPPDATA", path, PATH_CAP);
+    if (length && length < PATH_CAP) {
+        wchar_t *dir = join(path, L"Porthole");
+        if (dir && (CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
+            wchar_t *log = join(dir, L"portable.log");
+            if (log) choose_log(p, log);
+            free(log);
+        }
+        free(dir);
+        if (p->log) return TRUE;
+    }
+    wchar_t *log = join(tmp, L"Porthole-portable.log");
+    BOOL ok = log && choose_log(p, log);
+    free(log);
+    return ok;
 }
 
 static BOOL create_base(portable *p)
@@ -100,6 +124,8 @@ static BOOL create_base(portable *p)
     wchar_t tmp[PATH_CAP], suffix[96], guidstr[40];
     DWORD n = GetTempPathW(PATH_CAP, tmp);
     if (!n || n >= PATH_CAP) return FALSE;
+    if (!select_log(p, tmp)) return FALSE;
+    retire_large_log(p->log);
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         GUID guid;
         if (FAILED(CoCreateGuid(&guid))) return FALSE;
@@ -115,12 +141,42 @@ static BOOL create_base(portable *p)
     if (!p->base) return FALSE;
     p->archive = join(p->base, L"payload.zip");
     p->appdir = join(p->base, L"app");
-    p->log = join(p->base, L"portable.log");
     p->extractlog = join(p->base, L"extractor.log");
     p->cache = join(p->base, L"dotnet-cache");
-    if (!p->archive || !p->appdir || !p->log || !p->extractlog || !p->cache) return FALSE;
-    prefer_adjacent_log(p);
+    if (!p->archive || !p->appdir || !p->extractlog || !p->cache) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return CreateDirectoryW(p->appdir, NULL) && CreateDirectoryW(p->cache, NULL);
+}
+
+/* Walk only this launch's tree. Remove junctions and links as entries. */
+static BOOL remove_runtime(const wchar_t *path)
+{
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND ||
+                                                GetLastError() == ERROR_PATH_NOT_FOUND;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT) && (attr & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
+        return DeleteFileW(path);
+    }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return RemoveDirectoryW(path);
+    wchar_t *pattern = join(path, L"*");
+    if (!pattern) return FALSE;
+    WIN32_FIND_DATAW entry;
+    HANDLE cursor = FindFirstFileW(pattern, &entry);
+    free(pattern);
+    if (cursor != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) continue;
+            wchar_t *child = join(path, entry.cFileName);
+            if (child) remove_runtime(child);
+            free(child);
+        } while (FindNextFileW(cursor, &entry));
+        FindClose(cursor);
+    }
+    return RemoveDirectoryW(path);
 }
 
 static BOOL save_payload(portable *p)
@@ -137,6 +193,11 @@ static BOOL save_payload(portable *p)
     DWORD offset = 0;
     BOOL ok = TRUE;
     while (offset < size) {
+        if (WaitForSingleObject(p->cancel, 0) == WAIT_OBJECT_0) {
+            SetLastError(ERROR_CANCELLED);
+            ok = FALSE;
+            break;
+        }
         DWORD written = 0, chunk = size - offset;
         if (chunk > 1024 * 1024) chunk = 1024 * 1024;
         if (!WriteFile(file, bytes + offset, chunk, &written, NULL) || !written) { ok = FALSE; break; }
@@ -257,13 +318,15 @@ static BOOL extract(portable *p, wchar_t *environment)
     DWORD error = GetLastError();
     if (ok) {
         CloseHandle(pi.hThread);
-        DWORD waited = WaitForSingleObject(pi.hProcess, 180000), status = 1;
-        ok = waited == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &status) && status == 0;
-        error = waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : (ok ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE);
-        if (waited == WAIT_TIMEOUT) {
-            TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
+        HANDLE watched[] = {p->cancel, pi.hProcess};
+        DWORD waited = WaitForMultipleObjects(2, watched, FALSE, 180000), status = 1;
+        ok = waited == WAIT_OBJECT_0 + 1 && GetExitCodeProcess(pi.hProcess, &status) && status == 0;
+        if (waited == WAIT_OBJECT_0 || waited == WAIT_TIMEOUT || waited == WAIT_FAILED) {
+            error = waited == WAIT_OBJECT_0 ? ERROR_CANCELLED
+                  : waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+            TerminateProcess(pi.hProcess, error);
             WaitForSingleObject(pi.hProcess, 3000);
-        }
+        } else error = ok ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
         CloseHandle(pi.hProcess);
     }
     free(command); free(encoded); free(exe); SetLastError(error);
@@ -278,7 +341,6 @@ static BOOL launch(portable *p, wchar_t *environment)
         free(exe); free(helper); SetLastError(ERROR_FILE_NOT_FOUND); return FALSE;
     }
     free(helper);
-    retire_large_log(p->log);
     SECURITY_ATTRIBUTES sa = {.nLength = sizeof(sa), .bInheritHandle = TRUE};
     HANDLE log = CreateFileW(p->log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -314,22 +376,48 @@ static BOOL launch(portable *p, wchar_t *environment)
     DWORD error = GetLastError();
     if (ok) {
         CloseHandle(pi.hThread);
-#ifdef PORTHOLE_PORTABLE_TEST
+        CloseHandle(log);
+        log = INVALID_HANDLE_VALUE;
         DWORD status = 1;
-        ok = WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 &&
-             GetExitCodeProcess(pi.hProcess, &status) && status == 0;
-        if (!ok) error = ERROR_PROCESS_ABORTED;
+        DWORD waited = WaitForSingleObject(pi.hProcess, 1000);
+        if (waited == WAIT_TIMEOUT) {
+            PostMessageW(p->window, WM_PORTABLE_READY, 0, 0);
+#ifdef PORTHOLE_PORTABLE_TEST
+            waited = WaitForSingleObject(pi.hProcess, 10000);
+            if (waited == WAIT_TIMEOUT) {
+                TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
+                WaitForSingleObject(pi.hProcess, 3000);
+            }
 #else
-        /* Surface loader/startup failures while retaining the application log. */
-        DWORD status = 0;
-        if (WaitForSingleObject(pi.hProcess, 1000) == WAIT_OBJECT_0 &&
-            GetExitCodeProcess(pi.hProcess, &status) && status != 0) { ok = FALSE; error = status; }
+            waited = WaitForSingleObject(pi.hProcess, INFINITE);
 #endif
+        }
+        ok = waited == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &status) && status == 0;
+        if (!ok) error = waited == WAIT_TIMEOUT ? ERROR_TIMEOUT
+                       : waited == WAIT_OBJECT_0 ? status : GetLastError();
         CloseHandle(pi.hProcess);
     }
     if (initialized) DeleteProcThreadAttributeList(attributes);
-    free(attributes); free(command); free(exe); CloseHandle(log); CloseHandle(input);
+    free(attributes); free(command); free(exe);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    CloseHandle(input);
     SetLastError(error); return ok;
+}
+
+static void append_diagnostic(HANDLE out, const wchar_t *path, const char *label)
+{
+    if (!path) return;
+    HANDLE input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (input == INVALID_HANDLE_VALUE) return;
+    char data[16384];
+    DWORD size, written;
+    if (ReadFile(input, data, sizeof(data), &size, NULL) && size) {
+        WriteFile(out, label, (DWORD)strlen(label), &written, NULL);
+        WriteFile(out, data, size, &written, NULL);
+        WriteFile(out, "\r\n", 2, &written, NULL);
+    }
+    CloseHandle(input);
 }
 
 static void persist_failure(const portable *p)
@@ -345,6 +433,10 @@ static void persist_failure(const portable *p)
         WriteFile(file, utf8, (DWORD)bytes - 1, &written, NULL);
         WriteFile(file, "\r\n", 2, &written, NULL);
     }
+    append_diagnostic(file, p->extractlog, "\r\nPowerShell extraction:\r\n");
+    wchar_t *trace = p->base ? join(p->base, L"dotnet-host.log") : NULL;
+    append_diagnostic(file, trace, "\r\n.NET host:\r\n");
+    free(trace);
     free(utf8); CloseHandle(file);
 }
 
@@ -364,7 +456,18 @@ static void test_result(const portable *p)
     WriteFile(file, status, (DWORD)strlen(status), &written, NULL);
     if (utf8 && WideCharToMultiByte(CP_UTF8, 0, message, -1, utf8, bytes, NULL, NULL))
         WriteFile(file, utf8, (DWORD)bytes - 1, &written, NULL);
-    free(utf8); CloseHandle(file);
+    free(utf8);
+    if (p->base) {
+        static const char line[] = "\nRuntime: ";
+        bytes = WideCharToMultiByte(CP_UTF8, 0, p->base, -1, NULL, 0, NULL, NULL);
+        utf8 = malloc((size_t)bytes);
+        if (utf8 && WideCharToMultiByte(CP_UTF8, 0, p->base, -1, utf8, bytes, NULL, NULL)) {
+            WriteFile(file, line, sizeof(line) - 1, &written, NULL);
+            WriteFile(file, utf8, (DWORD)bytes - 1, &written, NULL);
+        }
+        free(utf8);
+    }
+    CloseHandle(file);
 }
 #endif
 
@@ -377,11 +480,27 @@ static DWORD WINAPI prepare(void *arg)
         wchar_t *environment = child_environment(p);
         if (!environment) fail(p, L"Could not prepare the application environment.", ERROR_NOT_ENOUGH_MEMORY);
         else if (!extract(p, environment)) fail(p, L"Windows could not extract Porthole. Windows PowerShell and its Microsoft.PowerShell.Archive module are required (included in Windows 10/11).", GetLastError());
-        else if (!launch(p, environment)) fail(p, L"The extracted Porthole application could not start. Its application or Bluetooth helper file may be missing or blocked.", GetLastError());
-        else p->ok = TRUE;
+        else if (InterlockedCompareExchange(&p->phase, STARTING, PREPARING) == PREPARING) {
+            DeleteFileW(p->archive);
+            if (!launch(p, environment)) fail(p, L"The extracted Porthole application exited with an error.", GetLastError());
+            else p->ok = TRUE;
+        }
         free(environment);
     }
+    if (InterlockedCompareExchange(&p->phase, CANCELLED, CANCELLED) == CANCELLED)
+        fail(p, L"Porthole preparation was cancelled.", ERROR_CANCELLED);
     if (!p->ok) persist_failure(p);
+    if (p->base) {
+        BOOL removed = FALSE;
+        for (int attempt = 0; attempt < 15; ++attempt) {
+            if (remove_runtime(p->base)) { removed = TRUE; break; }
+            Sleep(100);
+        }
+        if (!removed && p->ok) {
+            fail(p, L"Some files in the portable runtime are still in use.", ERROR_SHARING_VIOLATION);
+            persist_failure(p);
+        }
+    }
 #ifdef PORTHOLE_PORTABLE_TEST
     test_result(p);
 #endif
@@ -405,11 +524,18 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         EndPaint(window, &paint); return 0;
     }
     case WM_CLOSE:
-        /* Close is disabled until the worker finishes: no hidden later launch. */
+        if (p && InterlockedCompareExchange(&p->phase, CANCELLED, PREPARING) == PREPARING) {
+            SetEvent(p->cancel);
+            SetWindowTextW(window, L"Cancelling Porthole");
+        }
+        return 0;
+    case WM_PORTABLE_READY:
+        ShowWindow(window, SW_HIDE);
         return 0;
     case WM_PORTABLE_DONE:
 #ifndef PORTHOLE_PORTABLE_TEST
-        if (p && !p->ok) MessageBoxW(window, p->error, L"Porthole portable could not start", MB_OK | MB_ICONERROR);
+        if (p && !p->ok && p->phase != CANCELLED)
+            MessageBoxW(window, p->error, L"Porthole portable", MB_OK | MB_ICONERROR);
 #else
         (void)p;
 #endif
@@ -422,16 +548,17 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int show)
 {
     (void)previous; (void)command; (void)show;
-    portable p = {.instance = instance};
+    portable p = {.instance = instance, .phase = PREPARING};
     WNDCLASSW cls = {0}; cls.hInstance = instance; cls.lpfnWndProc = window_proc;
     cls.lpszClassName = L"PortholePortableBootstrap"; cls.hCursor = LoadCursorW(NULL, IDC_ARROW);
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     cls.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     if (!RegisterClassW(&cls)) return 1;
+    p.cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!p.cancel) return 1;
     p.window = CreateWindowExW(0, cls.lpszClassName, L"Porthole portable", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                CW_USEDEFAULT, CW_USEDEFAULT, 480, 170, NULL, NULL, instance, &p);
-    if (!p.window) return 1;
-    EnableMenuItem(GetSystemMenu(p.window, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+    if (!p.window) { CloseHandle(p.cancel); return 1; }
     ShowWindow(p.window, SW_SHOW); UpdateWindow(p.window);
     HANDLE worker = CreateThread(NULL, 0, prepare, &p, 0, NULL);
     if (!worker) {
@@ -441,6 +568,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
     if (worker) { WaitForSingleObject(worker, INFINITE); CloseHandle(worker); }
+    CloseHandle(p.cancel);
     free(p.base); free(p.archive); free(p.appdir); free(p.log); free(p.extractlog); free(p.cache);
     return p.ok ? 0 : 1;
 }

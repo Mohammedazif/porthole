@@ -60,8 +60,17 @@ struct ph_inbox {
     atomic_bool cancel; /* the person cancelled the batch arriving now */
     atomic_bool shared; /* the screen is shared: read files at a gentler pace */
     atomic_bool receiving; /* a batch is being served now */
+    uint64_t next_batch, active_batch; /* access to the active identity uses client_lock */
+    char active_file[33];
     ph_inbox_item item;
 };
+
+static void inbox_active_file(ph_inbox *in, const char *id)
+{
+    pthread_mutex_lock(&in->client_lock);
+    snprintf(in->active_file, sizeof in->active_file, "%s", id);
+    pthread_mutex_unlock(&in->client_lock);
+}
 
 static bool wait_readable(ph_inbox *in, int fd, uint64_t deadline)
 {
@@ -203,7 +212,7 @@ static bool write_line_file(const char *path, const char *line)
     if (fclose(f) != 0)
         ok = false;
     if (ok && ph_rename(temporary, path) == 0)
-        return true;
+        return ph_flush_parent(path);
     ph_remove(temporary);
     return false;
 }
@@ -218,6 +227,50 @@ static bool read_line_file(const char *path, char *line, size_t length)
         line[strcspn(line, "\r\n")] = 0;
     return ok;
 }
+
+/* A previous copy may have stopped before publication. Only its exact scratch
+ * name in the recorded destination directory can be removed on retry. */
+static bool clear_planned_temporary(const char *plan, const char *scope, const char *id)
+{
+    char final[1100], temporary[1100], prefix[64];
+    FILE *file = ph_fopen(plan, "rb");
+    if (!file)
+        return !ph_path_exists(plan);
+    bool found = fgets(final, sizeof final, file) && fgets(temporary, sizeof temporary, file);
+    bool readable = !ferror(file);
+    fclose(file);
+    if (!found)
+        return readable; /* an older plan, or a same-volume placement, has only one line */
+    final[strcspn(final, "\r\n")] = 0;
+    temporary[strcspn(temporary, "\r\n")] = 0;
+    const char *final_name = ph_path_base(final), *temp_name = ph_path_base(temporary);
+    size_t parent = (size_t)(final_name - final);
+    snprintf(prefix, sizeof prefix, ".porthole-%.12s-%.32s-", scope, id);
+    size_t prefix_len = strlen(prefix);
+    if (!ph_path_absolute(final) || !ph_path_absolute(temporary) ||
+        (size_t)(temp_name - temporary) != parent || memcmp(final, temporary, parent) ||
+        strncmp(temp_name, prefix, prefix_len) ||
+        strspn(temp_name + prefix_len, "0123456789abcdef") != 16 ||
+        strcmp(temp_name + prefix_len + 16, ".download"))
+        return false;
+    return ph_remove(temporary) == 0 || !ph_path_exists(temporary);
+}
+
+/* A same-volume hard link makes a destination-directory scratch file without
+ * a second copy or removing the staged name needed to recover after a crash. */
+static bool link_received(const char *part, const char *temporary)
+{
+#ifdef _WIN32
+    wchar_t *source = ph_wide(part), *target = ph_wide(temporary);
+    bool ok = source && target && CreateHardLinkW(target, source, NULL);
+    free(source);
+    free(target);
+    return ok;
+#else
+    return link(part, temporary) == 0;
+#endif
+}
+
 static bool copy_complete(const char *source, const char *target)
 {
     FILE *in = ph_fopen(source, "rb");
@@ -289,8 +342,13 @@ static void count_staging(const char *folder, const char *name, const char *curr
         if (length > 0 && (size_t)length < sizeof plan && ph_path_exists(plan))
             age = INBOX_PLAN_MAX_AGE;
     }
-    if (modified > 0 && now > modified && now - modified >= age && ph_remove(path) == 0)
-        return;
+    if (modified > 0 && now > modified && now - modified >= age) {
+        if (scope == 64 && !strcmp(suffix, ".target") &&
+            !clear_planned_temporary(path, name + 9, suffix - 32))
+            return;
+        if (ph_remove(path) == 0)
+            return;
+    }
     long long size = ph_file_size(path);
     if (partial && size > 0) {
         *used += (uint64_t)size;
@@ -450,7 +508,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         file_info = file_header;
     }
     if (!ph_pull_parse_file(file_info, INBOX_FILE_MAX, &size, name, sizeof name)) {
-        PH_LOGW("share: refused a file the iPhone described as \"%.80s\"", file_info);
+        PH_LOGW("share: refused an invalid file description");
         return false;
     }
     if (!in->cb.profile || !in->cb.profile(in->cb.user, ph_tls_ticket(), prefix) ||
@@ -463,10 +521,11 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
     snprintf(receipt, sizeof receipt, "%s.saved", base);
     snprintf(descriptor, sizeof descriptor, "%s.info", base);
     snprintf(plan, sizeof plan, "%s.target", base);
-    in->item = (ph_inbox_item){.total = size, .state = PH_INBOX_RECEIVING};
+    in->item = (ph_inbox_item){.total = size, .batch = in->active_batch, .state = PH_INBOX_RECEIVING};
     memcpy(in->item.id, id, sizeof id);
     memcpy(in->item.digest, digest, sizeof digest);
     snprintf(in->item.name, sizeof in->item.name, "%s", name);
+    inbox_active_file(in, id);
     {
         char cancelled[700];
         snprintf(cancelled, sizeof cancelled, "%s.cancelled", base);
@@ -552,7 +611,7 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         }
         long long kept = ph_file_size(part);
         PH_LOGW("share: %s: the iPhone stopped sending at %lld of %llu bytes (kept, it continues from there)",
-                name, kept, size);
+                ph_log_private(name), kept, size);
         return false;
     }
     if (sum_after) {
@@ -560,6 +619,10 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
         if (!read_line(in, fd, said, sizeof said) || strncmp(said, "SUM ", 4) || strlen(said) != 68 ||
             strspn(said + 4, "0123456789abcdef") != 64) {
             EVP_MD_CTX_free(hash);
+            if (atomic_load(&in->cancel)) {
+                cancel_here(in, fd, base, name);
+                return false;
+            }
             PH_LOGW("share: %s: the iPhone didn't send its checksum (kept, it continues from there)", ph_log_private(name));
             return false;
         }
@@ -590,10 +653,9 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
                  "Receive folder unavailable. Choose a folder and retry from your iPhone.");
         return false;
     }
-    if (snprintf(temporary, sizeof temporary, "%s/.porthole-%.12s-%s.download", folder, prefix, id) >=
-        (int)sizeof temporary)
-        return false;
     bool planned = read_line_file(plan, location, sizeof location);
+    if (planned && !clear_planned_temporary(plan, prefix, id))
+        return false;
     /* The private journal is written before publication. If publication succeeded
      * before a crash, comparing the saved bytes avoids publishing a second copy. */
     bool published = false;
@@ -620,35 +682,43 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
             fclose(b);
     }
     if (!published) {
-        if (!volume_has_space(folder, size + INBOX_FREE_RESERVE)) {
-            snprintf(in->item.message, sizeof in->item.message,
-                     "Receive folder storage is full. Free space or choose another folder.");
+        if (atomic_load(&in->cancel)) {
+            cancel_here(in, fd, base, name);
             return false;
         }
-        /* O_EXCL avoids truncating any file that was already in the destination. */
-        for (int i = 2; ph_path_exists(temporary); i++) {
-            if (i > 999 || snprintf(temporary, sizeof temporary, "%s/.porthole-%.12s-%s-%d.download",
-                                    folder, prefix, id, i) >= (int)sizeof temporary)
+        unsigned char nonce[8];
+        if (!ph_tls_authorized() || !free_path(folder, name, location, sizeof location) ||
+            RAND_bytes(nonce, sizeof nonce) != 1)
+            return false;
+        char tag[17], publication[2200];
+        for (size_t i = 0; i < sizeof nonce; i++)
+            snprintf(tag + 2 * i, 3, "%02x", nonce[i]);
+        int n = snprintf(temporary, sizeof temporary, "%s/.porthole-%.12s-%s-%s.download",
+                         folder, prefix, id, tag);
+        if (n < 0 || (size_t)n >= sizeof temporary)
+            return false;
+        n = snprintf(publication, sizeof publication, "%s\n%s", location, temporary);
+        if (n < 0 || (size_t)n >= sizeof publication || !write_line_file(plan, publication))
+            return false;
+        if (!link_received(part, temporary)) {
+            if (!volume_has_space(folder, size + INBOX_FREE_RESERVE)) {
+                snprintf(in->item.message, sizeof in->item.message,
+                         "Receive folder storage is full. Free space or choose another folder.");
                 return false;
+            }
+            if (!copy_complete(part, temporary)) {
+                PH_LOGW("share: %s: could not write it into the receive folder", ph_log_private(name));
+                return false;
+            }
         }
-        if (!free_path(folder, name, location, sizeof location) || !write_line_file(plan, location))
-            return false;
-        /* Moved into the folder when it is on the same drive (instant, no
-         * second copy of a large file); copied otherwise. */
-        bool moved = ph_rename(part, temporary) == 0;
-        if (!moved && !copy_complete(part, temporary)) {
-            PH_LOGW("share: %s: could not write it into the receive folder", ph_log_private(name));
-            return false;
-        }
-        if (!ph_tls_authorized() || !ph_publish_new(temporary, location)) {
-            if (moved)
-                ph_rename(temporary, part); /* keep it for the retry */
-            else
-                ph_remove(temporary);
+        if (atomic_load(&in->cancel) || !ph_tls_authorized() || !ph_publish_new(temporary, location)) {
+            ph_remove(temporary);
+            if (atomic_load(&in->cancel))
+                cancel_here(in, fd, base, name);
             return false;
         }
     }
-    if (!ph_tls_authorized() || !write_line_file(receipt, location))
+    if (!ph_tls_authorized() || !ph_flush_parent(location) || !write_line_file(receipt, location))
         return false;
     ph_remove(part);
     ph_remove(plan);
@@ -662,12 +732,33 @@ static bool receive_resumable(ph_inbox *in, int fd, const char *header, int vers
     return send_text(fd, "OK\n");
 }
 
-ph_inbox_folder ph_inbox_folder_ready(void)
+static bool can_write_folder(const char *folder)
+{
+    char probe[1100];
+    unsigned char nonce[8];
+    if (RAND_bytes(nonce, sizeof nonce) != 1)
+        return false;
+    int n = snprintf(probe, sizeof probe, "%s/.porthole-%02x%02x%02x%02x%02x%02x%02x%02x.check",
+                     folder, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7]);
+    if (n < 0 || (size_t)n >= sizeof probe)
+        return false;
+    FILE *file = ph_fopen(probe, "wbx");
+    if (!file)
+        return false;
+    bool written = fputc('\n', file) != EOF && ph_flush_file(file);
+    bool closed = fclose(file) == 0;
+    return ph_remove(probe) == 0 && written && closed;
+}
+
+ph_inbox_folder ph_inbox_folder_ready(const ph_inbox *in)
 {
     char folder[1024];
-    if (!ph_place_save_dir(folder, sizeof folder))
+    if (!in || !ph_place_save_dir(folder, sizeof folder) || !ph_place_is_directory(in->dir))
         return PH_INBOX_FOLDER_UNAVAILABLE;
-    return volume_has_space(folder, INBOX_FREE_RESERVE) ? PH_INBOX_FOLDER_OK : PH_INBOX_FOLDER_FULL;
+    if (!volume_has_space(folder, INBOX_FREE_RESERVE) || !volume_has_space(in->dir, INBOX_FREE_RESERVE))
+        return PH_INBOX_FOLDER_FULL;
+    return can_write_folder(folder) && can_write_folder(in->dir)
+               ? PH_INBOX_FOLDER_OK : PH_INBOX_FOLDER_UNAVAILABLE;
 }
 
 bool ph_inbox_parse_probe(const char *line, char id[17])
@@ -684,7 +775,7 @@ bool ph_inbox_parse_probe(const char *line, char id[17])
 static void answer_probe(ph_inbox *in, int fd, const char *id, const char *address)
 {
     char reply[64];
-    ph_inbox_folder folder = ph_inbox_folder_ready();
+    ph_inbox_folder folder = ph_inbox_folder_ready(in);
     if (folder == PH_INBOX_FOLDER_OK)
         snprintf(reply, sizeof reply, "READY %s\n", id);
     else
@@ -733,17 +824,25 @@ static void serve(ph_inbox *in, int fd, const char *address)
     }
     if (ph_mkdir(in->dir) != 0 && errno != EEXIST)
         return;
+    pthread_mutex_lock(&in->client_lock);
+    uint64_t batch = ++in->next_batch;
+    in->active_batch = batch;
+    atomic_store(&in->receiving, true);
+    pthread_mutex_unlock(&in->client_lock);
     if (line[5] >= '2' && line[5] <= '4') {
         int version = line[5] - '0';
         memset(&in->item, 0, sizeof in->item);
         if (in->cb.progress)
-            in->cb.progress(in->cb.user, 0, total);
-        while (done < total && read_line(in, fd, line, sizeof line) &&
-               receive_resumable(in, fd, line, version)) {
+            in->cb.progress(in->cb.user, batch, 0, total);
+        while (done < total && read_line(in, fd, line, sizeof line)) {
+            bool saved = receive_resumable(in, fd, line, version);
+            inbox_active_file(in, "");
+            if (!saved)
+                break;
             done++;
             memset(&in->item, 0, sizeof in->item);
             if (in->cb.progress)
-                in->cb.progress(in->cb.user, done, total);
+                in->cb.progress(in->cb.user, batch, done, total);
         }
         if (done == total && read_line(in, fd, line, sizeof line) && !strcmp(line, "DONE"))
             send_text(fd, "BYE\n");
@@ -760,7 +859,7 @@ static void serve(ph_inbox *in, int fd, const char *address)
             }
             send_text(fd, "ERROR\n");
             if (in->cb.progress && (!in->cb.item || !in->item.id[0]))
-                in->cb.progress(in->cb.user, -1, total);
+                in->cb.progress(in->cb.user, batch, -1, total);
         }
         return;
     }
@@ -768,7 +867,7 @@ static void serve(ph_inbox *in, int fd, const char *address)
     if (!ph_place_save_dir(folder, sizeof folder))
         return;
     if (in->cb.progress)
-        in->cb.progress(in->cb.user, 0, total);
+        in->cb.progress(in->cb.user, batch, 0, total);
     while (done < total && read_line(in, fd, line, sizeof line)) {
         if (!ph_pull_parse_file(line, INBOX_FILE_MAX, &size, name, sizeof name) ||
             !volume_has_space(in->dir, size + INBOX_FREE_RESERVE) ||
@@ -777,7 +876,7 @@ static void serve(ph_inbox *in, int fd, const char *address)
         unsigned char nonce[16];
         if (RAND_bytes(nonce, sizeof nonce) != 1)
             break;
-        ph_inbox_item item = {.total = size, .bytes = size, .state = PH_INBOX_STORED};
+        ph_inbox_item item = {.total = size, .bytes = size, .batch = batch, .state = PH_INBOX_STORED};
         for (size_t i = 0; i < sizeof nonce; i++)
             snprintf(item.id + i * 2, 3, "%02x", nonce[i]);
         char staged[640];
@@ -811,7 +910,7 @@ static void serve(ph_inbox *in, int fd, const char *address)
         if (!send_text(fd, "OK\n"))
             break;
         if (in->cb.progress)
-            in->cb.progress(in->cb.user, done, total);
+            in->cb.progress(in->cb.user, batch, done, total);
     }
     if (done == total && read_line(in, fd, line, sizeof line) && !strcmp(line, "DONE"))
         send_text(fd, "BYE\n");
@@ -820,7 +919,7 @@ static void serve(ph_inbox *in, int fd, const char *address)
     if (done < total) {
         send_text(fd, "ERROR\n");
         if (in->cb.progress)
-            in->cb.progress(in->cb.user, -1, total);
+            in->cb.progress(in->cb.user, batch, -1, total);
     }
     free(paths);
 }
@@ -856,14 +955,14 @@ static void *inbox_main(void *arg)
             PH_LOGW("share: refused %s (open the Porthole app on that iPhone first)", address);
         } else {
             ph_sock_nodelay(fd);
-            if (ph_tls_accept(fd) && ph_tls_authorize(fd, in->cb.authorize, in->cb.user)) {
-                atomic_store(&in->receiving, true);
+            if (ph_tls_accept(fd) && ph_tls_authorize(fd, in->cb.authorize, in->cb.user))
                 serve(in, fd, address);
-                atomic_store(&in->receiving, false);
-            }
             ph_tls_end();
         }
         pthread_mutex_lock(&in->client_lock);
+        in->active_batch = 0;
+        in->active_file[0] = 0;
+        atomic_store(&in->receiving, false);
         in->client_fd = -1;
         ph_sock_close(fd);
         pthread_mutex_unlock(&in->client_lock);
@@ -886,6 +985,9 @@ ph_inbox *ph_inbox_start(const char *dir, const ph_inbox_callbacks *callbacks)
     }
     atomic_init(&in->stop, false);
     atomic_init(&in->disconnect, false);
+    atomic_init(&in->cancel, false);
+    atomic_init(&in->shared, false);
+    atomic_init(&in->receiving, false);
     pthread_mutex_init(&in->client_lock, NULL);
     in->client_fd = -1;
     if (pthread_create(&in->thread, NULL, inbox_main, in) != 0) {
@@ -919,10 +1021,27 @@ void ph_inbox_screen_shared(ph_inbox *in, bool shared)
         atomic_store(&in->shared, shared);
 }
 
-void ph_inbox_cancel(ph_inbox *in)
+uint64_t ph_inbox_active_batch(ph_inbox *in)
 {
-    if (in)
+    if (!in)
+        return 0;
+    pthread_mutex_lock(&in->client_lock);
+    uint64_t batch = in->active_batch;
+    pthread_mutex_unlock(&in->client_lock);
+    return batch;
+}
+
+bool ph_inbox_cancel_batch(ph_inbox *in, uint64_t batch, const char *file_id)
+{
+    if (!in || !batch)
+        return false;
+    pthread_mutex_lock(&in->client_lock);
+    bool current = in->active_batch == batch &&
+                   (!file_id || (in->active_file[0] && !strcmp(in->active_file, file_id)));
+    if (current)
         atomic_store(&in->cancel, true);
+    pthread_mutex_unlock(&in->client_lock);
+    return current;
 }
 
 void ph_inbox_disconnect(ph_inbox *in)

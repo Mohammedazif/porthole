@@ -6,6 +6,8 @@
 
 typedef struct ph_wda ph_wda;
 
+/* Accepts a hostname or address with an optional port; defaults to 8100. */
+int ph_wda_parse_endpoint(const char *text, char *host, size_t cap, int *port);
 ph_wda *ph_wda_create(const char *host, int port);
 void ph_wda_destroy(ph_wda *wda);
 void ph_wda_set_send(ph_wda *wda, int (*send)(void *user, const uint8_t *data, size_t len),

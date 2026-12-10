@@ -11,6 +11,7 @@ public sealed record RunnerOptions
     public TimeSpan NotificationTimeout { get; init; } = TimeSpan.FromMilliseconds(500);
     public TimeSpan DrainTimeout { get; init; } = TimeSpan.FromMilliseconds(750);
     public TimeSpan ReleaseTimeout { get; init; } = TimeSpan.FromMilliseconds(200);
+    public bool DiscardInputOnEof { get; init; }
 }
 
 // Input is bounded independently from the two output lanes. Overflow is fatal:
@@ -23,6 +24,7 @@ public sealed class ProtocolRunner
     private readonly Action<string> status;
     private readonly IHelperClock clock;
     private readonly RunnerOptions options;
+    private readonly Func<bool>? parentStopRequested;
     private readonly object outputLock = new(), primeLock = new();
     private Task<bool>? primeTask;
     private long primeEpoch = -1, protocolFaultEpoch = -1;
@@ -31,13 +33,14 @@ public sealed class ProtocolRunner
     private CancellationTokenSource? runSource;
 
     public ProtocolRunner(SessionGate gate, IReportNotifier notifier, Action<string> status,
-        IHelperClock? clock = null, RunnerOptions? options = null)
+        IHelperClock? clock = null, RunnerOptions? options = null, Func<bool>? parentStopRequested = null)
     {
         this.gate = gate;
         this.notifier = notifier;
         this.status = status;
         this.clock = clock ?? new SystemHelperClock();
         this.options = options ?? new RunnerOptions();
+        this.parentStopRequested = parentStopRequested;
         if (this.options.MotionCapacity <= 0 || this.options.KeyCapacity <= 0
             || this.options.IntervalMilliseconds < 5 || this.options.NotificationTimeout <= TimeSpan.Zero
             || this.options.DrainTimeout <= TimeSpan.Zero || this.options.ReleaseTimeout <= TimeSpan.Zero)
@@ -57,9 +60,12 @@ public sealed class ProtocolRunner
 
     private void Fail(string line)
     {
+        if (StopRequested) return;
         ProtocolError(line);
         runSource?.Cancel();
     }
+
+    private bool StopRequested => runCancellation.IsCancellationRequested || parentStopRequested?.Invoke() == true;
 
     public async Task RunAsync(Stream input, CancellationToken cancellationToken = default)
     {
@@ -78,6 +84,8 @@ public sealed class ProtocolRunner
         {
             await foreach (var frame in FrameReader.ReadAsync(input, Fail, run.Token).ConfigureAwait(false))
             {
+                if (StopRequested)
+                    break;
                 if (frame.Type == FrameType.PhoneAudio)
                 {
                     PhoneAudio?.Invoke(frame.Payload[0] == 1);
@@ -91,8 +99,7 @@ public sealed class ProtocolRunner
                 var destination = frame.Type is FrameType.Keyboard or FrameType.Consumer ? keys : motion;
                 if (!destination.Writer.TryWrite(new Envelope(frame, ticket)))
                 {
-                    ProtocolError(destination == keys ? "error key queue full" : "error motion queue full");
-                    run.Cancel();
+                    Fail(destination == keys ? "error key queue full" : "error motion queue full");
                     break;
                 }
             }
@@ -100,17 +107,20 @@ public sealed class ProtocolRunner
         catch (OperationCanceledException) when (run.IsCancellationRequested) { }
         catch (IOException)
         {
-            ProtocolError("error reading helper input");
+            if (!StopRequested) ProtocolError("error reading helper input");
             run.Cancel();
         }
         finally
         {
+            // Closing the desktop pipe ends authorization for queued input.
+            if (options.DiscardInputOnEof || StopRequested)
+                run.Cancel();
             motion.Writer.TryComplete();
             keys.Writer.TryComplete();
             Task drained = Task.WhenAll(sendMotion, sendKeys);
             if (!await WaitBoundedAsync(drained, options.DrainTimeout).ConfigureAwait(false))
             {
-                Emit("error input drain timed out");
+                if (!StopRequested) Emit("error input drain timed out");
                 run.Cancel();
             }
             // Release independently of the cancelled sender token. Even malformed
@@ -142,13 +152,13 @@ public sealed class ProtocolRunner
             if (!await NotifyAsync(ticket, kind, new byte[HidDescriptor.GetReportLength(kind)],
                                     runCancellation).ConfigureAwait(false))
             {
-                if (gate.IsCurrent(ticket.Token) && !runCancellation.IsCancellationRequested)
+                if (gate.IsCurrent(ticket.Token) && !StopRequested)
                     Fail($"error initial neutral {kind.ToString().ToLowerInvariant()} report could not be delivered");
                 return false;
             }
             await DelayAsync(ticket, options.IntervalMilliseconds, runCancellation).ConfigureAwait(false);
         }
-        return gate.IsCurrent(ticket.Token) && !runCancellation.IsCancellationRequested;
+        return gate.IsCurrent(ticket.Token) && !StopRequested;
     }
 
     private async Task SendLaneAsync(ChannelReader<Envelope> reader, bool motion)
@@ -161,6 +171,8 @@ public sealed class ProtocolRunner
         {
             await foreach (var envelope in reader.ReadAllAsync(runCancellation).ConfigureAwait(false))
             {
+                if (StopRequested)
+                    break;
                 var ticket = envelope.Ticket;
                 if (ticket.Lifetime.IsCancellationRequested || !gate.IsCurrent(ticket.Token))
                     continue;
@@ -178,6 +190,8 @@ public sealed class ProtocolRunner
                         healthy = false;
                         continue;
                     }
+                    if (StopRequested)
+                        break;
                     var frame = envelope.Frame;
                     // An absolute position only says where the pointer is now:
                     // while Bluetooth is behind, send the newest one with the
@@ -206,7 +220,7 @@ public sealed class ProtocolRunner
                         bool sent = await NotifyAsync(ticket, kind, frame.Payload,
                                                        runCancellation).ConfigureAwait(false);
                         healthy &= sent;
-                        if (!sent && gate.IsCurrent(ticket.Token))
+                        if (!sent && !StopRequested && gate.IsCurrent(ticket.Token))
                             Fail($"error notifying {kind.ToString().ToLowerInvariant()} report");
                         // The interval runs from the send: a notification that
                         // waited for its Bluetooth slot already used part of it.
@@ -221,10 +235,10 @@ public sealed class ProtocolRunner
                                           runCancellation).ConfigureAwait(false);
                     else if (frame.Type == FrameType.Sync && healthy
                              && Volatile.Read(ref protocolFaultEpoch) != epoch
-                             && !runCancellation.IsCancellationRequested && !ticket.Lifetime.IsCancellationRequested)
+                             && !StopRequested && !ticket.Lifetime.IsCancellationRequested)
                     {
                         uint id = BinaryPrimitives.ReadUInt32LittleEndian(frame.Payload);
-                        gate.Publish(ticket.Token, () => Emit($"sync {id}"));
+                        gate.Publish(ticket.Token, () => { if (!StopRequested) Emit($"sync {id}"); });
                     }
                 }
                 catch (OperationCanceledException) when (ticket.Lifetime.IsCancellationRequested) { }
@@ -243,12 +257,13 @@ public sealed class ProtocolRunner
 
     private async ValueTask DelayAsync(DispatchTicket ticket, int milliseconds, CancellationToken cancellationToken)
     {
+        if (StopRequested) return;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, ticket.Lifetime);
         await clock.DelayAsync(TimeSpan.FromMilliseconds(milliseconds), linked.Token).ConfigureAwait(false);
     }
 
     private async Task<bool> NotifyAsync(DispatchTicket ticket, ReportKind kind, ReadOnlyMemory<byte> payload,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool release = false)
     {
         if (!gate.IsCurrent(ticket.Token) || ticket.Lifetime.IsCancellationRequested)
             return false;
@@ -256,6 +271,7 @@ public sealed class ProtocolRunner
         Task<bool> notify;
         try
         {
+            if (linked.IsCancellationRequested || (!release && StopRequested)) return false;
             notify = notifier.NotifyAsync(ticket.Token, kind, payload, linked.Token).AsTask();
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested) { return false; }
@@ -289,15 +305,10 @@ public sealed class ProtocolRunner
         if (!gate.Capture(out var ticket))
             return;
         using var release = new CancellationTokenSource();
-        async Task SendZerosAsync()
-        {
-            foreach (var kind in new[] { ReportKind.Keyboard, ReportKind.Mouse, ReportKind.Consumer })
-            {
-                await NotifyAsync(ticket, kind, new byte[HidDescriptor.GetReportLength(kind)],
-                                  release.Token).ConfigureAwait(false);
-            }
-        }
-        if (!await WaitBoundedAsync(SendZerosAsync(), options.ReleaseTimeout).ConfigureAwait(false))
+        // Start every neutral report so a slow keyboard release cannot delay the mouse release.
+        var zeros = Enum.GetValues<ReportKind>().Select(kind => NotifyAsync(
+            ticket, kind, new byte[HidDescriptor.GetReportLength(kind)], release.Token, release: true));
+        if (!await WaitBoundedAsync(Task.WhenAll(zeros), options.ReleaseTimeout).ConfigureAwait(false))
             release.Cancel();
     }
 }

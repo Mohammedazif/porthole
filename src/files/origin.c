@@ -9,6 +9,7 @@
 #include "files/clip.h"
 #include "files/digest.h"
 #include "files/picture_hash.h"
+#include "files/places.h"
 #include "files/pull.h"
 #include "files/paired_phones.h"
 #include "session/devices.h"
@@ -104,6 +105,7 @@ struct ph_origin {
     bool apns_enabled;
     char notified_send[33];
     int push_fd;
+    uint8_t local_send_key[PH_PLACE_SEND_KEY_BYTES];
     ph_origin_send push_queue[PH_PUSH_QUEUE]; /* files waiting, oldest first */
     char active_push_key[80];
     char active_push_id[33]; /* the file going to the iPhone now */
@@ -122,6 +124,8 @@ struct ph_origin {
     char session_device[33]; /* the connected iPhone's device tag (PHONE line) */
     char session_wifi[16];    /* the connected iPhone's Wi-Fi IPv4 address (WIFI line) */
     bool clip_ready;
+    bool clip_send_allowed, clip_receive_allowed;
+    uint64_t clip_generation;
     bool ask_clip;     /* send CLIP? once the phone has enabled clipboard sync */
     bool clip_wait;    /* Ctrl+C is waiting for that answer */
     double ask_clip_ms;
@@ -445,13 +449,15 @@ static bool save_body(ph_origin *o, unsigned id, int fd, const char *dir, const 
 static bool read_exact(int fd, void *buf, size_t len)
 {
     char *p = buf;
+    char discard[16384];
 
     while (len) {
-        int n = (int)ph_tls_read(fd, p, (int)(len > (1u << 20) ? (1u << 20) : len));
+        int n = (int)ph_tls_read(fd, p ? p : discard, (int)(len > sizeof discard ? sizeof discard : len));
 
         if (n <= 0)
             return false;
-        p += n;
+        if (p)
+            p += n;
         len -= (size_t)n;
     }
     return true;
@@ -620,7 +626,7 @@ static bool verify_input_line(ph_origin *o, int fd, const char *line)
         if (!request_id(id))
             return false;
         pthread_mutex_lock(&o->lock);
-        bool ready = o->control.connected && o->control.enabled && o->reconnect_key[0];
+        bool ready = paired_client(o) && o->control.connected && o->control.enabled;
         if (begin && ready) {
             clear_verification(o, false);
             o->verification_reset = false;
@@ -647,7 +653,7 @@ static bool verify_input_line(ph_origin *o, int fd, const char *line)
         pthread_mutex_lock(&o->lock);
         bool same_request = !strcmp(reference, o->verification_id);
         bool in_time = ph_metrics_now_ms() < o->verification_deadline;
-        bool ok = same_request && o->control.connected && o->control.enabled &&
+        bool ok = same_request && paired_client(o) && o->control.connected && o->control.enabled &&
                   o->verification_code[0] && in_time &&
                   !CRYPTO_memcmp(proof, o->verification_code, 16);
         /* How many digits arrived right, for the log: a dropped key shows as
@@ -687,6 +693,22 @@ static bool paired_client(const ph_origin *o)
     return o->have_client && o->client_generation == o->pairing_generation && o->reconnect_key[0];
 }
 
+/* Called with the origin lock held whenever clipboard consent or ownership changes. */
+static void clear_clipboard(ph_origin *o)
+{
+    o->clip_generation++;
+    free(o->out_data);
+    o->out_data = NULL;
+    o->out_len = 0;
+    o->out_pending = false;
+    free(o->in_data);
+    o->in_data = NULL;
+    o->in_len = 0;
+    o->in_ready = false;
+    o->ask_clip = o->clip_wait = false;
+    o->note_sent = o->note_got = false;
+}
+
 static void push_address_file(const ph_paired_phone *phone, char name[70])
 {
     snprintf(name, 70, "apns-%s", phone->id);
@@ -709,6 +731,19 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     uint8_t *body;
 
     *consumed = false;
+    pthread_mutex_lock(&o->lock);
+    bool current = o->have_client && o->client_fd == fd &&
+                   o->client_generation == o->pairing_generation;
+    bool enrolled = current && paired_client(o);
+    pthread_mutex_unlock(&o->lock);
+    if (!current)
+        return false;
+    if (!enrolled && strcmp(line, "RESUME?") && strncmp(line, "PAIR ", 5) &&
+        strncmp(line, "PHONE ", 6) && strncmp(line, "WIFI ", 5)) {
+        /* Older phones flush diagnostics at the greeting. Discard them until PAIR. */
+        *consumed = true;
+        return !strncmp(line, "LOG ", 4);
+    }
     /* A line for this log about what the iPhone did. It can name files, so
      * only a verbose log keeps it, with control characters replaced. */
     if (!strncmp(line, "LOG ", 4)) {
@@ -727,7 +762,8 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     if (!strncmp(line, "STOP ", 5)) {
         *consumed = true;
         pthread_mutex_lock(&o->lock);
-        if (o->push_busy && o->active_push_id[0] && !strcmp(line + 5, o->active_push_id)) {
+        if (paired_client(o) && o->active_push_key[0] &&
+            !strcmp(line + 5, o->active_push_id)) {
             o->push_cancel = true;
             o->push_stopped_by_phone = true;
         }
@@ -742,7 +778,7 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     if (!strcmp(line, "CHECK 1")) {
         *consumed = true;
         pthread_mutex_lock(&o->lock);
-        o->check_capable = true;
+        o->check_capable = paired_client(o);
         pthread_mutex_unlock(&o->lock);
         return true;
     }
@@ -750,7 +786,7 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         *consumed = true;
         size_t n = strlen(line);
         pthread_mutex_lock(&o->lock);
-        if (n < sizeof o->check_answer && o->check_capable) {
+        if (n < sizeof o->check_answer && o->check_capable && paired_client(o)) {
             memcpy(o->check_answer, line, n + 1);
             o->check_answer_ready = true;
         }
@@ -765,6 +801,10 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
             !request_id(id) || enabled > 1 || screen_only > 1)
             return false;
         pthread_mutex_lock(&o->lock);
+        if (!paired_client(o)) {
+            pthread_mutex_unlock(&o->lock);
+            return false;
+        }
         o->control = (ph_control_policy){.managed = true,
                                          .connected = true,
                                          .enabled = enabled != 0,
@@ -784,6 +824,10 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         if (mode < 0)
             return false;
         pthread_mutex_lock(&o->lock);
+        if (!paired_client(o)) {
+            pthread_mutex_unlock(&o->lock);
+            return false;
+        }
         o->audio_capable = true;
         bool pc_wins = o->audio_push; /* chosen on the PC since the phone last heard */
         if (!pc_wins) {
@@ -799,7 +843,7 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     if (!strcmp(line, "VOLUME up") || !strcmp(line, "VOLUME down")) {
         *consumed = true;
         pthread_mutex_lock(&o->lock);
-        if (o->volume_steps > -32 && o->volume_steps < 32)
+        if (paired_client(o) && o->volume_steps > -32 && o->volume_steps < 32)
             o->volume_steps += line[7] == 'u' ? 1 : -1;
         pthread_mutex_unlock(&o->lock);
         return true;
@@ -829,18 +873,13 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
             enable > 1)
             return false;
         pthread_mutex_lock(&o->lock);
-        o->clip_ready = enable != 0;
-        if (!enable) {
-            o->out_pending = false;
-            free(o->out_data);
-            o->out_data = NULL;
-            o->in_ready = false;
-            free(o->in_data);
-            o->in_data = NULL;
-            o->in_len = 0;
-            o->ask_clip = false;
-            o->clip_wait = false;
+        if (!paired_client(o)) {
+            pthread_mutex_unlock(&o->lock);
+            return false;
         }
+        if (o->clip_ready != (enable != 0))
+            clear_clipboard(o);
+        o->clip_ready = enable != 0;
         pthread_mutex_unlock(&o->lock);
         int n = snprintf(reply, sizeof reply, "SYNC OK %s %u\n", id, enable);
         return send_all(fd, reply, (size_t)n);
@@ -851,18 +890,24 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         if (strlen(key) != 32 || strspn(key, "0123456789abcdef") != 32)
             return false;
         pthread_mutex_lock(&o->lock);
-        /* Only the current authenticated TLS session may finish enrollment.
-         * Leave the code valid within its original window until the key is saved. */
+        /* A setup session commits within its original window. For a paired phone,
+         * save_phone_key accepts an idempotent confirmation of its existing key. */
         bool ok = o->have_client && o->client_generation == o->pairing_generation &&
                   (*o->reconnect_key || (o->code_open && time(NULL) < o->code_expiry)) &&
                   save_phone_key(o, key);
-        if (ok)
+        if (ok) {
             o->code_open = false;
+            o->control.connected = true;
+            snprintf(o->known, sizeof o->known, "%s", o->peer);
+        }
         pthread_mutex_unlock(&o->lock);
         return ok && send_all(fd, "PAIRED\n", 7);
     }
     if (strcmp(line, "RESUME?") == 0) {
-        o->resumable = true;
+        pthread_mutex_lock(&o->lock);
+        if (o->have_client && o->client_generation == o->pairing_generation)
+            o->resumable = true;
+        pthread_mutex_unlock(&o->lock);
         *consumed = true;
         return send_all(fd, "RESUME 2\n", 9);
     }
@@ -926,6 +971,10 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
     }
     if (!strcmp(line, "FILES 3") || !strcmp(line, "FILES 2") || !strcmp(line, "FILES")) {
         pthread_mutex_lock(&o->lock);
+        if (!paired_client(o)) {
+            pthread_mutex_unlock(&o->lock);
+            return false;
+        }
         o->files_ok = true;
         if (line[5])
             o->resumable = true;
@@ -1005,13 +1054,17 @@ static bool accept_clip_line(ph_origin *o, int fd, const char *line, bool *consu
         PH_LOGW("clipboard: ignored a bad item from the iPhone");
         return false;
     }
-    body = malloc(size);
-    if (!body || !read_exact(fd, body, size)) {
+    pthread_mutex_lock(&o->lock);
+    uint64_t generation = o->clip_generation;
+    bool receive = o->clip_receive_allowed && o->clip_ready && paired_client(o);
+    pthread_mutex_unlock(&o->lock);
+    body = receive ? malloc(size) : NULL;
+    if ((receive && !body) || !read_exact(fd, body, size)) {
         free(body);
         return false;
     }
     pthread_mutex_lock(&o->lock);
-    if (!o->clip_ready) {
+    if (!body || generation != o->clip_generation || !paired_client(o)) {
         pthread_mutex_unlock(&o->lock);
         free(body);
         return true;
@@ -1034,11 +1087,11 @@ static bool send_outgoing(ph_origin *o, int fd)
     size_t len = 0;
     char kind = 0;
     char hdr[64];
-    int hdr_len;
-    bool ok;
+    uint64_t generation = 0;
 
     pthread_mutex_lock(&o->lock);
-    if (o->clip_ready && o->out_pending && o->out_data) {
+    if (o->clip_ready && o->clip_send_allowed && paired_client(o) && o->out_pending) {
+        generation = o->clip_generation;
         data = o->out_data;
         len = o->out_len;
         kind = o->out_kind;
@@ -1049,45 +1102,84 @@ static bool send_outgoing(ph_origin *o, int fd)
     pthread_mutex_unlock(&o->lock);
     if (!data)
         return true;
-    hdr_len = snprintf(hdr, sizeof hdr, "CLIP %c %zu\n", kind, len);
-    ok = hdr_len > 0 && (size_t)hdr_len < sizeof hdr && send_all(fd, hdr, (size_t)hdr_len)
-         && send_all(fd, data, len);
-    if (!ok) {
-        pthread_mutex_lock(&o->lock);
-        if (!o->out_pending) {
-            o->out_data = data;
-            o->out_len = len;
-            o->out_kind = kind;
-            o->out_pending = true;
-            data = NULL;
-        }
-        pthread_mutex_unlock(&o->lock);
+    if (!ph_origin_clip_current(o, generation)) {
         free(data);
-        return false;
+        return true;
+    }
+    int hdr_len = snprintf(hdr, sizeof hdr, "CLIP %c %zu\n", kind, len);
+    bool ok = hdr_len > 0 && (size_t)hdr_len < sizeof hdr && send_all(fd, hdr, (size_t)hdr_len);
+    for (size_t offset = 0; ok && offset < len;) {
+        size_t chunk = len - offset < 16384 ? len - offset : 16384;
+        /* Stop the framed stream if consent is revoked partway through an item. */
+        ok = ph_origin_clip_current(o, generation) && send_all(fd, data + offset, chunk);
+        offset += chunk;
     }
     free(data);
+    if (!ok)
+        return false;
     pthread_mutex_lock(&o->lock);
-    o->note_sent = true;
+    if (generation == o->clip_generation)
+        o->note_sent = true;
     pthread_mutex_unlock(&o->lock);
     PH_LOGI("clipboard: sent %s to the iPhone (%zu bytes)", kind == 'P' ? "an image" : "text", len);
     return true;
 }
 
-#define PH_PUSH_PORT 47734
 #define PH_PUSH_MAX PH_TRANSFER_MAX_BYTES
+
+static size_t utf8_width(const unsigned char *s, size_t remaining)
+{
+    if (s[0] < 0x80)
+        return 1;
+    if (s[0] < 0xc2 || s[0] > 0xf4)
+        return 0;
+    size_t width = s[0] < 0xe0 ? 2 : s[0] < 0xf0 ? 3 : 4;
+    if (width > remaining)
+        return 0;
+    for (size_t i = 1; i < width; i++)
+        if ((s[i] & 0xc0) != 0x80)
+            return 0;
+    if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] >= 0xa0) ||
+        (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] > 0x8f))
+        return 0;
+    return width;
+}
 
 static bool safe_name(const char *path, char *out, size_t cap)
 {
     const char *base = ph_path_base(path);
-    size_t i, n = 0;
-
     if (!base || !base[0] || !out || cap < 2)
         return false;
-    for (i = 0; base[i] && n + 1 < cap; i++) {
+
+    size_t length = strlen(base), suffix = 0, n = 0;
+    const char *extension = strrchr(base, '.');
+    if (length >= cap && extension && extension != base) {
+        size_t candidate = strlen(extension);
+        if (candidate > 1 && candidate <= 16 && candidate < cap - 1 &&
+            strspn(extension + 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") ==
+            candidate - 1)
+            suffix = candidate;
+    }
+    size_t stem = length - suffix, limit = cap - 1 - suffix;
+    for (size_t i = 0; i < stem;) {
         unsigned char c = (unsigned char)base[i];
-        if (c < 32 || c == '/' || c == '\\' || c == '"')
-            c = '_';
-        out[n++] = (char)c;
+        size_t width = utf8_width((const unsigned char *)base + i, stem - i);
+        if (width > limit - n)
+            break;
+        if (!width || (width == 1 && (c < 32 || c == 127 || c == '/' || c == '\\' || c == '"'))) {
+            if (n == limit)
+                break;
+            out[n++] = '_';
+            i++;
+        } else {
+            memcpy(out + n, base + i, width);
+            n += width;
+            i += width;
+        }
+    }
+    if (suffix) {
+        memcpy(out + n, extension, suffix);
+        n += suffix;
     }
     out[n] = 0;
     return n > 0 && strcmp(out, ".") != 0 && strcmp(out, "..") != 0;
@@ -1116,23 +1208,50 @@ static bool append_result(ph_origin *o, ph_origin_send_state state, const ph_ori
     return true;
 }
 
-/* Caller holds the lock. A queued send always belongs to the selected pairing. */
+/* Caller holds the lock. Only the selected pairing's jobs can leave the queue. */
+static int selected_queued_push(const ph_origin *o)
+{
+    const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
+    if (selected)
+        for (int i = 0; i < o->push_count; i++)
+            if (!strcmp(o->push_queue[i].phone, selected->id))
+                return i;
+    return -1;
+}
+
 static void refresh_queued_push(ph_origin *o)
 {
-    if (o->active_push_key[0])
+    if (o->active_push_key[0] && paired_client(o))
         return;
-    o->push_busy = o->push_count > 0;
+    int index = selected_queued_push(o);
+    o->push_busy = index >= 0;
     snprintf(o->push_busy_name, sizeof o->push_busy_name, "%s",
-             o->push_busy ? o->push_queue[0].name : "");
+             index >= 0 ? o->push_queue[index].name : "");
     o->push_size = 0;
     o->push_done = 0;
 }
 
+static void remove_queued_push(ph_origin *o, int index)
+{
+    int remaining = --o->push_count - index;
+    memmove(o->push_queue + index, o->push_queue + index + 1, (size_t)remaining * sizeof o->push_queue[0]);
+}
+
 static void cancel_queued_pushes(ph_origin *o)
 {
-    for (int i = 0; i < o->push_count; i++)
-        append_result(o, PH_SEND_CANCELED, &o->push_queue[i]);
-    o->push_count = 0;
+    int index;
+    while ((index = selected_queued_push(o)) >= 0) {
+        append_result(o, PH_SEND_CANCELED, &o->push_queue[index]);
+        remove_queued_push(o, index);
+    }
+    refresh_queued_push(o);
+}
+
+static void drop_forgotten_pushes(ph_origin *o)
+{
+    for (int i = o->push_count - 1; i >= 0; i--)
+        if (ph_paired_phones_find(&o->phones, o->push_queue[i].phone) < 0)
+            remove_queued_push(o, i);
     refresh_queued_push(o);
 }
 
@@ -1141,9 +1260,9 @@ static void push_result(ph_origin *o, ph_origin_send_state state, ph_origin_send
     pthread_mutex_lock(&o->lock);
     if (state == PH_SEND_STORED)
         send->confirmed = send->bytes;
-    if (o->client_generation == o->pairing_generation)
-        append_result(o, state, send);
+    append_result(o, state, send);
     o->active_push_key[0] = 0;
+    o->active_push_id[0] = 0;
     refresh_queued_push(o);
     pthread_mutex_unlock(&o->lock);
 }
@@ -1208,9 +1327,10 @@ static bool service_during_hash(void *user)
     struct hash_transfer *work = user;
     ph_origin *o = work->origin;
     pthread_mutex_lock(&o->lock);
-    work->canceled = o->push_cancel;
+    work->connected = work->connected && paired_client(o);
+    work->canceled = work->connected && o->push_cancel;
     pthread_mutex_unlock(&o->lock);
-    if (work->canceled || atomic_load(&o->stop))
+    if (!work->connected || work->canceled || atomic_load(&o->stop))
         return false;
     work->connected = read_pending_commands(o, work->fd);
     return work->connected;
@@ -1316,15 +1436,14 @@ static bool send_push(ph_origin *o, int fd)
     unsigned long long left;
 
     pthread_mutex_lock(&o->lock);
-    if (!o->push_count || !o->files_ok || !o->have_client || o->channels_paused ||
-        o->client_generation != o->pairing_generation) {
+    int index = selected_queued_push(o);
+    if (index < 0 || !o->files_ok || !paired_client(o) || o->channels_paused) {
         pthread_mutex_unlock(&o->lock);
         return true;
     }
-    job = o->push_queue[0];
+    job = o->push_queue[index];
     memcpy(o->active_push_key, job.resume_key, sizeof o->active_push_key);
-    memmove(o->push_queue, o->push_queue + 1, sizeof o->push_queue[0] * (size_t)(o->push_count - 1));
-    o->push_count--;
+    remove_queued_push(o, index);
     /* Cancel empties the queue, so a file taken from it starts uncancelled. */
     o->push_cancel = false;
     o->push_stopped_by_phone = false;
@@ -1360,9 +1479,15 @@ static bool send_push(ph_origin *o, int fd)
         return work.connected;
     }
     pthread_mutex_lock(&o->lock);
-    if (o->client_generation == o->pairing_generation)
+    bool current = paired_client(o);
+    if (current)
         append_result(o, PH_SEND_ACTIVE, &job);
     pthread_mutex_unlock(&o->lock);
+    if (!current) {
+        fclose(file);
+        push_result(o, PH_SEND_FAILED, &job);
+        return false;
+    }
     const char *ticket = resumable ? job.id : "";
     hdr_len = resumable
                   ? snprintf(hdr, sizeof hdr, "PUSH%d %s %s %llu %s\n", chunked ? 3 : 2, ticket, job.digest,
@@ -1411,12 +1536,13 @@ static bool send_push(ph_origin *o, int fd)
         size_t n = fread(chunk, 1, want, file);
 
         pthread_mutex_lock(&o->lock);
+        current = paired_client(o);
         cancel = o->push_cancel;
         /* A drag waits for this link: pause the file and let the drag through. */
         yield = !cancel && chunked && resumable && o->ask;
         bool live = o->screen_live;
         pthread_mutex_unlock(&o->lock);
-        if (cancel || yield)
+        if (!current || cancel || yield)
             break;
         if (live) {
             double now = now_ms();
@@ -1450,6 +1576,11 @@ static bool send_push(ph_origin *o, int fd)
                  send_clip_ask(o, fd) && send_check_ask(o, fd) && send_outgoing(o, fd);
     }
     fclose(file);
+    if (!current) {
+        job.confirmed = (unsigned long long)size - left;
+        push_result(o, PH_SEND_FAILED, &job);
+        return false;
+    }
     if (yield && ok) {
         /* The iPhone keeps what arrived; the file goes first in the queue and
          * continues from there (OFFSET) as soon as the drag is done. */
@@ -1459,14 +1590,20 @@ static bool send_push(ph_origin *o, int fd)
         PH_LOGI("send: %s paused for a drag at %llu of %lld bytes; it continues right after", ph_log_private(job.name),
                 (unsigned long long)job.confirmed, size);
         pthread_mutex_lock(&o->lock);
-        if (o->client_generation == o->pairing_generation && o->push_count < PH_PUSH_QUEUE) {
+        bool queued = paired_client(o) && o->push_count < PH_PUSH_QUEUE;
+        if (queued) {
             memmove(o->push_queue + 1, o->push_queue, sizeof o->push_queue[0] * (size_t)o->push_count);
             o->push_queue[0] = job;
             o->push_count++;
         }
         o->active_push_key[0] = 0;
         o->active_push_id[0] = 0;
+        refresh_queued_push(o);
         pthread_mutex_unlock(&o->lock);
+        if (!queued) {
+            push_result(o, PH_SEND_FAILED, &job);
+            return false;
+        }
         return send_all(fd, paused, (size_t)length);
     }
     if (cancel && chunked) {
@@ -1512,6 +1649,11 @@ static bool read_pending_commands(ph_origin *o, int fd)
         struct pollfd p = {.fd = fd, .events = POLLIN};
         char line[PH_APNS_TOKEN_MAX + 160];
         bool consumed = false;
+        pthread_mutex_lock(&o->lock);
+        bool switching = o->switch_notice;
+        pthread_mutex_unlock(&o->lock);
+        if (switching)
+            return true; /* the idle loop sends SWITCHED before closing */
         int pr = ph_tls_pending(fd) ? 1 : ph_poll(&p, 1, 0);
 
         if (pr < 0) {
@@ -1558,7 +1700,7 @@ static bool send_audio_set(ph_origin *o, int fd)
     int mode = -1;
 
     pthread_mutex_lock(&o->lock);
-    if (o->audio_push && o->audio_capable && o->phone_audio >= 0) {
+    if (paired_client(o) && o->audio_push && o->audio_capable && o->phone_audio >= 0) {
         o->audio_push = false;
         mode = o->phone_audio;
     }
@@ -1577,7 +1719,8 @@ static bool send_clip_ask(ph_origin *o, int fd)
     bool due = false;
 
     pthread_mutex_lock(&o->lock);
-    if (o->ask_clip && o->clip_ready && now_ms() - o->ask_clip_ms >= 250.0) {
+    if (o->ask_clip && o->clip_ready && o->clip_receive_allowed && paired_client(o) &&
+        now_ms() - o->ask_clip_ms >= 250.0) {
         o->ask_clip = false;
         due = true;
     }
@@ -1711,6 +1854,7 @@ static bool select_phone(ph_origin *o, int index)
     invalidate_session(o, true);
     o->phones = next;
     use_selected_phone(o);
+    refresh_queued_push(o);
     o->code_open = false;
     o->selection_serial++;
     return true;
@@ -1830,7 +1974,8 @@ static bool take_session(ph_origin *o, int fd, const char *peer, const char *cre
             shutdown(o->client_fd, SHUT_RDWR);
         wait_briefly(o, 250);
     }
-    const char *key = o->reconnect_key[0] ? o->reconnect_key : o->code_open ? o->token : "";
+    const char *key = o->reconnect_key[0] ? o->reconnect_key :
+                      o->code_open && time(NULL) < o->code_expiry ? o->token : "";
     bool current = !o->stop && *key && strlen(credential) == strlen(key) &&
                    !CRYPTO_memcmp(credential, key, strlen(key));
     if (current) {
@@ -1840,6 +1985,7 @@ static bool take_session(ph_origin *o, int fd, const char *peer, const char *cre
         memcpy(o->channel_ticket, ticket, 65);
         o->session_device[0] = 0;
         o->session_wifi[0] = 0;
+        clear_clipboard(o);
         o->have_client = true;
         o->channels_paused = false;
         o->client_generation = o->pairing_generation;
@@ -1853,8 +1999,9 @@ static bool take_session(ph_origin *o, int fd, const char *peer, const char *cre
         o->check_ask_pending = false;
         o->check_answer_ready = false;
         o->connection_serial++;
-        o->control.connected = true;
-        snprintf(o->known, sizeof o->known, "%s", peer);
+        o->control.connected = paired_client(o);
+        if (o->control.connected)
+            snprintf(o->known, sizeof o->known, "%s", peer);
     }
     pthread_mutex_unlock(&o->lock);
     return current;
@@ -2112,10 +2259,6 @@ static void serve_client(ph_origin *o, int fd, const char *peer)
     }
 done:
     pthread_mutex_lock(&o->lock);
-    if (!o->reconnect_key[0] || o->channels_paused)
-        cancel_queued_pushes(o);
-    else
-        refresh_queued_push(o);
     o->channel_ticket[0] = 0;
     o->have_client = false;
     o->control.connected = false;
@@ -2132,15 +2275,8 @@ done:
     o->check_answer_ready = false;
     o->client_fd = -1;
     o->clip_ready = false;
-    o->ask_clip = false;
-    o->clip_wait = false;
-    free(o->out_data);
-    o->out_data = NULL;
-    o->out_pending = false;
-    o->in_ready = false;
-    free(o->in_data);
-    o->in_data = NULL;
-    o->in_len = 0;
+    clear_clipboard(o);
+    o->volume_steps = 0;
     if (o->ask) {
         o->ask = false;
         o->ready = PH_ORIGIN_TRANSFER_FAILED;
@@ -2148,27 +2284,32 @@ done:
     }
     o->serving = false;
     o->switch_notice = false;
+    refresh_queued_push(o);
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
 }
 
 static void listen_send(ph_origin *o)
 {
-    int fd = ph_sock_listen(PH_PUSH_PORT, true, 2);
+    int fd = ph_sock_listen(PH_PLACE_SEND_PORT, true, 2);
 
     o->push_fd = -1;
     if (fd < 0) {
-        PH_LOGW("send: local port %d is unavailable", PH_PUSH_PORT);
+        PH_LOGW("send: local port %d is unavailable", PH_PLACE_SEND_PORT);
+        return;
+    }
+    if (!ph_place_create_send_key(o->local_send_key)) {
+        ph_sock_close(fd);
+        PH_LOGW("send: unable to secure the local Send to channel");
         return;
     }
     o->push_fd = fd;
-    PH_LOGI("send: drop a file on the window, or send a path to 127.0.0.1:%d", PH_PUSH_PORT);
+    PH_LOGI("send: drop a file on the window or use Porthole --send");
 }
 
 static void take_local_send(ph_origin *o)
 {
-    char buf[1200];
-    size_t n = 0;
+    char path[PH_PLACE_SEND_PATH_BYTES], profile[65];
     int fd;
 
     if (!o || o->push_fd < 0)
@@ -2177,20 +2318,13 @@ static void take_local_send(ph_origin *o)
     if (fd < 0)
         return;
     ph_sock_timeout(fd, 2);
-    while (n + 1 < sizeof buf) {
-        int got = (int)recv(fd, buf + n, 1, 0);
-        if (got <= 0)
-            break;
-        if (buf[n] == '\n')
-            break;
-        n++;
-    }
-    buf[n] = 0;
-    if (n && buf[n - 1] == '\r')
-        buf[n - 1] = 0;
-    if (strncmp(buf, "SEND ", 5) == 0 && buf[5]) {
-        bool queued = ph_origin_put_file(o, buf + 5);
-        send(fd, queued ? "OK\n" : "NO\n", 3, MSG_NOSIGNAL);
+    if (ph_origin_selected_id(o, profile)) {
+        /* Keep the whole CLI invocation bound to the recipient at admission. */
+        while (!o->stop && ph_place_read_send_request(fd, o->local_send_key, path, sizeof path)) {
+            bool queued = !ph_origin_queue_file_for_phone(o, path, profile);
+            if (send(fd, queued ? "OK\n" : "NO\n", 3, MSG_NOSIGNAL) != 3)
+                break;
+        }
     }
     ph_sock_close(fd);
 }
@@ -2238,13 +2372,13 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
     }
     const char *reason = "Couldn’t prepare this file.";
     pthread_mutex_lock(&o->lock);
-    if (phone_id) {
-        const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
-        if (!selected || strcmp(selected->id, phone_id)) {
-            reason = "The selected iPhone is no longer available.";
-            goto reject;
-        }
+    const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
+    if (!selected || (phone_id && strcmp(selected->id, phone_id))) {
+        reason = phone_id && phone_id[0] ? "The selected iPhone is no longer available."
+                                       : "Pair an iPhone before sending files.";
+        goto reject;
     }
+    memcpy(send.phone, selected->id, sizeof send.phone);
     if (o->channels_paused) {
         reason = "Reconnect your iPhone, then try again.";
         goto reject;
@@ -2266,8 +2400,9 @@ static const char *queue_file(ph_origin *o, const char *path, const ph_origin_se
         goto reject;
     }
     for (int i = 0; i < o->push_count; i++) {
-        if (!strcmp(o->push_queue[i].resume_key, send.resume_key) ||
-            !strcmp(o->push_queue[i].path, path)) {
+        if (!strcmp(o->push_queue[i].phone, send.phone) &&
+            (!strcmp(o->push_queue[i].resume_key, send.resume_key) ||
+             !strcmp(o->push_queue[i].path, path))) {
             reason = "This file is already in the send queue.";
             goto reject;
         }
@@ -2322,7 +2457,13 @@ bool ph_origin_restart_file(ph_origin *o, const char *path)
 
 bool ph_origin_retry_file(ph_origin *o, const ph_origin_send *previous, bool restart)
 {
-    return previous && !queue_file(o, previous->path, previous, restart, NULL);
+    return previous && ph_origin_retry_file_for_phone(o, previous, restart, previous->phone);
+}
+
+bool ph_origin_retry_file_for_phone(ph_origin *o, const ph_origin_send *previous, bool restart,
+                                    const char *id)
+{
+    return previous && id && id[0] && !queue_file(o, previous->path, previous, restart, id);
 }
 
 bool ph_origin_push_busy(ph_origin *o, char *name, size_t name_len)
@@ -2357,25 +2498,40 @@ bool ph_origin_push_waiting(ph_origin *o)
     if (!o)
         return false;
     pthread_mutex_lock(&o->lock);
-    bool waiting = o->push_count > 0 && !o->active_push_key[0] && !o->files_ok;
+    bool waiting = selected_queued_push(o) >= 0 &&
+                   (!o->active_push_key[0] || !paired_client(o)) && !o->files_ok;
     pthread_mutex_unlock(&o->lock);
     return waiting;
 }
 
-void ph_origin_cancel_push(ph_origin *o)
+static bool active_send_for(const ph_origin *o, const char *phone_id)
 {
-    if (!o)
-        return;
+    const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
+    return selected && !strcmp(phone_id, selected->id) && paired_client(o) && o->active_push_id[0];
+}
+
+bool ph_origin_active_send(ph_origin *o, const char *phone_id, char transfer_id[33])
+{
+    if (!o || !phone_id || !transfer_id)
+        return false;
     pthread_mutex_lock(&o->lock);
-    if (o->active_push_key[0]) {
-        o->push_cancel = true;
-    } else if (o->push_count) {
-        append_result(o, PH_SEND_CANCELED, &o->push_queue[0]);
-        o->push_count--;
-        memmove(o->push_queue, o->push_queue + 1, sizeof o->push_queue[0] * (size_t)o->push_count);
-        refresh_queued_push(o);
-    }
+    bool active = active_send_for(o, phone_id);
+    if (active)
+        memcpy(transfer_id, o->active_push_id, 33);
     pthread_mutex_unlock(&o->lock);
+    return active;
+}
+
+bool ph_origin_cancel_active_send(ph_origin *o, const char *phone_id, const char *transfer_id)
+{
+    if (!o || !phone_id || !transfer_id)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool current = active_send_for(o, phone_id) && !strcmp(transfer_id, o->active_push_id);
+    if (current)
+        o->push_cancel = true;
+    pthread_mutex_unlock(&o->lock);
+    return current;
 }
 
 bool ph_origin_cancel_queued(ph_origin *o, uint64_t history_id, const char *transfer_id)
@@ -2384,13 +2540,14 @@ bool ph_origin_cancel_queued(ph_origin *o, uint64_t history_id, const char *tran
     if (!o)
         return false;
     pthread_mutex_lock(&o->lock);
-    for (int i = 0; i < o->push_count && !found; i++) {
+    const ph_paired_phone *selected = ph_paired_phones_selected(&o->phones);
+    for (int i = 0; selected && i < o->push_count && !found; i++) {
         ph_origin_send *job = &o->push_queue[i];
-        if ((history_id && job->history_id == history_id) ||
-            (transfer_id && transfer_id[0] && !strcmp(job->id, transfer_id))) {
+        if (!strcmp(job->phone, selected->id) &&
+            (transfer_id && transfer_id[0] ? !strcmp(job->id, transfer_id)
+                                           : history_id && job->history_id == history_id)) {
             append_result(o, PH_SEND_CANCELED, job);
-            memmove(job, job + 1, sizeof *job * (size_t)(o->push_count - i - 1));
-            o->push_count--;
+            remove_queued_push(o, i);
             refresh_queued_push(o);
             found = true;
         }
@@ -2478,10 +2635,11 @@ static void notify_waiting_phone(ph_origin *o)
     char key[70] = "", token[PH_APNS_TOKEN_MAX + 1];
     pthread_mutex_lock(&o->lock);
     const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
-    if (phone && o->push_count && !o->have_client && !o->channels_paused &&
-        strcmp(o->notified_send, o->push_queue[0].id)) {
+    int index = selected_queued_push(o);
+    if (phone && index >= 0 && !o->have_client && !o->channels_paused &&
+        strcmp(o->notified_send, o->push_queue[index].id)) {
         push_address_file(phone, key);
-        memcpy(o->notified_send, o->push_queue[0].id, sizeof o->notified_send);
+        memcpy(o->notified_send, o->push_queue[index].id, sizeof o->notified_send);
     }
     pthread_mutex_unlock(&o->lock);
     if (key[0] && ph_config_read_line(key, token, sizeof token) &&
@@ -2621,6 +2779,7 @@ ph_origin *ph_origin_start(char *hint, size_t hint_len, ph_origin_start_status *
     for (int i = 0; i < PH_ORIGIN_CONNECTIONS; i++)
         o->connection_fds[i] = -1;
     o->pairing_generation = 1;
+    o->clip_generation = 1;
     o->phone_audio = -1;
     o->apns_enabled = ph_apns_load(&o->apns);
     atomic_init(&o->stop, false);
@@ -2702,26 +2861,15 @@ static void invalidate_session(ph_origin *o, bool switched)
     o->known[0] = 0;
     o->pairing_generation++;
     o->have_client = false;
+    o->control.connected = false;
+    o->volume_steps = 0;
+    if (!o->audio_push)
+        o->phone_audio = -1;
     clear_verification(o, false);
     o->verification_reset = false;
     o->clip_ready = false;
-    o->note_got = o->note_sent = false;
-    o->push_cancel = true;
-    /* There is no current send history to update after changing pairings. */
-    o->push_count = 0;
-    refresh_queued_push(o);
-    while (o->results) {
-        struct transfer_result *entry = o->results;
-        o->results = entry->next;
-        free(entry);
-    }
-    o->last_result = NULL;
-    free(o->in_data);
-    o->in_data = NULL;
-    o->in_ready = false;
-    free(o->out_data);
-    o->out_data = NULL;
-    o->out_pending = false;
+    clear_clipboard(o);
+    o->files_ok = false;
     if (o->client_fd >= 0 && switched) {
         o->switch_notice = true;
         o->switch_deadline = ph_metrics_now_ms() + 1500;
@@ -2772,6 +2920,7 @@ static bool open_pairing_code(ph_origin *o, bool replace, char *hint, size_t hin
     /* A phone kept for Add iPhone waits; one New code replaced is forgotten. */
     invalidate_session(o, !replace);
     use_selected_phone(o);
+    drop_forgotten_pushes(o);
     o->selection_serial++;
     snprintf(o->token, sizeof o->token, "%s", token);
     memset(o->failures, 0, sizeof o->failures);
@@ -2858,8 +3007,10 @@ bool ph_origin_remove_saved_phone(ph_origin *o, const char *id)
     if (ok) {
         remove_phone(&next, index);
         ok = ph_paired_phones_save(&next);
-        if (ok)
+        if (ok) {
             o->phones = next;
+            drop_forgotten_pushes(o);
+        }
     }
     pthread_mutex_unlock(&o->lock);
     return ok;
@@ -2988,6 +3139,45 @@ unsigned ph_origin_inbox_phone(ph_origin *o, const char *ticket, char id[65])
     return generation;
 }
 
+bool ph_origin_revoke_inbox(ph_origin *o, const char *ticket, char name[64], char hint[96])
+{
+    if (!o || !ticket || strlen(ticket) != 64 || !name || !hint)
+        return false;
+    hint[0] = 0;
+    char token[16];
+    pthread_mutex_lock(&o->lock);
+    int index = inbox_phone_index(o, ticket);
+    bool selected = index >= 0 && index == o->phones.selected;
+    bool ok = index >= 0 && (!selected || make_token(token, sizeof token));
+    if (ok) {
+        ph_paired_phones next = o->phones;
+        const ph_paired_phone *phone = &o->phones.items[index];
+        snprintf(name, 64, "%s", phone->alias[0] ? phone->alias : phone->remote);
+        remove_phone(&next, index);
+        ok = ph_paired_phones_save(&next);
+        if (ok) {
+            o->phones = next;
+            if (selected) {
+                invalidate_session(o, false);
+                use_selected_phone(o);
+                o->selection_serial++;
+                memcpy(o->token, token, sizeof o->token);
+                memset(o->failures, 0, sizeof o->failures);
+                o->code_open = true;
+                o->code_expiry = time(NULL) + 600;
+            }
+            drop_forgotten_pushes(o);
+        }
+    }
+    pthread_mutex_unlock(&o->lock);
+    if (ok && selected) {
+        char ip[64];
+        lan_address(ip, sizeof ip);
+        fill_hint(hint, 96, ip, token);
+    }
+    return ok;
+}
+
 bool ph_origin_saved_phone_name(ph_origin *o, const char *id, char *out, size_t len)
 {
     if (!o || !id || !out || !len)
@@ -3017,14 +3207,23 @@ void ph_origin_screen_live(ph_origin *o, unsigned generation, bool live)
 
 bool ph_origin_selected_id(ph_origin *o, char id[65])
 {
+    return ph_origin_selected_snapshot(o, id) != 0 && id[0];
+}
+
+unsigned ph_origin_selected_snapshot(ph_origin *o, char id[65])
+{
+    if (!id)
+        return 0;
+    id[0] = 0;
     if (!o)
-        return false;
+        return 0;
     pthread_mutex_lock(&o->lock);
+    unsigned generation = o->pairing_generation;
     const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
     if (phone)
         memcpy(id, phone->id, 65);
     pthread_mutex_unlock(&o->lock);
-    return phone != NULL;
+    return generation;
 }
 
 void ph_origin_stop(ph_origin *o)
@@ -3053,6 +3252,7 @@ void ph_origin_stop(ph_origin *o)
         pthread_join(o->send_thread, NULL);
     ph_sock_close(o->listen_fd);
     ph_sock_close(o->push_fd);
+    OPENSSL_cleanse(o->local_send_key, sizeof o->local_send_key);
     free(o->out_data);
     free(o->in_data);
     while (o->results) {
@@ -3177,7 +3377,7 @@ bool ph_origin_ask(ph_origin *o, uint64_t hash, double aspect, const uint8_t *th
     pthread_mutex_lock(&o->lock);
     /* An ask the link has not sent yet is replaced: the newest press is the one that
      * counts, and refusing it would read as a lost iPhone. */
-    if (o->have_client) {
+    if (paired_client(o)) {
         o->hash = hash;
         o->aspect = aspect;
         o->have_thumb = thumb != NULL;
@@ -3235,7 +3435,34 @@ ph_origin_result ph_origin_take(ph_origin *o, char *path, size_t path_len)
     return result;
 }
 
-bool ph_origin_put_clip(ph_origin *o, char kind, const void *data, size_t len)
+void ph_origin_clip_permissions(ph_origin *o, bool send, bool receive)
+{
+    if (!o)
+        return;
+    pthread_mutex_lock(&o->lock);
+    if (o->clip_send_allowed != send || o->clip_receive_allowed != receive)
+        clear_clipboard(o);
+    o->clip_send_allowed = send;
+    o->clip_receive_allowed = receive;
+    pthread_mutex_unlock(&o->lock);
+}
+
+static bool current_clipboard(const ph_origin *o, uint64_t generation)
+{
+    return generation == o->clip_generation && o->clip_ready && paired_client(o);
+}
+
+bool ph_origin_clip_current(ph_origin *o, uint64_t generation)
+{
+    if (!o)
+        return false;
+    pthread_mutex_lock(&o->lock);
+    bool current = current_clipboard(o, generation);
+    pthread_mutex_unlock(&o->lock);
+    return current;
+}
+
+bool ph_origin_put_clip(ph_origin *o, uint64_t generation, char kind, const void *data, size_t len)
 {
     size_t max;
     uint8_t *copy;
@@ -3250,7 +3477,7 @@ bool ph_origin_put_clip(ph_origin *o, char kind, const void *data, size_t len)
         return false;
     memcpy(copy, data, len);
     pthread_mutex_lock(&o->lock);
-    if (!o->have_client || !o->clip_ready) {
+    if (!o->clip_send_allowed || !current_clipboard(o, generation)) {
         pthread_mutex_unlock(&o->lock);
         free(copy);
         return false;
@@ -3265,7 +3492,7 @@ bool ph_origin_put_clip(ph_origin *o, char kind, const void *data, size_t len)
     return true;
 }
 
-bool ph_origin_take_clip(ph_origin *o, char *kind, void **data, size_t *len)
+bool ph_origin_take_clip(ph_origin *o, uint64_t generation, char *kind, void **data, size_t *len)
 {
     bool ok = false;
 
@@ -3273,7 +3500,7 @@ bool ph_origin_take_clip(ph_origin *o, char *kind, void **data, size_t *len)
         return false;
     *data = NULL;
     pthread_mutex_lock(&o->lock);
-    if (o->in_ready && o->in_data) {
+    if (o->clip_receive_allowed && current_clipboard(o, generation) && o->in_ready) {
         *kind = o->in_kind;
         *data = o->in_data;
         *len = o->in_len;
@@ -3288,13 +3515,17 @@ bool ph_origin_take_clip(ph_origin *o, char *kind, void **data, size_t *len)
     return ok;
 }
 
-unsigned ph_origin_clip_flags(ph_origin *o)
+unsigned ph_origin_clip_flags(ph_origin *o, uint64_t *generation)
 {
     unsigned flags = 0;
 
+    if (generation)
+        *generation = 0;
     if (!o)
         return 0;
     pthread_mutex_lock(&o->lock);
+    if (generation)
+        *generation = o->clip_generation;
     if (o->note_sent)
         flags |= PH_ORIGIN_CLIP_SENT;
     if (o->note_got)
@@ -3307,16 +3538,20 @@ unsigned ph_origin_clip_flags(ph_origin *o)
     return flags;
 }
 
-void ph_origin_ask_clip(ph_origin *o)
+bool ph_origin_ask_clip(ph_origin *o)
 {
     if (!o)
-        return;
+        return false;
     pthread_mutex_lock(&o->lock);
-    o->ask_clip = true;
-    o->clip_wait = true;
-    o->ask_clip_ms = now_ms();
-    pthread_cond_broadcast(&o->cond);
+    bool allowed = o->clip_receive_allowed && o->clip_ready && paired_client(o);
+    if (allowed) {
+        o->ask_clip = true;
+        o->clip_wait = true;
+        o->ask_clip_ms = now_ms();
+        pthread_cond_broadcast(&o->cond);
+    }
     pthread_mutex_unlock(&o->lock);
+    return allowed;
 }
 
 bool ph_origin_clip_waiting(ph_origin *o)
@@ -3512,7 +3747,7 @@ bool ph_origin_authorize(ph_origin *o, const char *ticket)
         return false;
     pthread_mutex_lock(&o->lock);
     bool allowed =
-        o->have_client && o->channel_ticket[0] && !CRYPTO_memcmp(o->channel_ticket, ticket, 64);
+        paired_client(o) && o->channel_ticket[0] && !CRYPTO_memcmp(o->channel_ticket, ticket, 64);
     pthread_mutex_unlock(&o->lock);
     return allowed;
 }
@@ -3566,9 +3801,9 @@ uint64_t ph_origin_check_context(ph_origin *o)
     const ph_paired_phone *phone = ph_paired_phones_selected(&o->phones);
     const char *id = phone ? phone->id : "";
     unsigned serial = paired_client(o) ? o->connection_serial : 0;
-    pthread_mutex_unlock(&o->lock);
     for (const char *c = id; *c; c++)
         hash = (hash ^ (unsigned char)*c) * UINT64_C(1099511628211);
+    pthread_mutex_unlock(&o->lock);
     for (int i = 0; i < 4; i++)
         hash = (hash ^ ((serial >> (8 * i)) & 0xff)) * UINT64_C(1099511628211);
     return hash ? hash : 1;

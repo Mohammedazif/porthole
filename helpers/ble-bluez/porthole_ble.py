@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Porthole Bluetooth helper for Linux (BlueZ).
 
 Makes this computer a Bluetooth LE keyboard + mouse ("HID over GATT") for the iPhone.
@@ -20,8 +20,8 @@ acknowledges the motion lane only.
 stdout, text lines
   ready | advertising | connected | disconnected | subscribed | sync <id> | error <message>
 
-The helper exits when stdin closes. The HID report descriptor is read from
-src/hid/hid_reports.c so the app and the helper always agree on the report layout.
+The helper exits when stdin closes. The HID descriptor comes from the canonical
+C sources. The installed helper reads the copy shipped in its own directory.
 """
 
 import hashlib
@@ -66,8 +66,13 @@ PHONE_AUDIO_RETRY_S = 8  # between tries to bring the phone's sound here
 PHONE_AUDIO_TRIES = 8  # per connection, about a minute
 MEDIA_TRANSPORT_IFACE = "org.bluez.MediaTransport1"
 KEY_LANE = (FRAME_KEYBOARD, FRAME_CONSUMER)
+MOTION_QUEUE_LIMIT = 192
+KEY_QUEUE_LIMIT = 96
 
-DEFAULT_DESCRIPTOR_SOURCE = Path(__file__).resolve().parents[2] / "src" / "hid" / "hid_reports.c"
+HELPER_DIR = Path(__file__).resolve().parent
+DEFAULT_DESCRIPTOR_SOURCE = HELPER_DIR / "hid_reports.c"
+if HELPER_DIR.name == "ble-bluez" and HELPER_DIR.parent.name == "helpers":
+    DEFAULT_DESCRIPTOR_SOURCE = HELPER_DIR.parents[1] / "src" / "hid" / "hid_reports.c"
 
 _out_lock = threading.Lock()
 
@@ -252,16 +257,16 @@ class Characteristic(dbus.service.Object):
     @dbus.service.method(GATT_CHRC_IFACE)
     def StopNotify(self):
         self.subscribed_at = 0.0
+        if self.on_subscribe:
+            self.on_subscribe()
 
     @dbus.service.signal(DBUS_PROP_IFACE, signature="sa{sv}as")
     def PropertiesChanged(self, interface, changed, invalidated):
         pass
 
     def notify(self, value):
-        """Main-loop thread only. Always emits: a bonded iPhone doesn't re-subscribe after a
-        reconnect, and BlueZ only forwards to clients whose subscription it has on record."""
-        self.value = bytes(value)
-        self.PropertiesChanged(GATT_CHRC_IFACE, {"Value": dbus.Array(self.value, signature="y")},
+        """Keep input events out of the readable report value."""
+        self.PropertiesChanged(GATT_CHRC_IFACE, {"Value": dbus.Array(value, signature="y")},
                                [])
         return False
 
@@ -366,36 +371,46 @@ def read_exact(stream, n):
     return data
 
 
-def stdin_reader(out_queue, key_queue=None):
-    """Parses frames from the app; puts (type, payload) on a queue; None at EOF.
-
-    With a key queue, keyboard and consumer reports go there so typing never waits
-    behind queued pointer movement."""
+def stdin_reader(out_queue, key_queue=None, forwarding_epoch=None, on_eof=None):
+    """Read frames and bind dispatched input to the current forwarding epoch."""
     # This daemon thread can still be blocked when advertising fails and main exits.
     # An unbuffered duplicate avoids holding stdin's BufferedReader lock at shutdown.
-    stream = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
-    while True:
-        header = read_exact(stream, 2)
-        if header is None:
-            break
-        ftype, length = header[0], header[1]
-        payload = read_exact(stream, length)
-        if payload is None:
-            break
-        if EXPECTED_LEN.get(ftype) != length:
-            emit(f"error bad frame type {ftype} length {length}")
-            continue
-        if key_queue is not None and ftype in KEY_LANE:
-            key_queue.put((ftype, payload))
-        else:
-            out_queue.put((ftype, payload))
-    if key_queue is not None:
-        key_queue.put(None)
-    out_queue.put(None)
+    try:
+        with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as stream:
+            while True:
+                header = read_exact(stream, 2)
+                if header is None:
+                    break
+                epoch = forwarding_epoch() if forwarding_epoch else None
+                ftype, length = header
+                payload = read_exact(stream, length)
+                if payload is None:
+                    break
+                if EXPECTED_LEN.get(ftype) != length:
+                    emit(f"error bad frame type {ftype} length {length}")
+                    continue
+                if forwarding_epoch and ftype != FRAME_INTERVAL and epoch is None:
+                    continue
+                lane = key_queue if key_queue is not None and ftype in KEY_LANE else out_queue
+                frame = (ftype, payload, epoch) if forwarding_epoch else (ftype, payload)
+                lane.put_nowait(frame)
+    except queue.Full:
+        emit("error Bluetooth input queue is full; reconnecting")
+    except OSError as error:
+        emit(f"error reading Bluetooth input: {error}")
+    finally:
+        if on_eof:
+            on_eof()
+        for lane in (key_queue, out_queue):
+            if lane is not None:
+                try:
+                    lane.put_nowait(None)
+                except queue.Full:
+                    pass  # The stop callback retires the full queue.
 
 
 def sender(in_queue, reports, loop, quit_at_eof=True, wait_for=None, stopping=None,
-           on_phone_audio=None):
+           on_phone_audio=None, forwarding_epoch=None, send_report=None):
     """Sends one lane's queued reports; waits for the other lane before quitting."""
     interval = 0.015
     while True:
@@ -410,25 +425,43 @@ def sender(in_queue, reports, loop, quit_at_eof=True, wait_for=None, stopping=No
                     wait_for.join()
                 GLib.idle_add(loop.quit)
             return
-        ftype, payload = item
+        ftype, payload = item[:2]
+        epoch = item[2] if forwarding_epoch else None
+        if (forwarding_epoch and ftype != FRAME_INTERVAL
+                and (epoch is None or forwarding_epoch() != epoch)):
+            continue
         if ftype == FRAME_SYNC:
             emit(f"sync {struct.unpack('<I', payload)[0]}")
         elif ftype == FRAME_INTERVAL:
             interval = max(0.005, struct.unpack("<H", payload)[0] / 1000.0)
         elif ftype == FRAME_DELAY:
-            time.sleep(struct.unpack("<H", payload)[0] / 1000.0)
+            delay = struct.unpack("<H", payload)[0] / 1000.0
+            if stopping is None:
+                time.sleep(delay)
+            else:
+                stopping.wait(delay)
         elif ftype == FRAME_PHONE_AUDIO:
             if on_phone_audio is not None:
-                GLib.idle_add(on_phone_audio, payload[0] == 1)
+                def apply_audio(wanted=payload[0] == 1, generation=epoch):
+                    if ((stopping is None or not stopping.is_set())
+                            and (forwarding_epoch is None or forwarding_epoch() == generation)):
+                        on_phone_audio(wanted)
+                    return False
+
+                GLib.idle_add(apply_audio)
         elif ftype not in reports:
             continue  # e.g. a relative mouse report while the absolute map is active
         else:
             sent = threading.Event()
 
-            def dispatch(chrc=reports[ftype], value=payload, done=sent):
+            def dispatch(chrc=reports[ftype], value=payload, done=sent, generation=epoch):
                 try:
-                    if stopping is None or not stopping.is_set():
-                        chrc.notify(value)
+                    if ((stopping is None or not stopping.is_set())
+                            and (forwarding_epoch is None or forwarding_epoch() == generation)):
+                        if send_report:
+                            send_report(chrc, value, generation)
+                        else:
+                            chrc.notify(value)
                 finally:
                     done.set()
                 return False
@@ -438,15 +471,15 @@ def sender(in_queue, reports, loop, quit_at_eof=True, wait_for=None, stopping=No
             # in a burst. Measure the interval from the actual dispatch, and let sync
             # acknowledge only reports whose callbacks have finished.
             sent.wait()
-            time.sleep(interval)
+            if stopping is None:
+                time.sleep(interval)
+            else:
+                stopping.wait(interval)
 
 
 def release_reports(reports):
     """Main-loop thread, before unregistering: leave no held key/button behind."""
-    for kind in (FRAME_KEYBOARD, FRAME_MOUSE, FRAME_CONSUMER):
-        report = reports.get(kind)
-        if report is None:
-            continue
+    for kind, report in reports.items():
         try:
             report.notify(bytes(EXPECTED_LEN[kind]))
         except Exception as error:
@@ -473,7 +506,7 @@ def reports_subscribed(reports, connected_at=0.0):
                for report in reports.values())
 
 
-def main():
+def main(check_descriptor=False):
     name = os.environ.get("PORTHOLE_BLE_NAME", "Porthole")
     source = Path(os.environ.get("PORTHOLE_HID_SOURCE", str(DEFAULT_DESCRIPTOR_SOURCE)))
     try:
@@ -488,6 +521,10 @@ def main():
     except (OSError, AttributeError, KeyError, ValueError) as e:
         emit(f"error can't read the HID descriptor from {source}: {e}")
         return 1
+
+    if check_descriptor:
+        emit(f"descriptor ok ({len(descriptor)} bytes)")
+        return 0
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     try:
@@ -531,6 +568,7 @@ def main():
     adv = Advertisement(bus, name)
     gatt_mgr = dbus.Interface(adapter, GATT_MANAGER_IFACE)
     adv_mgr = dbus.Interface(adapter, LE_ADV_MANAGER_IFACE)
+    object_manager = dbus.Interface(bus.get_object(BLUEZ, "/"), DBUS_OM_IFACE)
 
     advertising_started = [False]
     service_registered = [False]
@@ -570,6 +608,7 @@ def main():
 
     def reregister():
         """iOS rediscovers the services and subscribes again after this."""
+        withdraw_readiness()
         service_registered[0] = False
         registration_generation[0] += 1  # retire timers/replies for the old provider
         for report in reports.values():
@@ -588,11 +627,14 @@ def main():
         emit(f"error advertising: {e}")
         loop.quit()
 
-    subscribed_announced = [0.0]
     connected_since = [0.0]
     connected_path = [None]
     connection_generation = [0]
     subscription_peer = [None]
+    last_ready_peer = [None]
+    report_generation = [0]
+    forwarding_generation = [None]
+    ambiguous = [False]
     devices = {}
     hid_devices = set()
     connection_observed = {}
@@ -606,18 +648,21 @@ def main():
                 or (int(properties.get("Class", 0)) & 0x1f00) == 0x0200
                 or "iphone" in name)
 
-    def bonded_and_trusted(path):
-        """Never Disconnect an untrusted LE link: BlueZ blocks its incoming reconnects."""
+    def bonded_and_connected(path, require_trust=False):
         try:
             dev = dbus.Interface(bus.get_object(BLUEZ, path), DBUS_PROP_IFACE)
             try:
                 bonded = bool(dev.Get(DEVICE_IFACE, "Bonded"))
             except dbus.exceptions.DBusException:
                 bonded = bool(dev.Get(DEVICE_IFACE, "Paired"))
-            return (bonded and bool(dev.Get(DEVICE_IFACE, "Trusted"))
+            return (bonded and (not require_trust or bool(dev.Get(DEVICE_IFACE, "Trusted")))
                     and bool(dev.Get(DEVICE_IFACE, "Connected")))
         except dbus.exceptions.DBusException:
             return False
+
+    def bonded_and_trusted(path):
+        """Disconnection on an untrusted LE link can block its own recovery."""
+        return bonded_and_connected(path, require_trust=True)
 
     def trust_paired_phone(path):
         """Marks a phone already bonded with this PC as trusted. A fresh pairing
@@ -639,13 +684,6 @@ def main():
         except dbus.exceptions.DBusException as error:
             log(f"couldn't trust the paired iPhone: {error}")
 
-    def device_connected(path):
-        try:
-            dev = dbus.Interface(bus.get_object(BLUEZ, path), DBUS_PROP_IFACE)
-            return bool(dev.Get(DEVICE_IFACE, "Connected"))
-        except dbus.exceptions.DBusException:
-            return False
-
     def emit_subscribed(path):
         """Names the phone by a hash of its Bluetooth device, so Porthole can tell
         the same phone returning from a different one without logging addresses."""
@@ -656,23 +694,109 @@ def main():
         # Asking on every connection looped: each Classic attempt briefly
         # connects the phone, which read as the phone connecting again.
         reset_phone_audio_retry()
-        if phone_audio[0]:
+        if phone_audio[0] is not None:
             GLib.timeout_add(1500, apply_phone_audio)  # once the phone link settles
 
-    def on_subscribe():
-        if (service_registered[0] and connected_path[0]
-                and device_connected(connected_path[0])
-                and reports_subscribed(reports, connected_since[0])
-                and time.time() - subscribed_announced[0] > 1.0):
-            subscribed_announced[0] = time.time()
-            subscription_peer[0] = connected_path[0]
-            emit_subscribed(connected_path[0])
+    def exclusive_peer(path):
+        # BlueZ's characteristic notifications apply to all subscribers.
+        # An unknown or competing connection may still have an enabled CCCD.
+        connections = ((other, state.get("Connected", False)) for other, state in devices.items())
+        return (path is not None and bool(devices.get(path, {}).get("Connected"))
+                and all(other == path or (connected is not None and not connected)
+                        for other, connected in connections))
+
+    def forwarding_epoch():
+        return forwarding_generation[0]
+
+    def withdraw_readiness():
+        if forwarding_generation[0] is None:
+            return False
+        forwarding_generation[0] = None
+        emit("disconnected")
+        return True
+
+    def block_ambiguous_peer():
+        if not ambiguous[0]:
+            log("Bluetooth controls paused: this adapter cannot confirm one connected device")
+            ambiguous[0] = True
+        withdraw_readiness()
+
+    def confirmed_peer(path, require_bond=False):
+        if not exclusive_peer(path):
+            return False
+        # A Device1 signal for a competing link may still be pending in GLib.
+        snapshot = object_manager.GetManagedObjects(timeout=0.2)
+        connected = {str(other): interfaces[DEVICE_IFACE] for other, interfaces in snapshot.items()
+                     if selected_adapter(other) and DEVICE_IFACE in interfaces
+                     and interfaces[DEVICE_IFACE].get("Connected")}
+        if set(connected) != {path} or not exclusive_peer(path):
+            return False
+        state = connected[path]
+        return not require_bond or bool(state.get("Bonded", state.get("Paired", False)))
+
+    def neutralize(path):
+        try:
+            if confirmed_peer(path):
+                release_reports(reports)
+        except dbus.exceptions.DBusException as error:
+            log(f"couldn't confirm the Bluetooth recipient for release: {error}")
+
+    def send_report(report, value, generation):
+        try:
+            confirmed = confirmed_peer(connected_path[0], require_bond=True)
+        except dbus.exceptions.DBusException as error:
+            withdraw_readiness()
+            emit(f"error verifying the Bluetooth recipient: {error}")
+            stopping.set()
+            loop.quit()
+            return
+        if forwarding_epoch() != generation or stopping.is_set():
+            return
+        if not confirmed:
+            block_ambiguous_peer()
+            return
+        report.notify(value)
+
+    def on_subscribe(reusing_bond=False):
+        path = connected_path[0]
+        generation = connection_generation[0]
+        registration = registration_generation[0]
+        if stopping.is_set() or not path or not service_registered[0]:
+            return
+        if not exclusive_peer(path):
+            if forwarding_epoch() is not None:
+                block_ambiguous_peer()
+            return
+        if ambiguous[0]:
+            ambiguous[0] = False
+            subscription_peer[0] = None
+            reregister()
+            return
+        since = 0.0 if reusing_bond else connected_since[0]
+        if not reports_subscribed(reports, since) or not bonded_and_connected(path, reusing_bond):
+            if withdraw_readiness():
+                neutralize(path)
+                arm_subscription_check()
+            return
+        # Property calls may dispatch intervening DBus notifications.
+        if (generation != connection_generation[0] or path != connected_path[0]
+                or registration != registration_generation[0] or not exclusive_peer(path)
+                or not service_registered[0] or stopping.is_set()
+                or not reports_subscribed(reports, since)):
+            return
+        if forwarding_epoch() is None:
+            subscription_peer[0] = path
+            last_ready_peer[0] = path
+            report_generation[0] += 1
+            forwarding_generation[0] = report_generation[0]
+            emit_subscribed(path)
     for report in reports.values():
         report.on_subscribe = on_subscribe
 
     def subscription_deadline(connected_at, path, generation, registration):
         if (generation != connection_generation[0] or path != connected_path[0]
-                or registration != registration_generation[0] or not service_registered[0]):
+                or registration != registration_generation[0] or not service_registered[0]
+                or not exclusive_peer(path) or stopping.is_set()):
             return False
         if reports_subscribed(reports, connected_at):
             return False
@@ -688,6 +812,7 @@ def main():
             # acting on that peer. Consume the attempt even if Disconnect fails.
             if (generation != connection_generation[0] or path != connected_path[0]
                     or registration != registration_generation[0] or not service_registered[0]
+                    or not exclusive_peer(path) or stopping.is_set()
                     or any(report.subscribed_at > 0 for report in reports.values())):
                 return False
             reconnect_attempted.add(path)
@@ -707,7 +832,8 @@ def main():
 
     def check_resubscribed(connected_at, path, generation, registration):
         if (generation != connection_generation[0] or path != connected_path[0]
-                or registration != registration_generation[0] or not service_registered[0]):
+                or registration != registration_generation[0] or not service_registered[0]
+                or not exclusive_peer(path) or stopping.is_set()):
             return False
         if not bonded_and_trusted(path):
             return False  # Fresh pairing may still need user approval/encryption.
@@ -720,7 +846,7 @@ def main():
         return False
 
     def arm_subscription_check():
-        if not service_registered[0] or not connected_path[0]:
+        if not service_registered[0] or not exclusive_peer(connected_path[0]):
             return
         if reports_subscribed(reports, connected_since[0]):
             return
@@ -736,12 +862,23 @@ def main():
         paired_before = bool(properties.get("Paired"))
         was_connected = bool(properties.get("Connected"))
         properties.update(changed)
+        if "Connected" in invalidated and "Connected" not in changed:
+            properties["Connected"] = None
+            on_subscribe()
         if changed.get("Connected") and not was_connected:
             connection_observed[path] = time.time()
         elif "Connected" in changed and not changed["Connected"]:
             connection_observed.pop(path, None)
         eligible = path in hid_devices or phone_device(properties)
         if properties.get("Connected") and eligible and connected_path[0] is None:
+            if last_ready_peer[0] not in (None, path):
+                # A second peer must start with a new pipe and fresh subscriptions.
+                subscription_peer[0] = None
+                for report in reports.values():
+                    report.subscribed_at = 0.0
+                stopping.set()
+                loop.quit()
+                return
             connection_generation[0] += 1
             refreshed_link[0] = False
             connected_since[0] = connection_observed.get(path, time.time())
@@ -751,25 +888,21 @@ def main():
                     report.subscribed_at = 0.0
                 subscription_peer[0] = None
             emit("connected")
-            if properties.get("Bonded") or properties.get("Paired"):
+            if exclusive_peer(path) and (properties.get("Bonded") or properties.get("Paired")):
                 trust_paired_phone(path)  # bonded before this connection, so approved already
-            # Only the same bonded peer can reuse this service's enabled CCCDs.
-            if (service_registered[0] and subscription_peer[0] == path and reports_subscribed(reports)
-                    and bonded_and_trusted(path)):
-                subscribed_announced[0] = time.time()
-                emit_subscribed(path)
-            elif (service_registered[0] and device_connected(path)
-                  and reports_subscribed(reports, connected_since[0])):
-                subscription_peer[0] = path
-                subscribed_announced[0] = time.time()
-                emit_subscribed(path)
-            else:
+            on_subscribe(reusing_bond=subscription_peer[0] == path)
+            if forwarding_epoch() is None:
                 arm_subscription_check()
         if "Connected" in changed and not changed["Connected"] and path == connected_path[0]:
             connection_generation[0] += 1
             connected_path[0] = None
             reset_phone_audio_retry()
-            emit("disconnected")
+            if not withdraw_readiness():
+                emit("disconnected")
+            for other, state in tuple(devices.items()):
+                if state.get("Connected") and (other in hid_devices or phone_device(state)):
+                    on_device_changed(DEVICE_IFACE, {}, [], path=other)
+                    break
         if path == connected_path[0] and any(key in changed for key in ("Alias", "Name", "Connected")):
             device_name = str(properties.get("Alias") or properties.get("Name") or "")
             mac = str(properties.get("Address", "")).lower().replace(":", "-")
@@ -783,6 +916,8 @@ def main():
             # paired devices a full discovery grace without changing their trust.
             connection_generation[0] += 1
             arm_subscription_check()
+        if path != connected_path[0] or any(key in changed for key in ("Paired", "Bonded", "Connected")):
+            on_subscribe(reusing_bond=subscription_peer[0] == connected_path[0])
 
     def on_gatt_device(path):
         if not selected_adapter(path):
@@ -804,18 +939,10 @@ def main():
     audio_refused = set()  # phones that refused the Classic link; cleared on new pairing
 
     def audio_phone_path():
-        """A paired phone that can send audio here, the connected one first.
-
-        One pairing over LE also gives the iPhone and this PC a Classic key
-        (cross-transport key derivation), so the connected phone counts before
-        its Classic services are known: BlueZ reads them while connecting."""
-        candidates = []
-        for path, properties in devices.items():
-            uuids = {str(uuid).lower() for uuid in properties.get("UUIDs", [])}
-            if (selected_adapter(path) and properties.get("Paired")
-                    and (A2DP_SOURCE_UUID in uuids or path == connected_path[0])):
-                candidates.append((path != connected_path[0], path))
-        return min(candidates)[1] if candidates else None
+        path = connected_path[0]
+        if forwarding_epoch() is not None and subscription_peer[0] == path and exclusive_peer(path):
+            return path
+        return None
 
     def apply_phone_audio():
         wanted, path = phone_audio[0], audio_phone_path()
@@ -825,8 +952,11 @@ def main():
             return False  # already playing here; another request only disturbs the links
         device = dbus.Interface(bus.get_object(BLUEZ, path), DEVICE_IFACE)
         action = "connect" if wanted else "disconnect"
+        generation = forwarding_epoch()
 
         def failed(error):
+            if audio_phone_path() != path or forwarding_epoch() != generation:
+                return
             name = error.get_dbus_name() if hasattr(error, "get_dbus_name") else str(error)
             detail = error.get_dbus_message() if hasattr(error, "get_dbus_message") else ""
             if not name.endswith(("AlreadyConnected", "NotConnected", "InProgress")):
@@ -876,10 +1006,7 @@ def main():
         phone_audio[0] = wanted
         if changed:
             reset_phone_audio_retry()
-            # Returning the sound to the phone happens at once; bringing it
-            # here waits for the mouse and keyboard (emit_subscribed).
-            if not wanted or (connected_path[0] and subscription_peer[0] == connected_path[0]):
-                apply_phone_audio()
+            apply_phone_audio()
         return False
 
     def on_device_added(path, interfaces):
@@ -918,19 +1045,28 @@ def main():
     app.on_device = on_gatt_device
     # Snapshot before service publication; newly arriving devices are observed
     # through InterfacesAdded. There is no blanket startup Disconnect timer.
-    objects = dbus.Interface(bus.get_object(BLUEZ, "/"), DBUS_OM_IFACE).GetManagedObjects()
+    objects = object_manager.GetManagedObjects()
     for path, interfaces in objects.items():
         on_device_added(path, interfaces)
     register_app()
 
-    frames, key_frames = queue.Queue(), queue.Queue()
-    threading.Thread(target=stdin_reader, args=(frames, key_frames), daemon=True).start()
+    frames = queue.Queue(maxsize=MOTION_QUEUE_LIMIT)
+    key_frames = queue.Queue(maxsize=KEY_QUEUE_LIMIT)
+
+    def input_closed():
+        stopping.set()
+        GLib.idle_add(loop.quit)
+
+    threading.Thread(target=stdin_reader, args=(frames, key_frames, forwarding_epoch, input_closed),
+                     daemon=True).start()
     key_sender = threading.Thread(target=sender, args=(key_frames, reports, loop, False),
-                                  kwargs={"stopping": stopping}, daemon=True)
+                                  kwargs={"stopping": stopping, "forwarding_epoch": forwarding_epoch,
+                                          "send_report": send_report}, daemon=True)
     key_sender.start()
     threading.Thread(target=sender, args=(frames, reports, loop),
                      kwargs={"wait_for": key_sender, "stopping": stopping,
-                             "on_phone_audio": set_phone_audio}, daemon=True).start()
+                             "on_phone_audio": set_phone_audio, "forwarding_epoch": forwarding_epoch,
+                             "send_report": send_report}, daemon=True).start()
     for sig in (signal.SIGINT, signal.SIGTERM):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
 
@@ -939,7 +1075,8 @@ def main():
         loop.run()
     finally:
         stopping.set()
-        release_reports(reports)
+        if connected_path[0] == last_ready_peer[0]:
+            neutralize(last_ready_peer[0])
         if (connected_path[0] and connected_path[0] == subscription_peer[0]
                 and bonded_and_trusted(connected_path[0])):
             try:
@@ -957,4 +1094,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] not in ([], ["--check-descriptor"]):
+        sys.exit(f"usage: {sys.argv[0]} [--check-descriptor]")
+    sys.exit(main(check_descriptor=bool(sys.argv[1:])))

@@ -54,6 +54,8 @@ jobs:
           sudo apt-get install -y ./out/linux/*.deb
           /usr/bin/porthole --version
           test -x /usr/libexec/porthole/porthole_ble.py
+          env -u PORTHOLE_HID_SOURCE -u PORTHOLE_HID_ABSOLUTE /usr/libexec/porthole/porthole_ble.py --check-descriptor
+          env -u PORTHOLE_HID_SOURCE PORTHOLE_HID_ABSOLUTE=replace /usr/libexec/porthole/porthole_ble.py --check-descriptor
           test -f /usr/share/applications/porthole.desktop
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,6 +93,8 @@ jobs:
           apt-get install -y ./out/linux/*.deb
           /usr/bin/porthole --version
           test -x /usr/libexec/porthole/porthole_ble.py
+          env -u PORTHOLE_HID_SOURCE -u PORTHOLE_HID_ABSOLUTE /usr/libexec/porthole/porthole_ble.py --check-descriptor
+          env -u PORTHOLE_HID_SOURCE PORTHOLE_HID_ABSOLUTE=replace /usr/libexec/porthole/porthole_ble.py --check-descriptor
           test -f /usr/share/applications/porthole.desktop
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -224,6 +228,10 @@ jobs:
           python -c 'import json; assert json.load(open("out/porthole-windows-x64-verification.json"))["helper"]["extract_all"] is False'
           python -c 'import json; assert json.load(open("out/porthole-windows-x64-verification.json"))["ocr"]["present"] is True'
 
+      - name: Verify the one-file portable launcher lifecycle
+        if: ${{ !inputs.windows_ui_only }}
+        run: python scripts/portable-windows/test_launcher.py --output out/windows-portable-check
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !inputs.windows_ui_only }}
         with:
@@ -261,6 +269,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or $run.head_branch -ne $env:GITHUB_REF_NAME) {
             throw 'Select a payload run from this repository and branch'
           }
+          if ($run.event -in @('push', 'workflow_dispatch')) {
+            if ($run.head_sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Payload run has no valid source revision' }
+            "EXPECTED_WINDOWS_PAYLOAD_REVISION=$($run.head_sha)" >> $env:GITHUB_ENV
+          }
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -276,14 +288,40 @@ jobs:
 
       - name: Compile the Windows setup installer
         shell: pwsh
+        env:
+          PAYLOAD_RUN: ${{ inputs.windows_payload_run || github.run_id }}
         run: |
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $payload = (Resolve-Path 'out\porthole-windows-x64').Path
           $version = (Get-Item (Join-Path $payload 'porthole.exe')).VersionInfo.ProductVersion
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid Porthole version: $version" }
+          $payloadRevision = (Get-Content -LiteralPath (Join-Path $payload 'REVISION.txt') -Raw).Trim()
+          $setupRevision = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $setupRevision -cnotmatch '^[a-f0-9]{40}$' -or
+              $payloadRevision -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Setup and its payload must identify their source commits'
+          }
+          $expectedRevision = $env:EXPECTED_WINDOWS_PAYLOAD_REVISION
+          if ($env:PAYLOAD_RUN -eq $env:GITHUB_RUN_ID) { $expectedRevision = $setupRevision }
+          if ($expectedRevision -and $payloadRevision -cne $expectedRevision) {
+            throw 'The payload revision differs from the source of its build run'
+          }
+          $verifiedInventory = (Resolve-Path 'out\porthole-windows-x64-verification.json').Path
+          $provenance = Join-Path $payload 'SETUP-PROVENANCE.json'
+          [ordered]@{
+            version = $version
+            setup_commit = $setupRevision
+            payload_commit = $payloadRevision
+            payload_run = $env:PAYLOAD_RUN
+            payload_revision_checked = [bool]$expectedRevision
+            executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'porthole.exe')).Hash.ToLowerInvariant()
+            inventory_sha256 = (Get-FileHash -LiteralPath $verifiedInventory).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath $provenance -Encoding utf8
           $destination = (New-Item -ItemType Directory -Force 'out\windows-installer').FullName
           & $compiler "/DBuildDir=$payload" "/DPortholeVersion=$version" "/O$destination" 'packaging\windows\porthole.iss'
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed: $LASTEXITCODE" }
+          Copy-Item -LiteralPath $verifiedInventory -Destination (Join-Path $destination 'PAYLOAD-VERIFICATION.json')
+          Copy-Item -LiteralPath $provenance -Destination $destination
 
       - name: Capture the installer wizard
         shell: powershell
@@ -322,7 +360,7 @@ jobs:
           $firewallRules = @('Porthole Installed TCP', 'Porthole Installed UDP', 'Porthole Installed mDNS')
           $installArguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
             ('/DIR="{0}"' -f $destination))
-          $installed = Start-Process -FilePath $installer.FullName -ArgumentList $installArguments -Wait -PassThru
+          $installed = Start-Process -FilePath $installer.FullName -ArgumentList ($installArguments + '/MERGETASKS=startwithwindows') -Wait -PassThru
           if ($installed.ExitCode -ne 0) { throw "Installation failed: $($installed.ExitCode)" }
           if (!(Test-Path $startupShortcut)) { throw 'The sign-in option did not install its shortcut' }
           $shell = New-Object -ComObject WScript.Shell
@@ -340,6 +378,15 @@ jobs:
             $hash = (Get-FileHash -LiteralPath (Join-Path $destination $file.path)).Hash
             if ($hash -ne $file.sha256) { throw "Installed file differs: $($file.path)" }
           }
+          $installedProvenance = Get-Content -LiteralPath (Join-Path $destination 'SETUP-PROVENANCE.json') -Raw | ConvertFrom-Json
+          if ($installedProvenance.executable_sha256 -ine (Get-FileHash -LiteralPath $program).Hash) {
+            throw 'Installed executable does not match its Setup provenance'
+          }
+          $qrNotice = Join-Path $destination 'licenses\Nayuki-QR-LICENSE'
+          if ((Get-FileHash -LiteralPath $qrNotice).Hash -ne
+              (Get-FileHash -LiteralPath 'src\ui\vendor\LICENSE.qrcodegen').Hash) {
+            throw 'The installed QR library notice does not match the source notice'
+          }
           $versionLog = Join-Path $env:RUNNER_TEMP 'porthole-version.txt'
           $app = Start-Process -FilePath $program -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionLog
           $version = Get-Content $versionLog -Raw
@@ -347,9 +394,8 @@ jobs:
             throw "Installed Porthole failed: $($app.ExitCode) $version"
           }
           Write-Output $version.Trim()
-          # Simulate upgrading an older install that remembered the old Off default.
+          # Simulate upgrading an older installation that opted out of sign-in startup.
           $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F4C1A2E-6B7D-4E19-9C30-5A1D7E2B64F8}_is1'
-          Remove-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup CodeFile: LaunchAtSignInDefault'
           Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: Selected Tasks' -Value ''
           Set-ItemProperty -LiteralPath $uninstallKey -Name 'Inno Setup: Deselected Tasks' -Value 'startwithwindows'
           Remove-Item -LiteralPath $startupShortcut
@@ -412,7 +458,7 @@ jobs:
             }
             $upgrade = Start-Process -FilePath $installer.FullName -ArgumentList @(
               '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010',
-              '/CLOSEAPPLICATIONS', '/NOFORCECLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS',
+              '/NORESTARTAPPLICATIONS',
               ('/DIR="{0}"' -f $destination)
             ) -Wait -PassThru
             if ($upgrade.ExitCode -ne 0) { throw "Upgrade failed: $($upgrade.ExitCode)" }
@@ -424,10 +470,7 @@ jobs:
             if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
             $app.WaitForExit()
           }
-          if (!(Test-Path $startupShortcut)) { throw 'An older installation did not pick up the new sign-in default' }
-          if ($shell.CreateShortcut($startupShortcut).Arguments -ne '--start-in-tray') {
-            throw 'The upgrade did not update the sign-in shortcut'
-          }
+          if (Test-Path $startupShortcut) { throw 'Setup changed the saved sign-in choice during upgrade' }
           $optOut = Start-Process -FilePath $installer.FullName -ArgumentList (
             $installArguments + '/MERGETASKS=!startwithwindows'
           ) -Wait -PassThru
@@ -453,7 +496,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: porthole-windows-x64-setup
-          path: out/windows-installer/*-Setup.exe
+          path: |
+            out/windows-installer/*-Setup.exe
+            out/windows-installer/SETUP-PROVENANCE.json
+            out/windows-installer/PAYLOAD-VERIFICATION.json
           compression-level: 0
           if-no-files-found: error
 

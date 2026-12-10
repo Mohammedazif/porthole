@@ -59,6 +59,7 @@ bool ph_polish_key(ph_polish *polish, const SDL_KeyboardEvent *event, ph_input *
                    bool hotkeys);
 
 void ph_polish_tick(ph_polish *polish, ph_input *input);
+void ph_polish_cancel_paste(ph_polish *polish);
 
 /* Types the PC clipboard into the focused field when it is plain US-QWERTY. */
 bool ph_polish_type_clipboard(ph_polish *polish);
@@ -67,7 +68,8 @@ const char *ph_polish_capture_notice(ph_polish *polish);
 void ph_polish_stop_recording(ph_polish *polish);
 bool ph_polish_recording(ph_polish *polish);
 bool ph_polish_quit(const ph_polish *polish);
-bool ph_polish_precise(const ph_polish *polish);
+bool ph_polish_precise(ph_polish *polish);
+void ph_polish_cancel_touch(ph_polish *polish);
 
 /* True when precise touch handled the button and the Bluetooth pointer should stay put. */
 bool ph_polish_click(ph_polish *polish, bool down, double nx, double ny, int video_w,

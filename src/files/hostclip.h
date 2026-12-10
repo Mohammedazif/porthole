@@ -13,9 +13,10 @@ int ph_hostclip_pump(void);
 void ph_hostclip_shutdown(void);
 bool ph_hostclip_pending(void);
 void ph_hostclip_cancel_pending(void);
+void ph_hostclip_cancel_read(void);
 
 /* A copy the user made on this PC. Caller frees *data. */
-bool ph_hostclip_changed(char *kind, void **data, size_t *len);
+bool ph_hostclip_changed(bool report, char *kind, void **data, size_t *len);
 
 /* A copy that arrived from the iPhone. A later changed() skips it. */
 /* True when written or accepted for asynchronous Windows image conversion. */

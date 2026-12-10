@@ -32,9 +32,7 @@ ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.18362
 PrivilegesRequired=admin
-; Older releases may ignore the graceful shutdown request. Scope the fallback
-; to Porthole's installed executables so Setup can upgrade those releases.
-CloseApplications=force
+CloseApplications=yes
 CloseApplicationsFilter=porthole.exe,porthole-ble-winrt.exe
 
 [Files]
@@ -43,8 +41,12 @@ Source: "{#BuildDir}\porthole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\ble-winrt\*"; DestDir: "{app}\ble-winrt"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#BuildDir}\ocr\*"; DestDir: "{app}\ocr"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#BuildDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\licenses\*"; DestDir: "{app}\licenses"; Excludes: "Nayuki-QR-LICENSE"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\src\ui\vendor\LICENSE.qrcodegen"; DestDir: "{app}\licenses"; DestName: "Nayuki-QR-LICENSE"; Flags: ignoreversion
 Source: "{#BuildDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\REVISION.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\DEPENDENCIES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\SETUP-PROVENANCE.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 #ifdef InstallExplorerPackage
 Source: "{#BuildDir}\{#ExplorerPackageFile}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\explorer-assets\*.png"; DestDir: "{app}\explorer-assets"; Flags: ignoreversion
@@ -56,7 +58,7 @@ Name: "{group}\Uninstall Porthole"; Filename: "{uninstallexe}"; IconFilename: "{
 Name: "{commonstartup}\Porthole"; Filename: "{app}\porthole.exe"; Parameters: "--start-in-tray"; WorkingDir: "{app}"; Tasks: startwithwindows
 
 [Tasks]
-Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"
+Name: "startwithwindows"; Description: "Start Porthole at sign-in for all users"; Flags: unchecked
 
 [Messages]
 WizardSelectTasks=Installation options
@@ -85,13 +87,11 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 const
   StartupTask = 'startwithwindows';
   StartupTitle = 'Start Porthole at sign-in for all users';
-  StartupDefaultVersion = 'LaunchAtSignInDefault';
   LaunchTitle = 'Open Porthole';
 
 var
   StartupSwitch, LaunchSwitch: TBitmapButton;
   SwitchOn, SwitchOff: TPngImage;
-  ApplyStartupDefault: Boolean;
   RemoveUserData: Boolean;
 
 #ifdef InstallExplorerPackage
@@ -118,26 +118,6 @@ begin
     Log(Format('Windows Explorer package registration returned %d.', [ExitCode]));
 end;
 #endif
-
-function HasTaskOverride: Boolean;
-var
-  I: Integer;
-  Arg: String;
-begin
-  Result := False;
-  for I := 1 to ParamCount do begin
-    Arg := Uppercase(ParamStr(I));
-    if (Pos('/TASKS=', Arg) = 1) or (Pos('/MERGETASKS=', Arg) = 1) or (Pos('/LOADINF=', Arg) = 1) then begin
-      Result := True;
-      Exit;
-    end;
-  end;
-end;
-
-procedure RegisterPreviousData(PreviousDataKey: Integer);
-begin
-  SetPreviousData(PreviousDataKey, StartupDefaultVersion, '1');
-end;
 
 procedure UpdateSwitch(Button: TBitmapButton; const Title: String; Enabled: Boolean);
 begin
@@ -207,7 +187,6 @@ procedure InitializeWizard;
 var
   Theme: String;
 begin
-  ApplyStartupDefault := (GetPreviousData(StartupDefaultVersion, '') <> '1') and not HasTaskOverride;
   WizardForm.RunList.MinItemHeight := ScaleY(32);
   if HighContrastActive then
     Exit;
@@ -231,16 +210,8 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   LaunchLabel: TNewStaticText;
 begin
-  if CurPageID = wpSelectTasks then begin
-    { The previous installer defaulted to Off. Let the installer with the On
-      default present it once, then keep the person's choice across upgrades. }
-    if ApplyStartupDefault then begin
-      WizardSelectTasks(StartupTask);
-      ApplyStartupDefault := False;
-    end;
-    if Assigned(StartupSwitch) then
-      UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected(StartupTask));
-  end;
+  if (CurPageID = wpSelectTasks) and Assigned(StartupSwitch) then
+    UpdateSwitch(StartupSwitch, StartupTitle, WizardIsTaskSelected(StartupTask));
   if not Assigned(StartupSwitch) then
     Exit;
   if (CurPageID = wpFinished) and (WizardForm.RunList.Items.Count = 1) then begin

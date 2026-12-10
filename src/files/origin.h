@@ -67,6 +67,8 @@ void ph_origin_answer_switch(ph_origin *origin, unsigned serial, bool accept);
 unsigned ph_origin_selection_serial(ph_origin *origin);
 bool ph_origin_remove_saved_phone(ph_origin *origin, const char *id);
 bool ph_origin_selected_id(ph_origin *origin, char id[65]);
+/* Copies the selected pairing and its current generation under the same lock. */
+unsigned ph_origin_selected_snapshot(ph_origin *origin, char id[65]);
 bool ph_origin_companion_connected(ph_origin *origin);
 unsigned ph_origin_generation(ph_origin *origin, const char *ticket);
 unsigned ph_origin_inbox_generation(ph_origin *origin, const char *ticket);
@@ -96,6 +98,9 @@ unsigned ph_origin_inbox_phone(ph_origin *origin, const char *ticket, char id[65
 bool ph_origin_saved_phone_name(ph_origin *origin, const char *id, char *out, size_t len);
 /* A stable opaque namespace for durable inbox records on this pairing. */
 bool ph_origin_receive_profile(ph_origin *origin, const char *ticket, char out[65]);
+/* Commits a revoke by the owner of a file grant. An empty hint means another
+ * saved phone was revoked while the selected phone was unchanged. */
+bool ph_origin_revoke_inbox(ph_origin *origin, const char *ticket, char name[64], char hint[96]);
 void ph_origin_forget(ph_origin *origin);
 
 /* Queues a regular file for the connected or saved iPhone. */
@@ -104,13 +109,15 @@ bool ph_origin_put_file(ph_origin *origin, const char *path);
 const char *ph_origin_queue_file(ph_origin *origin, const char *path);
 const char *ph_origin_queue_file_for_phone(ph_origin *origin, const char *path, const char *id);
 bool ph_origin_restart_file(ph_origin *origin, const char *path);
-void ph_origin_cancel_push(ph_origin *origin);
+bool ph_origin_active_send(ph_origin *origin, const char *phone_id, char transfer_id[33]);
+bool ph_origin_cancel_active_send(ph_origin *origin, const char *phone_id, const char *transfer_id);
 /* Takes a file that hasn't started yet out of the queue; false if it isn't there. */
 bool ph_origin_cancel_queued(ph_origin *origin, uint64_t history_id, const char *transfer_id);
 
 typedef struct ph_origin_send {
     uint64_t history_id, bytes, confirmed;
     char path[1024], name[96], id[33], digest[65], resume_key[80];
+    char phone[65];
 } ph_origin_send;
 
 typedef enum ph_origin_send_state {
@@ -126,6 +133,8 @@ typedef enum ph_origin_send_state {
 /* Retry uses the same transfer identity and wire filename even when Locate
  * selected a different path. Restart intentionally uses a fresh wire ID. */
 bool ph_origin_retry_file(ph_origin *origin, const ph_origin_send *previous, bool restart);
+bool ph_origin_retry_file_for_phone(ph_origin *origin, const ph_origin_send *previous, bool restart,
+                                    const char *id);
 /* The iPhone now linked takes files and continues interrupted ones. */
 bool ph_origin_resume_ready(ph_origin *origin);
 ph_origin_send_state ph_origin_take_send(ph_origin *origin, ph_origin_send *send);
@@ -181,21 +190,23 @@ bool ph_origin_remember_network_phone_name(ph_origin *origin, const char *name);
 void ph_origin_cancel_pull(ph_origin *origin);
 ph_origin_result ph_origin_take(ph_origin *origin, char *path, size_t path_len);
 
-/* Clipboard on the same link. kind is 'T' (UTF-8) or 'P' (PNG).
- * put keeps the newest item until the phone has asked for clipboard sync.
- * take hands back one item the phone sent. Caller frees *data. */
+/* Clipboard on the paired link. The PC starts with both permissions off.
+ * kind is 'T' (UTF-8) or 'P' (PNG). A consent or link change invalidates the
+ * generation and pending work. The caller frees data returned by take. */
 #define PH_ORIGIN_CLIP_SENT 1u
 #define PH_ORIGIN_CLIP_GOT 2u
 #define PH_ORIGIN_CLIP_READY 4u
 
-bool ph_origin_put_clip(ph_origin *origin, char kind, const void *data, size_t len);
-bool ph_origin_take_clip(ph_origin *origin, char *kind, void **data, size_t *len);
+void ph_origin_clip_permissions(ph_origin *origin, bool send, bool receive);
+bool ph_origin_clip_current(ph_origin *origin, uint64_t generation);
+bool ph_origin_put_clip(ph_origin *origin, uint64_t generation, char kind, const void *data, size_t len);
+bool ph_origin_take_clip(ph_origin *origin, uint64_t generation, char *kind, void **data, size_t *len);
 /* SENT and GOT are consumed by this call. READY describes the current authenticated session. */
-unsigned ph_origin_clip_flags(ph_origin *origin);
+unsigned ph_origin_clip_flags(ph_origin *origin, uint64_t *generation);
 
 /* Asks the connected phone to send its pasteboard. Phones that do not know CLIP? ignore it.
  * waiting is true until that answer is taken, or for about two seconds. */
-void ph_origin_ask_clip(ph_origin *origin);
+bool ph_origin_ask_clip(ph_origin *origin);
 bool ph_origin_clip_waiting(ph_origin *origin);
 
 /* Connection check (session/check.h). capable: the connected phone said CHECK 1.

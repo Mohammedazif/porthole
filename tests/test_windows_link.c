@@ -205,15 +205,19 @@ int wmain(int argc, wchar_t **argv)
     CHECK(ph_hid_link_keyboard(link, &keyboard));
     CHECK(ph_hid_link_mouse(link, &mouse));
     CHECK(ph_hid_link_consumer(link, 0x223));
+    CHECK(ph_hid_link_phone_audio(link, true));
     CHECK(ph_hid_link_sync(link, 0x80000011));
     CHECK(wait_line(link, &events, "report 1 0000040000000000", 2000));
     CHECK(wait_line(link, &events, "report 2 0085ffc80101ff", 2000));
     CHECK(wait_line(link, &events, "report 3 2302", 2000));
+    CHECK(wait_line(link, &events, "report 19 01", 2000));
     CHECK(wait_line(link, &events, "sync 2147483665", 2000));
     DWORD available = 0, count = 0;
     char error_text[128] = "";
-    CHECK(PeekNamedPipe(error_read, NULL, 0, NULL, &available, NULL) && available > 0);
-    CHECK(ReadFile(error_read, error_text, sizeof error_text - 1, &count, NULL));
+    bool diagnostic_ready = PeekNamedPipe(error_read, NULL, 0, NULL, &available, NULL) && available > 0;
+    CHECK(diagnostic_ready);
+    if (diagnostic_ready)
+        CHECK(ReadFile(error_read, error_text, sizeof error_text - 1, &count, NULL));
     CHECK(strstr(error_text, "helper stderr diagnostic"));
     CloseHandle(error_read);
     close_link(link, &events);
@@ -221,6 +225,24 @@ int wmain(int argc, wchar_t **argv)
     simple_case(helper, "exit", false);
     simple_case(helper, "closed-output", false);
     simple_case(helper, "descendant", false);
+
+    observed canceled;
+    init(&canceled);
+    char *signal_args[] = {helper, "stop-signal", NULL};
+    CHECK(SetEnvironmentVariableW(L"PORTHOLE_HID_STOP_HANDLE", L"invalid"));
+    link = ph_hid_link_start(signal_args, on_status, &canceled);
+    wchar_t unchanged[16];
+    CHECK(GetEnvironmentVariableW(L"PORTHOLE_HID_STOP_HANDLE", unchanged, 16) == 7
+          && !wcscmp(unchanged, L"invalid"));
+    CHECK(SetEnvironmentVariableW(L"PORTHOLE_HID_STOP_HANDLE", NULL));
+    CHECK(link);
+    if (!link)
+        return 1;
+    CHECK(wait_line(link, &canceled, "stop event ready", 2000));
+    CHECK(ph_hid_link_mouse(link, &mouse));
+    ph_hid_link_request_stop(link);
+    CHECK(wait_line(link, &canceled, "stop signaled", 2000));
+    close_link(link, &canceled);
 
     /* No-reader stdin forces pending overlapped I/O and then saturates the FIFO.
      * Render-thread enqueue and poll must stay responsive; cancellation must

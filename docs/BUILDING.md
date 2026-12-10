@@ -46,6 +46,12 @@ See the [Bluetooth helper guide](../helpers/ble-winrt/README.md) for details.
 
 ### Packages
 
+Install the Windows packaging dependencies in the UCRT64 terminal.
+
+```sh
+pacman -S --needed zstd mingw-w64-ucrt-x86_64-tesseract-ocr mingw-w64-ucrt-x86_64-tesseract-data-eng
+```
+
 From a clean, committed tree, `bash scripts/package-windows.sh` creates the portable folder and its matching sources. The CI workflow builds the Setup file from that folder with Inno Setup (`packaging/windows/porthole.iss`). To make a single-file portable launcher, see [scripts/portable-windows](../scripts/portable-windows/README.md).
 
 ## Build presets
@@ -54,7 +60,7 @@ From a clean, committed tree, `bash scripts/package-windows.sh` creates the port
 |---|---|
 | `debug`, `release` | Linux, everything |
 | `windows-release` | Windows, everything (MSYS2 UCRT64) |
-| `debug-no-airplay`, `release-no-airplay` | Without the screen receiver. Needs only a C compiler and CMake |
+| `debug-no-airplay`, `release-no-airplay` | CLI without the screen receiver. Requires a C compiler, CMake, Ninja, and OpenSSL development libraries |
 
 ## Source layout
 

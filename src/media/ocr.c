@@ -244,7 +244,7 @@ static bool take_output(output *o, const char *bytes, size_t n)
 #ifdef _WIN32
 typedef struct feed {
     HANDLE pipe;
-    const uint8_t *data;
+    uint8_t *data;
     size_t len;
 } feed;
 
@@ -259,6 +259,8 @@ static unsigned __stdcall feed_main(void *arg)
         sent += wrote;
     }
     CloseHandle(f->pipe);
+    free(f->data);
+    free(f);
     return 0;
 }
 
@@ -268,8 +270,9 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
     if (!CreatePipe(&child_in, &parent_in, &inherit, 0) || !CreatePipe(&parent_out, &child_out, &inherit, 0))
         goto fail;
-    SetHandleInformation(parent_in, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(parent_out, HANDLE_FLAG_INHERIT, 0);
+    if (!SetHandleInformation(parent_in, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(parent_out, HANDLE_FLAG_INHERIT, 0))
+        goto fail;
     child_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
                             OPEN_EXISTING, 0, NULL);
     if (child_err == INVALID_HANDLE_VALUE) {
@@ -303,27 +306,38 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
     if (!started)
         goto fail;
     CloseHandle(process.hThread);
-    feed f = {parent_in, ocr->png, ocr->len};
-    parent_in = NULL; /* the feeder closes it */
-    HANDLE feeder = (HANDLE)_beginthreadex(NULL, 0, feed_main, &f, 0, NULL);
+    HANDLE feeder = NULL;
+    feed *source = malloc(sizeof *source);
+    if (source) {
+        *source = (feed){parent_in, ocr->png, ocr->len};
+        feeder = (HANDLE)_beginthreadex(NULL, 0, feed_main, source, 0, NULL);
+        if (feeder)
+            ocr->png = NULL; /* the feeder owns the bytes until its last write */
+        else
+            free(source);
+    }
     if (!feeder)
-        CloseHandle(f.pipe);
+        CloseHandle(parent_in);
     Uint64 deadline = SDL_GetTicks64() + PH_OCR_TIMEOUT_MS;
-    bool stopped = false;
-    for (;;) {
+    bool stopped = !feeder;
+    while (!stopped) {
+        if (atomic_load(&ocr->cancel) || SDL_GetTicks64() >= deadline) {
+            stopped = true;
+            break;
+        }
         DWORD ready = 0;
         if (PeekNamedPipe(parent_out, NULL, 0, NULL, &ready, NULL) && ready) {
             char chunk[4096];
             DWORD got = 0;
             if (!ReadFile(parent_out, chunk, ready < sizeof chunk ? ready : sizeof chunk, &got, NULL) ||
                 !take_output(out, chunk, got)) {
-                TerminateProcess(process.hProcess, 1);
                 stopped = true;
                 break;
             }
             continue;
         }
-        if (WaitForSingleObject(process.hProcess, 15) == WAIT_OBJECT_0) {
+        DWORD exited = WaitForSingleObject(process.hProcess, 15);
+        if (exited == WAIT_OBJECT_0) {
             /* Drain what is left. */
             while (PeekNamedPipe(parent_out, NULL, 0, NULL, &ready, NULL) && ready) {
                 char chunk[4096];
@@ -334,18 +348,21 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
             }
             break;
         }
-        if (atomic_load(&ocr->cancel) || SDL_GetTicks64() >= deadline) {
-            TerminateProcess(process.hProcess, 1);
+        if (exited != WAIT_TIMEOUT) {
             stopped = true;
             break;
         }
     }
-    WaitForSingleObject(process.hProcess, 5000);
-    DWORD code = 1;
-    GetExitCodeProcess(process.hProcess, &code);
+    if (stopped)
+        TerminateProcess(process.hProcess, 1);
+    DWORD code = STILL_ACTIVE;
+    if (WaitForSingleObject(process.hProcess, 500) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(process.hProcess, &code))
+        stopped = true;
     CloseHandle(process.hProcess);
     if (feeder) {
-        WaitForSingleObject(feeder, 5000);
+        if (WaitForSingleObject(feeder, 100) != WAIT_OBJECT_0)
+            CancelSynchronousIo(feeder);
         CloseHandle(feeder);
     }
     CloseHandle(parent_out);
@@ -418,8 +435,10 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
         struct pollfd p[2] = {{.fd = from_child[0], .events = POLLIN},
                               {.fd = to_child[1], .events = POLLOUT}};
         int count = to_child[1] >= 0 ? 2 : 1;
-        if (poll(p, (nfds_t)count, 25) < 0 && errno != EINTR)
+        if (poll(p, (nfds_t)count, 25) < 0 && errno != EINTR) {
+            stopped = true;
             break;
+        }
         if (count == 2 && (p[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t wrote = write(to_child[1], ocr->png + sent, ocr->len - sent);
             if (wrote > 0)
@@ -444,10 +463,22 @@ static int run_tool(const ocr_tool *tool, ph_ocr *ocr, output *out, int *exit_co
             }
         }
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    if (to_child[1] >= 0) {
+        close(to_child[1]);
+        to_child[1] = -1;
     }
-    *exit_code = stopped ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    int status = 0;
+    pid_t waited;
+    do {
+        if (stopped || atomic_load(&ocr->cancel) || SDL_GetTicks64() >= deadline) {
+            kill(pid, SIGKILL);
+            stopped = true;
+        }
+        waited = waitpid(pid, &status, stopped ? 0 : WNOHANG);
+        if (waited == 0)
+            SDL_Delay(10);
+    } while (waited == 0 || (waited < 0 && errno == EINTR));
+    *exit_code = stopped || waited != pid || !WIFEXITED(status) ? -1 : WEXITSTATUS(status);
     posix_spawn_file_actions_destroy(&actions);
     for (int i = 0; i < 2; i++) {
         if (to_child[i] >= 0) close(to_child[i]);
@@ -480,8 +511,6 @@ static void *ocr_main(void *arg)
             if (ocr->result)
                 state = PH_OCR_DONE;
         } else if (code > 0 && !atomic_load(&ocr->cancel)) {
-            /* Tesseract fails at once when the language data is missing. */
-            state = PH_OCR_NO_MODEL;
             PH_LOGW("snip: text recognition failed (Tesseract exit %d)", code);
         }
     }

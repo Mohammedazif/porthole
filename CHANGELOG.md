@@ -19,6 +19,8 @@
 - Pair by scanning the QR code. **Connect manually** shows the address, code and fingerprint.
 - Native Windows title bar buttons, new icons and simpler settings.
 - Pointer settings apply right away.
+- Clipboard sync, USB screen capture, and start at sign-in require opt-in.
+- For in-app control, pair in Bluetooth settings and tap **Verify Bluetooth** in the iPhone app.
 - A photo dropped in File Explorer is saved in that folder, and a file with the same name is kept.
 - The log no longer records file names or paths, except in a verbose log. On Windows, it stays under 16 MB.
 
@@ -30,6 +32,8 @@
 - Canceling on the iPhone as a file finishes is handled correctly.
 - A possible crash while Porthole looks up the iPhone's name.
 - Uninstalling removes Porthole from Send to.
+- Linux packages include the Bluetooth descriptor. The desktop can still accept a companion connection when AirPlay discovery is unavailable.
+- Queued sends and cancellation confirmations stay associated with the phone and transfer you selected.
 - "Canceled" is spelled the same everywhere.
 
 ## 0.1.0 — November 29, 2026

@@ -463,6 +463,52 @@ static void click_workspace(ph_window *window, ph_workspace_action action)
     click_at(window, x, y);
 }
 
+static void test_unicode_labels(void)
+{
+    enum { WIDTH = 260, HEIGHT = 26 };
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, WIDTH, HEIGHT, 32, SDL_PIXELFORMAT_RGBA32);
+    CHECK(surface);
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer(surface);
+    CHECK(renderer && ph_text_attach(renderer));
+    const char *const names[] = {"写真.png", "書類.png", "صورة.png", "ملف.png", "📷.png", "📂.png", "??.png"};
+    Uint32 pixels[SDL_arraysize(names)][WIDTH * HEIGHT];
+    for (size_t i = 0; i < SDL_arraysize(names); i++) {
+        CHECK(SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255) == 0);
+        CHECK(SDL_RenderClear(renderer) == 0);
+        ph_text_draw(renderer, names[i], 0, 0, WIDTH, PH_TEXT(13, PH_FONT_REGULAR),
+                     (SDL_Color){0, 0, 0, 255});
+        CHECK(SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_RGBA32, pixels[i], WIDTH * 4) == 0);
+    }
+    for (size_t i = 0; i < SDL_arraysize(names); i++)
+        for (size_t j = i + 1; j < SDL_arraysize(names); j++)
+            CHECK(memcmp(pixels[i], pixels[j], sizeof pixels[i]) != 0);
+    ph_text_detach(renderer);
+    SDL_DestroyRenderer(renderer);
+    SDL_FreeSurface(surface);
+}
+
+static void test_receive_card_identity(void)
+{
+    ph_transfer_card *card = ph_transfer_card_create();
+    CHECK(card);
+    SDL_Window *window = SDL_GetWindowFromID(ph_transfer_card_id(card));
+    CHECK(window);
+    ph_transfer_card_set_receive_batch(card, 1);
+    ph_transfer_card_receiving(card, "First file", 4, 16, 0, 1, 10);
+    int height;
+    SDL_GetWindowSize(window, NULL, &height);
+    SDL_Event click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .windowID = ph_transfer_card_id(card),
+                                  .button = SDL_BUTTON_LEFT, .x = 40, .y = height - 32}};
+    CHECK(ph_transfer_card_event(card, &click, 20) && !ph_transfer_card_take_cancel(card));
+    ph_transfer_card_set_receive_batch(card, 2);
+    ph_transfer_card_receiving(card, "Next file", 4, 16, 0, 1, 30);
+    CHECK(ph_transfer_card_event(card, &click, 40) && !ph_transfer_card_take_cancel(card));
+    CHECK(ph_transfer_card_event(card, &click, 50));
+    ph_transfer_card_set_receive_batch(card, 3);
+    CHECK(ph_transfer_card_take_cancel(card) == 2 && !ph_transfer_card_take_cancel(card));
+    ph_transfer_card_destroy(card);
+}
+
 static void click_role(ph_window *w, const char *name)
 {
     ph_workspace *workspace = ph_window_workspace(w);
@@ -956,11 +1002,11 @@ static void test_multiformat_clipboard(HWND window)
     char kind;
     void *data;
     size_t len;
-    CHECK(ph_hostclip_changed(&kind, &data, &len) && kind == 'T');
+    CHECK(ph_hostclip_changed(true, &kind, &data, &len) && kind == 'T');
     free(data);
-    CHECK(ph_hostclip_changed(&kind, &data, &len) && kind == 'P');
+    CHECK(ph_hostclip_changed(true, &kind, &data, &len) && kind == 'P');
     free(data);
-    CHECK(!ph_hostclip_changed(&kind, &data, &len));
+    CHECK(!ph_hostclip_changed(true, &kind, &data, &len));
     ph_hostclip_shutdown();
 }
 
@@ -1326,7 +1372,6 @@ static void windows_visual_review(ph_window *w, SDL_Window *native, const char *
     click_role(w, "Transfer notifications (off)");
     CHECK(ph_workspace_notifications(workspace));
     click_role(w, "Transfers");
-    click_role(w, "Clipboard sync (on)");
     CHECK(!ph_workspace_clip_send(workspace) && !ph_workspace_clip_receive(workspace));
     click_role(w, "Clipboard sync (off)");
     CHECK(ph_workspace_clip_send(workspace) && ph_workspace_clip_receive(workspace));
@@ -1505,6 +1550,14 @@ static void test_snip_ui(ph_window *w, const AVFrame *frame, const ph_rect *scre
     CHECK(area.x >= 86 && area.x <= 96 && area.y >= 180 && area.y <= 190);
     CHECK(area.w >= 160 && area.w <= 172 && area.h >= 214 && area.h <= 226);
     CHECK(ph_window_take_snip(w, &area, &serial) == PH_SNIP_NONE);
+    unsigned copied_serial = ph_window_snip_serial(w);
+    CHECK(snip_key(w, SDL_SCANCODE_RETURN, KMOD_NONE));
+    CHECK(snip_key(w, SDL_SCANCODE_RIGHT, KMOD_LSHIFT));
+    ph_rect queued_crop;
+    CHECK(ph_window_take_snip(w, &queued_crop, &serial) == PH_SNIP_COPY_IMAGE);
+    CHECK(serial == copied_serial && queued_crop.x == area.x && queued_crop.y == area.y &&
+          queued_crop.w == area.w && queued_crop.h == area.h);
+    CHECK(snip_key(w, SDL_SCANCODE_LEFT, KMOD_LSHIFT));
     /* Keyboard: move, resize, Copy text with Ctrl+Shift+C. */
     ph_rect moved = area;
     CHECK(snip_key(w, SDL_SCANCODE_RIGHT, KMOD_LSHIFT));
@@ -1651,6 +1704,7 @@ int main(int argc, char **argv)
     if (!placement_review)
         SDL_setenv("SDL_RENDER_DRIVER", "software", 1);
     CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0);
+    CHECK(ph_config_write_line("desktop-preferences", "2 1 1 1 1 1 1")); /* Old implicit On. */
     ph_window *w = ph_window_create("Porthole v" PORTHOLE_VERSION);
     CHECK(w);
     SDL_Window *native = SDL_GetWindowFromID(ph_window_id(w));
@@ -1830,24 +1884,38 @@ int main(int argc, char **argv)
     ph_window_set_history_profile(w, history_profile);
     const int widths[] = {320, 960};
     for (size_t i = 0; i < SDL_arraysize(widths); ++i) {
+        uint64_t clicked_id = 20 + i;
+        ph_window_set_transfer_identity(w, clicked_id, 0);
         SDL_SetWindowSize(native, widths[i], 480);
         ph_window_redraw(w);
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_HISTORY_OPEN, &tx, &ty));
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_REVEAL, &tx, &ty));
         CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CANCEL_SEND, &tx, &ty));
         click_at(w, tx, ty);
-        CHECK(!ph_window_take_cancel(w)); /* it asks first */
+        CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_NONE);
+        ph_window_set_transfer_identity(w, clicked_id + 10, 0);
         ph_window_redraw(w);
         CHECK(ph_workspace_confirm_target(workspace, &tx, &ty));
         click_at(w, tx, ty);
-        CHECK(ph_window_take_cancel(w));
+        uint64_t confirmed_id = 0;
+        CHECK(ph_window_take_workspace_action(w, &confirmed_id) == PH_WORKSPACE_CANCEL_SEND &&
+              confirmed_id == clicked_id);
     }
+    ph_window_set_transfer_identity(w, 0, 0);
     SDL_SetWindowSize(native, 960, 720);
     ph_window_set_active_transfer(w, "");
     ph_window_set_incoming(w, "", 0, 0);
     ph_window_set_receiving(w, 0, 0);
+    SDL_HideWindow(native);
     ph_window_open_received_history(w);
-    CHECK(ph_config_read_line(unread_key, count, sizeof count) && !strcmp(count, "0"));
+    ph_window_note_received(w, 1);
+    CHECK(ph_config_read_line(unread_key, count, sizeof count) && !strcmp(count, "3"));
+    const char other_profile[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    char other_key[80];
+    snprintf(other_key, sizeof other_key, "unread-%s", other_profile);
+    ph_window_note_received_for(w, other_profile, 2);
+    CHECK(ph_config_read_line(unread_key, count, sizeof count) && !strcmp(count, "3"));
+    CHECK(ph_config_read_line(other_key, count, sizeof count) && !strcmp(count, "2"));
     /* Select the first row on File history. The recorded parent has moved. */
     click_at(w, 122, PH_WINDOW_BAR_PX + 160 + 10 + 44 + 14);
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_LOCATE, &tx, &ty));
@@ -1957,6 +2025,21 @@ int main(int argc, char **argv)
     ph_window_open_settings(w);
     ph_workspace_open_section(workspace, 3);
     ph_window_redraw(w);
+    CHECK(!ph_workspace_clip_send(workspace) && !ph_workspace_clip_receive(workspace));
+    click_role(w, "Clipboard sync (off)");
+    CHECK(ph_workspace_clip_send(workspace) && ph_workspace_clip_receive(workspace));
+    char preferences[1024], backup[1040];
+    CHECK(ph_config_path("desktop-preferences", preferences, sizeof preferences));
+    CHECK(snprintf(backup, sizeof backup, "%s.backup", preferences) < (int)sizeof backup);
+    CHECK(ph_rename(preferences, backup) == 0 && ph_mkdir(preferences) == 0);
+    click_role(w, "Clipboard sync (on)");
+    CHECK(!ph_workspace_clip_send(workspace) && !ph_workspace_clip_receive(workspace));
+    CHECK(ph_rmdir(preferences) == 0 && ph_rename(backup, preferences) == 0);
+    click_role(w, "Clipboard sync (on)");
+    ph_workspace *reloaded = ph_workspace_create();
+    CHECK(reloaded && !ph_workspace_clip_send(reloaded) && !ph_workspace_clip_receive(reloaded));
+    ph_workspace_destroy(reloaded);
+    click_role(w, "Clipboard sync (off)");
     CHECK(ph_workspace_target(workspace, PH_WORKSPACE_CLIPBOARD_OPEN, &tx, &ty));
     CHECK(ph_history_add_clip(history, 'T', "Clipboard sample", 16, true) != 0);
     click_at(w, tx, ty);
@@ -2052,7 +2135,7 @@ int main(int argc, char **argv)
     ph_window_set_active_transfer(w, "Sending photo.jpg");
     CHECK(!ph_window_set_active_transfer(w, "Sending photo.jpg"));
     ph_window_note_transfer(w, "Sent photo.jpg");
-    CHECK(!ph_window_take_cancel(w));
+    CHECK(ph_window_take_workspace_action(w, NULL) == PH_WORKSPACE_NONE);
 
     SDL_Renderer *renderer = SDL_GetRenderer(native);
     const char *paragraph = "Readable guidance wraps consistently, including longlonglongwords.";
@@ -2143,7 +2226,8 @@ int main(int argc, char **argv)
                      (size_t)(plane ? frame->width / 2 : frame->width));
     ph_rect screen = {0, 0, 360, 780};
     ph_window_set_status(w, true, true, "on");
-    ph_window_present(w, frame, &screen);
+    CHECK(ph_window_present(w, frame, &screen));
+    CHECK(!ph_window_picture_presented(w)); /* A successful hidden upload is available to setup. */
     SDL_SetWindowSize(native, 460, 740); ph_window_redraw(w);
     check_titlebar_sharing(native, false);
     double vx, vy;
@@ -2369,6 +2453,8 @@ int main(int argc, char **argv)
     test_manual_pairing(dir);
     test_switch_prompt(dir);
     test_history_pictures(dir);
+    test_unicode_labels();
+    test_receive_card_identity();
     ph_thumbs_stop();
     ph_history_close(history);
     ph_window_destroy(w);

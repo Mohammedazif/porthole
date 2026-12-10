@@ -4,8 +4,9 @@ The portable launcher embeds a complete ZIP as RCDATA resource 101. It prepares 
 unique directory under the current user's Windows TEMP, extracts with the system's
 PowerShell archive module, then opens the Porthole workspace with Bluetooth available.
 Open Set up controls from the workspace when you need pairing or pointer calibration.
-The progress window remains responsive during extraction. The child receives its own
-runtime-cache path and log handles; no system settings, services or drivers are installed.
+Closing the preparation window cancels extraction. The launcher removes the temporary
+runtime after the application exits or preparation fails. The child receives its own
+runtime-cache path and log handles. The launcher leaves Windows system settings untouched.
 
 The Bluetooth helper is independently self-contained: .NET 10's single-file host embeds
 the runtime and all managed dependencies. It needs no adjacent `hostpolicy.dll`, runtime
@@ -30,8 +31,8 @@ the statically linked runtime, native dependency closure and safe Windows paths.
 inspects the final executable's embedded ZIP independently.
 
 On Windows, run the resulting portable executable directly. The connection log is written
-beside the portable executable with the same name and `.log` extension. A read-only launch
-folder falls back to `portable.log` under the private TEMP directory. Extraction files,
-`extractor.log` and `dotnet-host.log` remain under TEMP for diagnosis. The file does not
-install Porthole or change Bluetooth pairing.
+beside the portable executable with the same name and `.log` extension. If the launch
+folder is read-only, look for `%LOCALAPPDATA%\Porthole\portable.log` or
+`%TEMP%\Porthole-portable.log`. On an error, the launcher includes up to 16 KiB
+from each available extraction or .NET startup log.
 Actual HID advertising and iPhone input still need a live host check.

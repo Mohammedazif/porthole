@@ -7,17 +7,29 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* A picture copied since the last call, as PNG no larger than max. Caller frees *out. */
-bool ph_winclip_read_png(uint8_t **out, size_t *len, size_t max);
-
 #ifdef _WIN32
 typedef struct ph_winclip_image ph_winclip_image;
+typedef struct ph_winclip_snapshot {
+    uint8_t *bytes;
+    size_t size;
+    uint32_t sequence;
+    bool dib;
+} ph_winclip_snapshot;
 
 /* Create and destroy the hidden native clipboard owner on the UI thread. */
 void ph_winclip_init(void);
 void ph_winclip_shutdown(void);
 uint32_t ph_winclip_sequence(void);
+/* Skip all formats in the current generation when observation starts. */
+void ph_winclip_baseline(void);
+bool ph_winclip_read_new_text(char **out, size_t *len, size_t max);
 bool ph_winclip_image_supported(const void *png, size_t len);
+
+/* Copy a native image on the UI thread. The caller frees snapshot->bytes.
+ * Convert DIB snapshots on a worker. Conversion may consume snapshot->bytes,
+ * clearing the pointer. The caller frees the returned PNG. */
+bool ph_winclip_snapshot_image(ph_winclip_snapshot *snapshot);
+uint8_t *ph_winclip_convert_dib(ph_winclip_snapshot *snapshot, size_t *len);
 
 /* Prepare on a worker, then publish on the UI thread if the clipboard sequence
  * still matches. Returns 1 if written, -1 on error, or 0 if superseded. */

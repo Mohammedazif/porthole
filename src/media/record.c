@@ -210,7 +210,7 @@ static int skip_scaling_list(struct bits *reader, int size)
             int32_t delta;
             if (bits_se(reader, &delta))
                 return -1;
-            next = (last + delta + 256) % 256;
+            next = (int)(((uint32_t)last + (uint32_t)delta) & 255u);
         }
         last = next == 0 ? last : next;
     }
@@ -260,8 +260,9 @@ static int sps_dimensions(const uint8_t *nal, size_t len, int *width, int *heigh
     uint32_t profile = 0, chroma = 1, separate = 0, tmp = 0;
     uint32_t frame_mbs_only = 1, cropping = 0, w_mbs = 0, h_units = 0;
     int32_t signed_tmp = 0;
-    int crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;
-    int width_px, height_px, unit_x, unit_y;
+    uint32_t crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;
+    int64_t width_px, height_px;
+    int unit_x, unit_y;
     int rc = -1;
 
     rbsp = rbsp_payload(nal, len, &rbsp_len);
@@ -274,7 +275,7 @@ static int sps_dimensions(const uint8_t *nal, size_t len, int *width, int *heigh
         || bits_ue(&reader, &tmp))
         goto done;
     if (high_profile(profile)) {
-        if (bits_ue(&reader, &chroma))
+        if (bits_ue(&reader, &chroma) || chroma > 3)
             goto done;
         if (chroma == 3 && bits_u(&reader, 1, &separate))
             goto done;
@@ -319,27 +320,15 @@ static int sps_dimensions(const uint8_t *nal, size_t len, int *width, int *heigh
         goto done;
     if (bits_u(&reader, 1, &tmp) || bits_u(&reader, 1, &cropping))
         goto done;
-    if (cropping) {
-        uint32_t side;
-        if (bits_ue(&reader, &side))
-            goto done;
-        crop_l = (int)side;
-        if (bits_ue(&reader, &side))
-            goto done;
-        crop_r = (int)side;
-        if (bits_ue(&reader, &side))
-            goto done;
-        crop_t = (int)side;
-        if (bits_ue(&reader, &side))
-            goto done;
-        crop_b = (int)side;
-    }
+    if (cropping && (bits_ue(&reader, &crop_l) || bits_ue(&reader, &crop_r) ||
+                     bits_ue(&reader, &crop_t) || bits_ue(&reader, &crop_b)))
+        goto done;
     if (separate)
         chroma = 0;
     if (!high_profile(profile))
         chroma = 1;
-    width_px = (int)(w_mbs + 1) * 16;
-    height_px = (int)(h_units + 1) * 16 * (frame_mbs_only ? 1 : 2);
+    width_px = ((int64_t)w_mbs + 1) * 16;
+    height_px = ((int64_t)h_units + 1) * 16 * (frame_mbs_only ? 1 : 2);
     if (chroma == 0) {
         unit_x = 1;
         unit_y = frame_mbs_only ? 1 : 2;
@@ -349,14 +338,12 @@ static int sps_dimensions(const uint8_t *nal, size_t len, int *width, int *heigh
         unit_x = sub_w;
         unit_y = sub_h * (frame_mbs_only ? 1 : 2);
     }
-    if (cropping) {
-        width_px -= (crop_l + crop_r) * unit_x;
-        height_px -= (crop_t + crop_b) * unit_y;
-    }
+    width_px -= ((int64_t)crop_l + crop_r) * unit_x;
+    height_px -= ((int64_t)crop_t + crop_b) * unit_y;
     if (width_px <= 0 || height_px <= 0 || width_px > 16384 || height_px > 16384)
         goto done;
-    *width = width_px;
-    *height = height_px;
+    *width = (int)width_px;
+    *height = (int)height_px;
     rc = 0;
 done:
     free(rbsp);

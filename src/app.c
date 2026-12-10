@@ -153,6 +153,15 @@ typedef struct inbox_other {
     char path[1024];
 } inbox_other;
 
+typedef struct inbox_notice {
+    uint64_t batch;
+    int done, total;
+} inbox_notice;
+
+typedef struct revoked_phone {
+    char name[64], hint[96];
+} revoked_phone;
+
 typedef struct app {
     const ph_app_options *opt;
     ph_window *win;
@@ -212,6 +221,8 @@ typedef struct app {
     uint8_t mouse_abs_down; /* phone buttons pressed by the PC mouse, not by shortcuts */
     bool gesture_keys[256];
     bool remote_clipboard_pending;
+    bool clipboard_observing;
+    uint64_t clipboard_generation;
     char control_proof[17];
     unsigned proof_step;
     Uint64 proof_next_at, proof_grace_until;
@@ -312,8 +323,10 @@ typedef struct app {
     char notified_file[1024];
     /* The batch arriving from the iPhone's Share Sheet or Send. */
     int inbox_done, inbox_total, inbox_saved;
+    uint64_t inbox_batch;
+    uint64_t sending_row, receiving_row;
     /* The link whose interrupted sends were already continued. */
-    unsigned resumed_generation;
+    uint64_t resumed_context;
     int place_x, place_y;
     Uint64 place_at;
     _Atomic(ph_origin *) origin;
@@ -397,10 +410,9 @@ static void on_video(void *user, const uint8_t *data, size_t len, uint64_t times
     ph_src active = ph_src_switch_wifi_frame(&a->src, ph_usb_annexb_keyframe(data, len),
                                              ph_metrics_now_ms());
     if (active == PH_SRC_WIFI && (!a->polish || ph_polish_accepts_video(a->polish))) {
-        if (a->audio)
-            ph_audio_note_video_pts(a->audio, timestamp_ns);
-        ph_polish_on_video(a->polish, PH_SRC_WIFI, data, len, timestamp_ns);
-        ph_decoder_push(a->dec, data, len);
+        ph_polish_on_video(a->polish, PH_SRC_WIFI, data, len,
+                           timestamp_ns ? timestamp_ns : ph_metrics_now_us() * 1000);
+        ph_decoder_push_timestamped(a->dec, data, len, timestamp_ns);
     }
     pthread_mutex_unlock(&a->src_lock);
 }
@@ -520,24 +532,27 @@ static bool authorize_inbox(void *user, const char *ticket)
 static bool inbox_revoke(void *user, const char *ticket)
 {
     app *a = user;
-    char phone[65];
-    if (!ph_origin_inbox_phone(a->origin, ticket, phone) || !phone[0])
+    revoked_phone revoked = {0};
+    if (!ph_origin_revoke_inbox(a->origin, ticket, revoked.name, revoked.hint))
         return false;
-    return push_event(a, EV_PHONE_REVOKED, strdup(phone));
+    revoked_phone *notice = malloc(sizeof *notice);
+    if (notice) {
+        *notice = revoked;
+        push_event(a, EV_PHONE_REVOKED, notice);
+    }
+    return true;
 }
 
-static void inbox_progress(void *user, int done, int total)
+static void inbox_progress(void *user, uint64_t batch, int done, int total)
 {
-    char line[96];
     if (channel_epoch == PH_ORIGIN_INBOX_OTHER)
         return; /* the live progress belongs to the selected iPhone */
 
-    snprintf(line, sizeof line, done < total ? "Receiving %d of %d from the iPhone"
-                                             : "Received %d of %d from the iPhone",
-             done, total);
-    if (done < 0)
-        snprintf(line, sizeof line, "Transfer interrupted. Retry from your iPhone.");
-    push_event(user, EV_INBOX_NOTE, strdup(line));
+    inbox_notice *notice = malloc(sizeof *notice);
+    if (notice) {
+        *notice = (inbox_notice){batch, done, total};
+        push_event(user, EV_INBOX_NOTE, notice);
+    }
 }
 
 static void inbox_item(void *user, const ph_inbox_item *item)
@@ -624,7 +639,8 @@ static void screen_video(void *user, const uint8_t *annexb, size_t len, bool key
             ph_audio_flush(a->audio);
             PH_LOGI("showing the broadcast screen");
         }
-        ph_polish_on_video(a->polish, PH_SRC_BROADCAST, annexb, len, 0);
+        ph_polish_on_video(a->polish, PH_SRC_BROADCAST, annexb, len,
+                           pts_ns ? pts_ns : ph_metrics_now_us() * 1000);
         ph_audio_note_broadcast_video_received(a->audio, pts_ns);
         ph_decoder_push_timestamped(a->screen_dec, annexb, len, pts_ns);
     }
@@ -873,6 +889,7 @@ static void cancel_control_intent(app *a, Uint64 now)
     if (a->absolute)
         ph_abs_release_all(&a->abs, now);
     ph_gesture_cancel(&a->gesture, now);
+    ph_polish_cancel_touch(a->polish);
     ph_pointer_cancel(&a->pointer, now);
     ph_scroll_cancel(&a->wheel);
     reset_mouse_input(a);
@@ -1029,6 +1046,8 @@ static void handle_ble_status(app *a, const char *line)
     ph_pointer_set_enabled(&a->pointer, a->input.enabled && a->phone_name[0]
                             && !a->presentation_mode, SDL_GetTicks64());
     if (!a->input.enabled) {
+        a->paste_when_ready = false;
+        ph_polish_cancel_paste(a->polish);
         ph_gesture_cancel(&a->gesture, SDL_GetTicks64());
         reset_mouse_input(a);
         ph_scroll_reset(&a->wheel);
@@ -1644,8 +1663,8 @@ static int save_pull_files(app *a, char *paths, const char *folder, char *first,
 static void sync_pairing_history(app *a)
 {
     char profile[65] = "", name[80], path[1100];
-    unsigned generation = ph_origin_generation(a->origin, NULL);
-    bool selected = ph_origin_selected_id(a->origin, profile);
+    unsigned generation = ph_origin_selected_snapshot(a->origin, profile);
+    bool selected = profile[0] != 0;
     if (a->history && a->history_generation == generation &&
         !strcmp(a->history_profile, profile))
         return;
@@ -1669,9 +1688,14 @@ static void sync_pairing_history(app *a)
     }
     ph_hostclip_cancel_pending();
     a->remote_clipboard_pending = false;
+    a->paste_when_ready = false;
+    ph_polish_cancel_paste(a->polish);
     ph_window_set_incoming(a->win, "", 0, 0);
     ph_window_set_receiving(a->win, 0, 0);
     ph_window_set_active_transfer(a->win, "");
+    a->sending_row = a->receiving_row = a->inbox_batch = 0;
+    ph_transfer_card_set_receive_batch(a->card, 0);
+    ph_window_set_transfer_identity(a->win, 0, 0);
     ph_history *history = ph_history_open(persistent ? path : NULL);
     ph_window_set_history_profile(a->win, selected ? profile : NULL);
     ph_workspace_set_history(ph_window_workspace(a->win), history);
@@ -2206,12 +2230,15 @@ static void mouse_button(app *a, const SDL_MouseButtonEvent *event)
         SDL_CaptureMouse(SDL_FALSE);
         return; /* Cancel; do not reinterpret this press at the gesture's endpoint. */
     }
-    if (a->polish && ph_polish_precise(a->polish) && event->button == SDL_BUTTON_LEFT) {
-        double nx, ny;
+    if (a->opt->precise_touch && a->polish && event->button == SDL_BUTTON_LEFT) {
+        double nx = -1, ny = -1;
         int vw = 0, vh = 0;
-        ph_window_video_size(a->win, &vw, &vh);
-        if (ph_window_to_video(a->win, event->x, event->y, &nx, &ny) &&
-            ph_polish_click(a->polish, event->type == SDL_MOUSEBUTTONDOWN, nx, ny, vw, vh))
+        if (controls_wanted(a) && !a->setup.visible && !a->presentation_mode &&
+            ph_window_to_video(a->win, event->x, event->y, &nx, &ny))
+            ph_window_video_size(a->win, &vw, &vh);
+        else
+            ph_polish_cancel_touch(a->polish);
+        if (ph_polish_click(a->polish, event->type == SDL_MOUSEBUTTONDOWN, nx, ny, vw, vh))
             return;
     }
     if (!pointer_coordinates(a, event->x, event->y, &x, &y, &aspect)) {
@@ -2797,8 +2824,7 @@ static void handle_key(app *a, const SDL_KeyboardEvent *e)
         if (down && !e->repeat && sc == SDL_SCANCODE_C && (e->keysym.mod & KMOD_CTRL)
             && !(e->keysym.mod & (KMOD_ALT | KMOD_GUI)) && a->origin &&
             ph_workspace_clip_receive(ph_window_workspace(a->win)) &&
-            (ph_origin_clip_flags(a->origin) & PH_ORIGIN_CLIP_READY)) {
-            ph_origin_ask_clip(a->origin);
+            ph_origin_ask_clip(a->origin)) {
             ph_window_set_detail(a->win, "Copying from the iPhone");
         }
     }
@@ -2812,6 +2838,8 @@ static void release_everything(app *a)
     a->feed_have_wheel = false;
     memset(a->gesture_keys, 0, sizeof a->gesture_keys);
     a->paste_when_ready = false;
+    ph_polish_cancel_paste(a->polish);
+    ph_polish_cancel_touch(a->polish);
     reset_mouse_input(a);
     ph_input_release_all(&a->input);
     ph_pointer_reset(&a->pointer, SDL_GetTicks64());
@@ -3070,19 +3098,25 @@ static void observe_pointer(app *a, bool defer_to_queued_frame)
 }
 
 /* Shows a decoded frame, cropping the black side bars iOS adds to TV-shaped frames. */
-static void show_frame(app *a, const AVFrame *f)
+static bool show_frame(app *a, const AVFrame *f, bool broadcast)
 {
     ph_yuv_planes planes = {f->data[0], f->data[1], f->data[2], f->linesize[0], f->linesize[1],
                             f->width, f->height};
+    double aspect = a->portrait_aspect;
     if (f->width < f->height) {
-        double aspect = (double)f->width / f->height;
+        aspect = (double)f->width / f->height;
         if (aspect != a->portrait_aspect)
             PH_LOGD("phone screen aspect %.4f", aspect);
-        a->portrait_aspect = aspect;
     }
     /* ReplayKit sends the actual screen bounds. Its dark content is part of the picture. */
-    ph_rect screen = a->frame_timing.capture_pts_ns ? (ph_rect){0, 0, f->width, f->height}
-                        : ph_video_content_rect_stable(&planes, a->portrait_aspect, &a->crop);
+    ph_video_crop_state crop = a->crop;
+    ph_rect screen = broadcast ? (ph_rect){0, 0, f->width, f->height}
+                              : ph_video_content_rect_stable(&planes, aspect, &crop);
+    if (!ph_window_present(a->win, f, &screen))
+        return false;
+    bool displayed = ph_window_picture_presented(a->win);
+    a->portrait_aspect = aspect;
+    a->crop = crop;
     bool presentation = !ph_video_matches_phone_screen(screen, a->portrait_aspect);
     if (presentation != a->presentation_mode) {
         av_frame_unref(a->pointer_reference);
@@ -3124,17 +3158,20 @@ static void show_frame(app *a, const AVFrame *f)
                        SDL_GetTicks64());
     if (a->wheel.blocked_y && previous_edge != a->wheel.blocked_y)
         PH_LOGD("wheel stopped at %s boundary", a->wheel.blocked_y > 0 ? "top" : "bottom");
-    ph_window_present(a->win, f, &screen);
-    a->check_presented_ms = ph_metrics_now_ms();
     if (a->polish)
         ph_polish_layout(a->polish, SDL_GetWindowFromID(ph_window_id(a->win)), screen.w, screen.h);
-    ph_metrics_frame(&a->metrics, a->frame_timing.valid ? a->frame_timing.received_ms : 0,
-                      a->frame_timing.valid ? a->frame_timing.decoded_ms : 0, ph_metrics_now_ms());
+    if (displayed) {
+        a->check_presented_ms = ph_metrics_now_ms();
+        ph_metrics_frame(&a->metrics, a->frame_timing.valid ? a->frame_timing.received_ms : 0,
+                         a->frame_timing.valid ? a->frame_timing.decoded_ms : 0, a->check_presented_ms);
+    }
+    return displayed;
 }
 
 static void clear_view(app *a)
 {
     ph_gesture_cancel(&a->gesture, SDL_GetTicks64());
+    ph_polish_cancel_touch(a->polish);
     reset_mouse_input(a);
     a->feed_mode = a->feed_have_wheel = false;
     av_frame_unref(a->view_frame);
@@ -3173,10 +3210,10 @@ static bool forget_phone(app *a, const char *phone_id)
 }
 
 /* One file from the iPhone in File history: added, or brought up to date. */
-static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, const char *device)
+static uint64_t record_inbox_entry(ph_history *history, const ph_inbox_item *item, const char *device)
 {
     if (!history)
-        return;
+        return 0;
     bool active = item->state == PH_INBOX_RECEIVING;
     ph_transfer_state state = active                             ? PH_TRANSFER_ACTIVE
                               : item->state == PH_INBOX_STORED   ? PH_TRANSFER_COMPLETE
@@ -3191,6 +3228,7 @@ static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, c
         }
     }
     if (existing) {
+        uint64_t id = existing->id;
         if (existing->state != state || !active ||
             (item->digest[0] && strcmp(existing->digest, item->digest))) {
             ph_file_entry updated = *existing;
@@ -3200,9 +3238,9 @@ static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, c
                 snprintf(updated.path, sizeof updated.path, "%s", item->path);
             if (item->digest[0])
                 memcpy(updated.digest, item->digest, sizeof updated.digest);
-            ph_history_replace_file(history, existing->id, &updated);
+            ph_history_replace_file(history, id, &updated);
         }
-        return;
+        return id;
     }
     ph_file_entry entry = {.incoming = true,
                            .bytes = item->total,
@@ -3213,7 +3251,7 @@ static void record_inbox_entry(ph_history *history, const ph_inbox_item *item, c
     memcpy(entry.transfer_id, item->id, sizeof entry.transfer_id);
     memcpy(entry.digest, item->digest, sizeof entry.digest);
     snprintf(entry.device, sizeof entry.device, "%s", device);
-    ph_history_add_file(history, &entry);
+    return ph_history_add_file(history, &entry);
 }
 
 /* The selected iPhone's batch keeps the card while it arrives. */
@@ -3241,17 +3279,20 @@ static void inbox_from_other_phone(app *a, const inbox_other *other, bool saved)
             ph_window_set_detail(a->win, other->item.message);
         if (card_free_for_other_phone(a)) {
             ph_transfer_card_set_phone(a->card, name);
-            if (other->item.state == PH_INBOX_RECEIVING)
+            if (other->item.state == PH_INBOX_RECEIVING) {
+                ph_transfer_card_set_receive_batch(a->card, other->item.batch);
                 ph_transfer_card_receiving(a->card, other->item.name, other->item.bytes, other->item.total, 0,
                                            1, SDL_GetTicks64());
-            else if (other->item.state != PH_INBOX_STORED)
+            } else if (other->item.state != PH_INBOX_STORED) {
+                ph_transfer_card_set_receive_batch(a->card, 0);
                 ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
+            }
         }
         return;
     }
     char label[128] = "", note[200];
     ph_place_save_label(label, sizeof label);
-    ph_window_note_received(a->win, 1);
+    ph_window_note_received_for(a->win, other->phone, 1);
     bool notified = tray_notice(a, other->path, 1, label, name);
     if (card_free_for_other_phone(a)) {
         ph_transfer_card_set_phone(a->card, name);
@@ -3274,18 +3315,22 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
         atomic_store(&a->frame_pending, false);
         {
             pthread_mutex_lock(&a->src_lock);
-            bool broadcast = a->src.current == PH_SRC_BROADCAST;
+            ph_src source = a->src.current;
+            bool broadcast = source == PH_SRC_BROADCAST;
             bool received = broadcast
                 ? ph_decoder_latest_timed(a->screen_dec, frame, &a->screen_seq, &a->frame_timing)
                 : a->src.current != PH_SRC_NONE &&
                   ph_decoder_latest_timed(a->dec, frame, seq, &a->frame_timing);
             pthread_mutex_unlock(&a->src_lock);
             if (received) {
-                show_frame(a, frame);
-                if (broadcast && a->frame_timing.capture_pts_ns) {
+                if (show_frame(a, frame, broadcast) && a->frame_timing.capture_pts_ns) {
                     pthread_mutex_lock(&a->src_lock);
-                    if (a->src.current == PH_SRC_BROADCAST)
-                        ph_audio_note_broadcast_video(a->audio, a->frame_timing.capture_pts_ns);
+                    if (a->src.current == source) {
+                        if (broadcast)
+                            ph_audio_note_broadcast_video(a->audio, a->frame_timing.capture_pts_ns);
+                        else if (source == PH_SRC_WIFI && a->audio)
+                            ph_audio_note_video_pts(a->audio, a->frame_timing.capture_pts_ns);
+                    }
                     pthread_mutex_unlock(&a->src_lock);
                 }
                 av_frame_unref(frame);
@@ -3348,29 +3393,41 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
         free(e->user.data1);
         break;
     case EV_INBOX_NOTE: {
-        if ((unsigned)e->user.code != ph_origin_generation(a->origin, NULL)) {
-            free(e->user.data1);
+        inbox_notice *notice = e->user.data1;
+        if (!notice || (unsigned)e->user.code != ph_origin_generation(a->origin, NULL)) {
+            free(notice);
             break;
         }
-        int done = 0, total = 0;
-        const char *text = e->user.data1;
-
-        if (text && sscanf(text, "Receiving %d of %d", &done, &total) == 2) {
+        int done = notice->done, total = notice->total;
+        char text[96];
+        if (done >= 0 && done < total) {
             ph_window_set_receiving(a->win, done, total);
             if (done == 0)
                 a->inbox_saved = 0;
             a->inbox_done = done;
             a->inbox_total = total;
+            a->inbox_batch = notice->batch;
+            snprintf(text, sizeof text, "Receiving %d of %d from the iPhone", done, total);
         } else {
             ph_window_set_receiving(a->win, 0, 0);
-            if (done < 0 || (text && !strncmp(text, "Transfer interrupted", 20)))
+            a->receiving_row = a->inbox_batch = 0;
+            ph_transfer_card_set_receive_batch(a->card, 0);
+            ph_window_set_transfer_identity(a->win, a->sending_row, 0);
+            if (done < 0) {
+                snprintf(text, sizeof text, "Transfer interrupted. Retry from your iPhone.");
                 ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
+            } else {
+                snprintf(text, sizeof text, "Received %d of %d from the iPhone", done, total);
+            }
         }
         card_names_selected_phone(a);
-        if (total > 0 && a->card && done < total && ph_workspace_notifications(ph_window_workspace(a->win)))
+        if (done >= 0 && done < total && a->card &&
+            ph_workspace_notifications(ph_window_workspace(a->win))) {
+            ph_transfer_card_set_receive_batch(a->card, notice->batch);
             ph_transfer_card_receiving(a->card, NULL, 0, 0, done, total, SDL_GetTicks64());
+        }
         ph_window_set_detail(a->win, text);
-        free(e->user.data1);
+        free(notice);
         break;
     }
     case EV_INBOX_ITEM: {
@@ -3381,13 +3438,19 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
             sync_pairing_history(a);
             bool active = item->state == PH_INBOX_RECEIVING;
             ph_window_set_incoming(a->win, active ? item->name : "", item->bytes, item->total);
-            if (active && a->card && ph_workspace_notifications(ph_window_workspace(a->win)))
+            if (active && a->card && ph_workspace_notifications(ph_window_workspace(a->win))) {
+                ph_transfer_card_set_receive_batch(a->card, item->batch);
                 ph_transfer_card_receiving(a->card, item->name, item->bytes, item->total, a->inbox_saved,
                                            SDL_max(a->inbox_total, a->inbox_saved + 1), SDL_GetTicks64());
+            }
             char device[sizeof ((ph_file_entry *)0)->device];
             ph_origin_phone_name(a->origin, device, sizeof device);
-            record_inbox_entry(a->history, item, device);
+            uint64_t row = record_inbox_entry(a->history, item, device);
+            a->receiving_row = active ? row : 0;
+            a->inbox_batch = active ? item->batch : 0;
+            ph_window_set_transfer_identity(a->win, a->sending_row, a->receiving_row);
             if (item->state == PH_INBOX_INTERRUPTED || item->state == PH_INBOX_CANCELED) {
+                ph_transfer_card_set_receive_batch(a->card, 0);
                 ph_window_set_receiving(a->win, 0, 0);
                 ph_transfer_card_stop_receiving(a->card, SDL_GetTicks64());
             }
@@ -3406,17 +3469,20 @@ static void handle_app_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_
         break;
     }
     case EV_PHONE_REVOKED: {
-        char *phone = e->user.data1;
+        revoked_phone *phone = e->user.data1;
         if (phone) {
-            char name[80] = "";
-            ph_origin_saved_phone_name(a->origin, phone, name, sizeof name);
-            if (forget_phone(a, phone)) {
-                char note[160];
-                snprintf(note, sizeof note, "%s forgot this PC. Its pairing was removed here too.",
-                         name[0] ? name : "An iPhone");
-                ph_window_set_detail(a->win, note);
-                PH_LOGI("pairing: an iPhone forgot this PC; removed its pairing");
+            if (phone->hint[0] && ph_origin_code_open(a->origin)) {
+                ph_screen_disconnect(a->screen);
+                sync_pairing_history(a);
+                ph_window_set_phone_name(a->win, "");
+                ph_window_set_pull_hint(a->win, phone->hint);
+                ph_window_set_code_open(a->win, true);
             }
+            char note[160];
+            snprintf(note, sizeof note, "%s forgot this PC. Its pairing was removed here too.",
+                     phone->name[0] ? phone->name : "An iPhone");
+            ph_window_set_detail(a->win, note);
+            PH_LOGI("pairing: an iPhone forgot this PC; removed its pairing");
         }
         free(phone);
         break;
@@ -3974,7 +4040,7 @@ static ph_check_probe_env check_env(app *a, uint64_t now)
 static void *check_folder_main(void *arg)
 {
     app *a = arg;
-    atomic_store(&a->check_folder, 1 + (int)ph_inbox_folder_ready());
+    atomic_store(&a->check_folder, 1 + (int)ph_inbox_folder_ready(a->inbox));
     atomic_store(&a->check_folder_running, false);
     return NULL;
 }
@@ -4130,8 +4196,12 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
 
     if (e->type == SDL_WINDOWEVENT && e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
         ph_workspace_refresh_files(ph_window_workspace(a->win));
-    if (a->card && ph_transfer_card_event(a->card, e, SDL_GetTicks64()))
+    if (a->card && ph_transfer_card_event(a->card, e, SDL_GetTicks64())) {
+        uint64_t batch = ph_transfer_card_take_cancel(a->card);
+        if (batch)
+            ph_inbox_cancel_batch(a->inbox, batch, NULL);
         return true;
+    }
 
     switch (e->type) {
     case SDL_AUDIODEVICEREMOVED:
@@ -4164,6 +4234,9 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
             e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
             ph_window_redraw(a->win);
         else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            a->paste_when_ready = false;
+            ph_polish_cancel_paste(a->polish);
+            ph_polish_cancel_touch(a->polish);
             /* A file drag already let go of the phone; a press that is only armed
              * is still a phone drag and must be released like one. */
             if (a->pull.pulling)
@@ -4229,8 +4302,10 @@ static bool handle_event(app *a, const SDL_Event *e, AVFrame *frame, uint64_t *s
         break;
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
-        if (e->type == SDL_MOUSEBUTTONDOWN)
+        if (e->type == SDL_MOUSEBUTTONDOWN) {
             a->paste_when_ready = false;
+            ph_polish_cancel_paste(a->polish);
+        }
         if (e->button.windowID == win_id) {
             /* Deliver the release to the phone when its press crossed into a side panel. */
             if (e->type == SDL_MOUSEBUTTONUP && !a->setup.visible &&
@@ -4312,7 +4387,7 @@ static void take_usb_sample(app *a, const ph_usb_sample *sample, uint8_t *annexb
         PH_LOGI("showing the USB picture");
     }
     if (after == PH_SRC_USB && (!a->polish || ph_polish_accepts_usb(a->polish))) {
-        ph_polish_on_video(a->polish, PH_SRC_USB, annexb, n, 0);
+        ph_polish_on_video(a->polish, PH_SRC_USB, annexb, n, ph_metrics_now_us() * 1000);
         ph_decoder_push(a->dec, annexb, n);
     }
     pthread_mutex_unlock(&a->src_lock);
@@ -4352,7 +4427,6 @@ static void *usb_thread_main(void *user)
     uint8_t *copy_buf = malloc(PH_USB_FRAME_MAX);
     uint8_t *annexb = malloc(PH_USB_FRAME_MAX);
     bool announced = false;
-    bool wrote_inf = false;
 
     if (!copy_buf || !annexb) {
         free(copy_buf);
@@ -4369,15 +4443,9 @@ static void *usb_thread_main(void *user)
         if (!cap) {
             if (atomic_load(&a->usb_stop))
                 break;
-            char path[1100];
             if (!announced) {
                 PH_LOGI("waiting for an iPhone on USB");
                 announced = true;
-            }
-            if (!wrote_inf && ph_config_path("porthole-winusb.inf", path, sizeof path) &&
-                ph_usb_write_winusb_inf(path) == 0) {
-                PH_LOGI("wrote a WinUSB driver for the capture interface: %s", path);
-                wrote_inf = true;
             }
             usb_pause(a, 2000);
             continue;
@@ -4404,6 +4472,13 @@ static void *usb_thread_main(void *user)
 #endif
 }
 
+static void sync_clipboard_permissions(app *a)
+{
+    ph_workspace *workspace = ph_window_workspace(a->win);
+    ph_origin_clip_permissions(a->origin, ph_workspace_clip_send(workspace),
+                               ph_workspace_clip_receive(workspace));
+}
+
 static void sync_clipboard(app *a)
 {
     unsigned flags;
@@ -4421,9 +4496,19 @@ static void sync_clipboard(app *a)
     }
     ph_workspace *workspace = ph_window_workspace(a->win);
     bool allow_receive = ph_workspace_clip_receive(workspace);
-    flags = ph_origin_clip_flags(a->origin);
-    if (a->remote_clipboard_pending && (!allow_receive || !(flags & PH_ORIGIN_CLIP_READY)))
-        ph_hostclip_cancel_pending();
+    bool allow_send = ph_workspace_clip_send(workspace);
+    uint64_t generation;
+    sync_clipboard_permissions(a);
+    flags = ph_origin_clip_flags(a->origin, &generation);
+    if (a->clipboard_generation != generation) {
+        if (a->remote_clipboard_pending)
+            ph_hostclip_cancel_pending();
+        a->paste_when_ready = false;
+        ph_polish_cancel_paste(a->polish);
+        ph_hostclip_cancel_read();
+        a->clipboard_generation = generation;
+        a->clipboard_observing = false;
+    }
     int clipboard_result = ph_hostclip_pump();
     if (clipboard_result > 0)
         ph_window_set_detail(a->win, a->remote_clipboard_pending
@@ -4435,8 +4520,9 @@ static void sync_clipboard(app *a)
         a->remote_clipboard_pending = false;
     ph_window_set_clipboard_available(a->win, (flags & PH_ORIGIN_CLIP_READY) != 0);
     bool applied = false;
-    if (ph_origin_take_clip(a->origin, &kind, &data, &len)) {
-        if (allow_receive) {
+    if (allow_receive && ph_origin_take_clip(a->origin, generation, &kind, &data, &len)) {
+        if (ph_origin_clip_current(a->origin, generation) &&
+            a->history_generation == ph_origin_generation(a->origin, NULL)) {
             applied = ph_hostclip_apply(kind, data, len);
             a->remote_clipboard_pending = applied && ph_hostclip_pending();
             uint64_t saved = ph_history_add_clip(a->history, kind, data, len, true);
@@ -4449,7 +4535,7 @@ static void sync_clipboard(app *a)
         }
         if (applied && a->paste_when_ready && !ph_origin_clip_waiting(a->origin)) {
             a->paste_when_ready = false;
-            if (kind == 'T' && a->polish && ph_polish_type_clipboard(a->polish))
+            if (kind == 'T' && a->input.enabled && a->polish && ph_polish_type_clipboard(a->polish))
                 ph_window_set_detail(a->win, "Pasted into the iPhone");
             else if (kind == 'P')
                 ph_window_set_detail(a->win, "The iPhone copy is a picture");
@@ -4468,14 +4554,21 @@ static void sync_clipboard(app *a)
         snprintf(message, sizeof message, "Clipboard received on %s", pc);
         ph_window_set_detail(a->win, message);
     }
+    if (!allow_send || !(flags & PH_ORIGIN_CLIP_READY) ||
+        a->history_generation != ph_origin_generation(a->origin, NULL)) {
+        ph_hostclip_cancel_read();
+        a->clipboard_observing = false;
+        return;
+    }
     now = SDL_GetTicks64();
-    if (now - a->clip_poll_at < 400)
+    if (a->clipboard_observing && now - a->clip_poll_at < 400)
         return;
     a->clip_poll_at = now;
-    if (!ph_hostclip_changed(&kind, &data, &len))
+    bool previously_observing = a->clipboard_observing;
+    a->clipboard_observing = true;
+    if (!ph_hostclip_changed(previously_observing, &kind, &data, &len))
         return;
-    if (a->companion_connected && ph_workspace_clip_send(workspace) &&
-        ph_origin_put_clip(a->origin, kind, data, len)) {
+    if (previously_observing && ph_origin_put_clip(a->origin, generation, kind, data, len)) {
         ph_history_add_clip(a->history, kind, data, len, false);
         if (a->win)
             ph_window_redraw(a->win);
@@ -4561,7 +4654,7 @@ static bool queue_pc_file_for_phone(app *a, const char *path, const char *phone_
 
 static bool queue_pc_file(app *a, const char *path)
 {
-    return queue_pc_file_for_phone(a, path, NULL);
+    return queue_pc_file_for_phone(a, path, a->history_profile);
 }
 
 #ifdef _WIN32
@@ -4661,9 +4754,15 @@ static ph_explorer_send_result send_from_explorer(void *user, const wchar_t *rec
 }
 #endif
 
+struct file_selection {
+    app *owner;
+    char phone[65];
+};
+
 static bool queue_selected_file(void *user, const char *path)
 {
-    return queue_pc_file(user, path);
+    struct file_selection *selection = user;
+    return queue_pc_file_for_phone(selection->owner, path, selection->phone);
 }
 
 static void track_push(app *a)
@@ -4677,6 +4776,17 @@ static void track_push(app *a)
         ph_origin_send_state state = ph_origin_take_send(a->origin, &send);
         if (state == PH_SEND_NONE)
             break;
+        ph_history *history = a->history;
+        bool visible = !strcmp(send.phone, a->history_profile);
+        if (!visible) {
+            char history_name[80], path[1100], phone[64];
+            if (!ph_origin_saved_phone_name(a->origin, send.phone, phone, sizeof phone))
+                continue;
+            snprintf(history_name, sizeof history_name, "history-%.32s.bin", send.phone);
+            if (!ph_config_path(history_name, path, sizeof path))
+                continue;
+            history = ph_history_open(path);
+        }
         ph_file_entry entry = {
             .bytes = send.bytes,
             .confirmed = send.confirmed,
@@ -4692,10 +4802,10 @@ static void track_push(app *a)
         memcpy(entry.transfer_id, send.id, sizeof entry.transfer_id);
         memcpy(entry.digest, send.digest, sizeof entry.digest);
         memcpy(entry.resume_key, send.resume_key, sizeof entry.resume_key);
-        ph_origin_phone_name(a->origin, entry.device, sizeof entry.device);
+        ph_origin_saved_phone_name(a->origin, send.phone, entry.device, sizeof entry.device);
         uint64_t history_id = 0;
-        for (size_t j = 0; j < ph_history_file_count(a->history); j++) {
-            const ph_file_entry *previous = ph_history_file(a->history, j);
+        for (size_t j = 0; j < ph_history_file_count(history); j++) {
+            const ph_file_entry *previous = ph_history_file(history, j);
             if (!previous->incoming &&
                 (previous->id == send.history_id || !strcmp(previous->transfer_id, send.id))) {
                 history_id = previous->id;
@@ -4704,11 +4814,13 @@ static void track_push(app *a)
                 break;
             }
         }
-        bool saved = history_id ? ph_history_replace_file(a->history, history_id, &entry)
-                                : ph_history_add_file(a->history, &entry) != 0;
+        bool saved = history_id ? ph_history_replace_file(history, history_id, &entry)
+                                : ph_history_add_file(history, &entry) != 0;
+        if (!visible)
+            ph_history_close(history);
         if (!saved)
             PH_LOGW("Unable to save transfer history");
-        if (state == PH_SEND_QUEUED || state == PH_SEND_ACTIVE)
+        if (!visible || state == PH_SEND_QUEUED || state == PH_SEND_ACTIVE)
             continue;
         snprintf(name, sizeof name, "%s", send.name);
         if (state == PH_SEND_STORED)
@@ -4722,8 +4834,21 @@ static void track_push(app *a)
         ph_window_note_transfer(a->win, line);
         ph_window_set_detail(a->win, line);
     }
-    if (!ph_origin_push_busy(a->origin, name, sizeof name))
+    a->sending_row = 0;
+    char transfer[33];
+    if (ph_origin_active_send(a->origin, a->history_profile, transfer))
+        for (size_t i = 0; i < ph_history_file_count(a->history); i++) {
+            const ph_file_entry *entry = ph_history_file(a->history, i);
+            if (!entry->incoming && !strcmp(entry->transfer_id, transfer)) {
+                a->sending_row = entry->id;
+                break;
+            }
+        }
+    ph_window_set_transfer_identity(a->win, a->sending_row, a->receiving_row);
+    if (!ph_origin_push_busy(a->origin, name, sizeof name)) {
+        ph_window_set_active_transfer(a->win, "");
         return;
+    }
     if (ph_origin_push_waiting(a->origin))
         snprintf(line, sizeof line, "Waiting for iPhone · Open Porthole");
     else
@@ -4746,7 +4871,7 @@ static bool retry_history_file(app *a, const ph_file_entry *entry, bool restart)
     memcpy(send.id, entry->transfer_id, sizeof send.id);
     memcpy(send.digest, entry->digest, sizeof send.digest);
     memcpy(send.resume_key, entry->resume_key, sizeof send.resume_key);
-    if (!ph_origin_retry_file(a->origin, &send, restart))
+    if (!ph_origin_retry_file_for_phone(a->origin, &send, restart, a->history_profile))
         return false;
     track_push(a);
     return true;
@@ -4759,16 +4884,17 @@ static void resume_interrupted_sends(app *a)
 {
     if (!a->origin || !a->history || !ph_origin_resume_ready(a->origin))
         return;
-    unsigned generation = ph_origin_generation(a->origin, NULL);
-    if (!generation || generation == a->resumed_generation)
+    uint64_t context = ph_origin_check_context(a->origin);
+    if (!context || context == a->resumed_context || a->history_generation != ph_origin_generation(a->origin, NULL))
         return;
-    a->resumed_generation = generation;
+    a->resumed_context = context;
     int64_t now = (int64_t)time(NULL);
     int resumed = 0;
     for (size_t i = 0; i < ph_history_file_count(a->history) && resumed < 16; i++) {
         const ph_file_entry *entry = ph_history_file(a->history, i);
         /* The iPhone keeps what arrived and says where to continue from. */
-        if (entry->incoming || entry->state != PH_TRANSFER_FAILED || !entry->bytes ||
+        if (entry->incoming || (entry->state != PH_TRANSFER_FAILED && entry->state != PH_TRANSFER_PAUSED) ||
+            !entry->bytes ||
             !entry->transfer_id[0] || now - entry->time > 86400)
             continue;
         ph_file_entry copy = *entry; /* the retry rewrites the history */
@@ -4897,8 +5023,9 @@ static void do_window_action(app *a, ph_window_action action, bool *running)
         break;
     }
     case PH_WINDOW_ACTION_SAVE_DOWNLOADS:
-        ph_place_set_save_dir(NULL);
-        ph_window_set_detail(a->win, "Files from the iPhone save in Downloads");
+        ph_window_set_detail(a->win, ph_place_set_save_dir(NULL)
+                                        ? "Files from the iPhone save in Downloads"
+                                        : "Could not save the Downloads preference");
         ph_window_redraw(a->win);
         break;
     }
@@ -5170,7 +5297,12 @@ static void apply_window_action(app *a, bool *running)
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Clipboard history",
                                      "Some clipboard history could not be cleared. Check that the configuration folder is available.", native);
     } else if (action == PH_WORKSPACE_SEND_FILES) {
-        ph_place_pick_files(queue_selected_file, a);
+        struct file_selection selection = {.owner = a};
+        memcpy(selection.phone, a->history_profile, sizeof selection.phone);
+        if (selection.phone[0])
+            ph_place_pick_files(queue_selected_file, &selection);
+        else
+            ph_window_set_detail(a->win, "Pair an iPhone before sending files.");
     } else if (action == PH_WORKSPACE_HIDE) {
         *running = close_main_window(a) && *running;
     } else if (action == PH_WORKSPACE_VOLUME_UP || action == PH_WORKSPACE_VOLUME_DOWN) {
@@ -5204,12 +5336,16 @@ static void apply_window_action(app *a, bool *running)
                 ph_window_set_detail(a->win, !copying ? "Unable to write to the PC clipboard."
                                   : ph_hostclip_pending() ? "Preparing image for the PC clipboard…"
                                                           : "Copied to clipboard.");
-            } else if (!a->companion_connected ||
-                     !ph_workspace_clip_send(ph_window_workspace(a->win)) ||
-                     !ph_origin_put_clip(a->origin, c->kind, c->data, c->size))
-                ph_window_set_detail(
-                    a->win,
-                    "Unable to send. Check the connection and clipboard settings on both devices.");
+            } else {
+                uint64_t generation;
+                ph_origin_clip_flags(a->origin, &generation);
+                if (!ph_workspace_clip_send(ph_window_workspace(a->win)) ||
+                    a->history_generation != ph_origin_generation(a->origin, NULL) ||
+                    !ph_origin_put_clip(a->origin, generation, c->kind, c->data, c->size))
+                    ph_window_set_detail(
+                        a->win,
+                        "Unable to send. Check the connection and clipboard settings on both devices.");
+            }
             break;
         }
     } else if (action == PH_WORKSPACE_CLIP_OPEN || action == PH_WORKSPACE_CLIP_DRAG) {
@@ -5228,16 +5364,26 @@ static void apply_window_action(app *a, bool *running)
                 ph_window_set_detail(a->win, "Photo saved where it was dropped.");
             break;
         }
-    } else if (action == PH_WORKSPACE_CANCEL_RECEIVE) {
-        ph_inbox_cancel(a->inbox);
+    } else if (action == PH_WORKSPACE_CANCEL_SEND || action == PH_WORKSPACE_CANCEL_RECEIVE) {
+        for (size_t i = 0; id && i < ph_history_file_count(a->history); i++) {
+            const ph_file_entry *file = ph_history_file(a->history, i);
+            if (file->id != id)
+                continue;
+            if (action == PH_WORKSPACE_CANCEL_SEND && !file->incoming)
+                ph_origin_cancel_active_send(a->origin, a->history_profile, file->transfer_id);
+            else if (action == PH_WORKSPACE_CANCEL_RECEIVE && file->incoming && a->receiving_row == id)
+                ph_inbox_cancel_batch(a->inbox, a->inbox_batch, file->transfer_id);
+            break;
+        }
     } else if (action == PH_WORKSPACE_DEQUEUE) {
+        track_push(a);
         for (size_t i = 0; i < ph_history_file_count(a->history); i++) {
             const ph_file_entry *f = ph_history_file(a->history, i);
             if (f->id != id)
                 continue;
-            /* Out of the queue; a row left queued from an earlier run just ends. */
-            if (!ph_origin_cancel_queued(a->origin, f->id, f->transfer_id))
-                ph_history_update_file(a->history, f->id, PH_TRANSFER_CANCELED, f->confirmed, f->path);
+            if (f->incoming || f->state != PH_TRANSFER_QUEUED ||
+                !ph_origin_cancel_queued(a->origin, f->id, f->transfer_id))
+                ph_window_set_detail(a->win, "That file is no longer queued.");
             break;
         }
         track_push(a);
@@ -5530,8 +5676,10 @@ int ph_app_run(const ph_app_options *opt)
         open_setup(&a);
 
     a.rx = ph_receiver_start(&rx_opt, &rx_cb);
-    if (!a.rx)
-        goto done;
+    if (!a.rx) {
+        PH_LOGW("AirPlay could not start. Connect in Porthole to share your screen.");
+        ph_window_set_detail(a.win, "AirPlay unavailable. Use Share screen in the Porthole iPhone app.");
+    }
     PH_LOGI("waiting for the iPhone: connect in Porthole, then tap Share screen");
     tick_control_connection(&a);
     update_title(&a);
@@ -5574,11 +5722,14 @@ int ph_app_run(const ph_app_options *opt)
             do {
                 bool modal = ph_window_help_visible(a.win);
                 running = handle_event(&a, &e, frame, &seq) && running;
+                sync_clipboard_permissions(&a);
                 apply_window_action(&a, &running);
                 if (!modal && ph_window_help_visible(a.win))
                     release_everything(&a);
             } while (running && !stop_requested && SDL_PollEvent(&e));
         }
+        ph_window_pump_accessibility(a.win);
+        sync_clipboard_permissions(&a);
         if (!running || stop_requested)
             break;
         if (ph_thumbs_changed()) /* a File history picture is ready */
@@ -5673,8 +5824,6 @@ int ph_app_run(const ph_app_options *opt)
         if (a.verification_hold_until && SDL_GetTicks64() >= a.verification_hold_until)
             end_verification_hold(&a, false);
         sync_window_state(&a);
-        if (ph_window_take_cancel(a.win) && a.origin)
-            ph_origin_cancel_push(a.origin);
         const char *capture_notice = ph_polish_capture_notice(a.polish);
         if (capture_notice)
             ph_window_set_detail(a.win, capture_notice);
@@ -5685,8 +5834,6 @@ int ph_app_run(const ph_app_options *opt)
         follow_pull(&a);
         ph_transfer_card_set_theme(a.card, ph_workspace_dark(ph_window_workspace(a.win)));
         ph_transfer_card_tick(a.card, SDL_GetTicks64());
-        if (ph_transfer_card_take_cancel(a.card))
-            ph_inbox_cancel(a.inbox);
         if (a.keyboard_lift_at && SDL_GetTicks64() >= a.keyboard_lift_at) {
             a.keyboard_lift_at = 0;
             send_consumer(&a, 0);

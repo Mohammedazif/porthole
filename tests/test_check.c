@@ -262,14 +262,27 @@ static void test_probe(void)
     f = ph_check_probe_direction(&p, true, &env, 8000 + PH_CHECK_PROBE_TIMEOUT_MS);
     assert(!p.running && f.state == PH_CHECK_DIR_UNAVAILABLE && f.reason == PH_CHECK_REASON_TIMEOUT);
 
+    /* Parse results against the same deadline before the next timer tick. */
+    uint64_t start = 8000 + PH_CHECK_PROBE_TIMEOUT_MS + 100;
+    assert(ph_check_probe_begin(&p, &env, start, 11, dirs));
+    assert(ph_check_probe_answer(&p, "CHECK 000000000000000b RECEIVE ok SEND ok",
+                                 start + PH_CHECK_PROBE_TIMEOUT_MS - 1));
+    start += PH_CHECK_PROBE_TIMEOUT_MS;
+    assert(ph_check_probe_begin(&p, &env, start, 12, dirs));
+    assert(!ph_check_probe_answer(&p, "CHECK 000000000000000c RECEIVE ok SEND ok",
+                                  start + PH_CHECK_PROBE_TIMEOUT_MS));
+    f = ph_check_probe_direction(&p, true, &env, start + PH_CHECK_PROBE_TIMEOUT_MS);
+    assert(!p.running && f.state == PH_CHECK_DIR_UNAVAILABLE && f.reason == PH_CHECK_REASON_TIMEOUT);
+
     /* Offline: to the iPhone is unavailable; to the PC is unchecked unless the
      * local receive folder is known to be blocked. */
     env.connected = false;
-    assert(ph_check_probe_direction(&p, true, &env, 9000).reason == PH_CHECK_REASON_OFFLINE);
-    assert(ph_check_probe_direction(&p, false, &env, 9000).state == PH_CHECK_DIR_UNCHECKED);
+    uint64_t offline = start + PH_CHECK_PROBE_TIMEOUT_MS + 100;
+    assert(ph_check_probe_direction(&p, true, &env, offline).reason == PH_CHECK_REASON_OFFLINE);
+    assert(ph_check_probe_direction(&p, false, &env, offline).state == PH_CHECK_DIR_UNCHECKED);
     env.pc_folder_known = true;
     env.pc_folder_reason = PH_CHECK_REASON_PC_SPACE;
-    f = ph_check_probe_direction(&p, false, &env, 9000);
+    f = ph_check_probe_direction(&p, false, &env, offline);
     assert(f.state == PH_CHECK_DIR_UNAVAILABLE && f.reason == PH_CHECK_REASON_PC_SPACE);
 
     /* Words */

@@ -107,6 +107,31 @@ static void test_feed_sdat(void)
     CHECK(memcmp(frame.sdat, media, sizeof media) == 0);
 }
 
+static void test_sample_nesting_limit(void)
+{
+    uint8_t frame_bytes[20 + 17 * 8 + 9] = {0};
+    for (unsigned nesting = 16; nesting <= 17; nesting++) {
+        size_t end = 20 + nesting * 8;
+        size_t len = end + 9;
+        ph_usb_frame frame;
+        w32(frame_bytes, (uint32_t)len);
+        w32(frame_bytes + 4, PH_USB_ASYN);
+        w32(frame_bytes + 16, PH_USB_FEED);
+        for (size_t off = 20; off < end; off += 8) {
+            w32(frame_bytes + off, (uint32_t)(len - off));
+            w32(frame_bytes + off + 4, PH_USB_SBUF);
+        }
+        w32(frame_bytes + end, 9);
+        w32(frame_bytes + end + 4, PH_USB_SDAT);
+        frame_bytes[end + 8] = 42;
+        CHECK(ph_usb_frame_parse(frame_bytes, len, &frame));
+        if (nesting == 16)
+            CHECK(frame.sdat_len == 1 && frame.sdat && frame.sdat[0] == 42);
+        else
+            CHECK(frame.sdat_len == 0 && frame.sdat == NULL);
+    }
+}
+
 static void test_need(void)
 {
     uint8_t need[20];
@@ -284,6 +309,7 @@ int main(void)
 {
     test_ping();
     test_feed_sdat();
+    test_sample_nesting_limit();
     test_need();
     test_sync_replies();
     test_cvrp_clock();

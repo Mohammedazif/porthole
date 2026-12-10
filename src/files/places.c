@@ -2,22 +2,24 @@
 
 #include "core/config.h"
 #include "core/log.h"
+#include "core/metrics.h"
 #include "core/sock.h"
 #include "core/upath.h"
 
 #include <errno.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <wincrypt.h>
+#else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
-
-/* The local port the running Porthole takes "SEND <path>" on (files/origin.c). */
-#define PH_PLACE_SEND_PORT 47734
 
 static bool stage_copy(const char *source, const char *folder, char *temporary, size_t capacity)
 {
@@ -219,8 +221,10 @@ void ph_place_install_send_to(void)
 
 #endif
 
-static bool is_dir(const char *path)
+bool ph_place_is_directory(const char *path)
 {
+    if (!path || !path[0])
+        return false;
 #ifdef _WIN32
     wchar_t *wide = ph_wide(path);
     DWORD attr = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
@@ -228,7 +232,7 @@ static bool is_dir(const char *path)
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 #else
     struct stat st;
-    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
 }
 
@@ -254,36 +258,28 @@ static void trim_slash(char *path)
 
 static bool read_save(char *out, size_t cap)
 {
-    char path[1100];
-    FILE *file;
-
+    char path[1100], data[1026];
     if (!ph_config_path("save-dir", path, sizeof path))
         return false;
-    file = ph_fopen(path, "r");
-    if (!file)
-        return false;
-    if (!fgets(out, (int)cap, file)) {
-        fclose(file);
-        return false;
+    FILE *file = ph_fopen(path, "rb");
+    if (!file) {
+        int fallback = errno == ENOENT ? snprintf(out, cap, "downloads") : -1;
+        return fallback > 0 && (size_t)fallback < cap;
     }
+    size_t length = fread(data, 1, sizeof data, file);
+    bool complete = feof(file) && !ferror(file);
     fclose(file);
-    out[strcspn(out, "\r\n")] = 0;
-    return out[0] != 0;
-}
-
-static bool write_save(const char *line)
-{
-    char path[1100];
-    FILE *file;
-
-    if (!ph_config_path("save-dir", path, sizeof path))
+    if (!complete)
         return false;
-    file = ph_fopen(path, "w");
-    if (!file)
+    if (length && data[length - 1] == '\n')
+        length--;
+    if (length && data[length - 1] == '\r')
+        length--;
+    if (!length || length >= cap || memchr(data, 0, length) ||
+        memchr(data, '\r', length) || memchr(data, '\n', length))
         return false;
-    fputs(line, file);
-    fputc('\n', file);
-    fclose(file);
+    memcpy(out, data, length);
+    out[length] = 0;
     return true;
 }
 
@@ -291,19 +287,16 @@ bool ph_place_save_dir(char *out, size_t cap)
 {
     char line[1024];
 
-    if (!out || cap < 4)
+    if (!out || cap < 4 || !read_save(line, sizeof line))
         return false;
-    if (read_save(line, sizeof line)) {
-        if (!strcmp(line, "desktop"))
-            return ph_place_dir(PH_PLACE_DESKTOP, out, cap);
-        if (strcmp(line, "downloads") != 0) {
-            if (!is_dir(line) || strlen(line) >= cap)
-                return false;
-            snprintf(out, cap, "%s", line);
-            return true;
-        }
-    }
-    return ph_place_dir(PH_PLACE_DOWNLOADS, out, cap);
+    if (!strcmp(line, "downloads"))
+        return ph_place_dir(PH_PLACE_DOWNLOADS, out, cap);
+    if (!strcmp(line, "desktop"))
+        return ph_place_dir(PH_PLACE_DESKTOP, out, cap);
+    if (!ph_path_absolute(line) || !ph_place_is_directory(line) || strlen(line) >= cap)
+        return false;
+    snprintf(out, cap, "%s", line);
+    return true;
 }
 
 bool ph_place_save_label(char *out, size_t cap)
@@ -337,18 +330,18 @@ bool ph_place_set_save_dir(const char *dir)
     char clean[1024], known[1024];
 
     if (!dir || !dir[0])
-        return write_save("downloads");
+        return ph_config_write_line("save-dir", "downloads");
     if (strlen(dir) >= sizeof clean || strchr(dir, '\n') || strchr(dir, '\r'))
         return false;
     snprintf(clean, sizeof clean, "%s", dir);
     trim_slash(clean);
     if (ph_place_dir(PH_PLACE_DOWNLOADS, known, sizeof known) && same_dir(clean, known))
-        return write_save("downloads");
+        return ph_config_write_line("save-dir", "downloads");
     if (ph_place_dir(PH_PLACE_DESKTOP, known, sizeof known) && same_dir(clean, known))
-        return write_save("desktop");
-    if (!is_dir(clean))
+        return ph_config_write_line("save-dir", "desktop");
+    if (!ph_path_absolute(clean) || !ph_place_is_directory(clean))
         return false;
-    return write_save(clean);
+    return ph_config_write_line("save-dir", clean);
 }
 
 static bool pick_path(char *out, size_t cap, bool folder)
@@ -374,7 +367,7 @@ static bool pick_path(char *out, size_t cap, bool folder)
             if (SUCCEEDED(IFileOpenDialog_Show(dialog, NULL)) &&
                 SUCCEEDED(IFileOpenDialog_GetResult(dialog, &item)) &&
                 SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &wide)) && wide &&
-                ph_narrow(wide, out, cap) && (folder ? is_dir(out) : ph_file_size(out) >= 0))
+                ph_narrow(wide, out, cap) && (folder ? ph_place_is_directory(out) : ph_file_size(out) >= 0))
                 ok = true;
         }
         CoTaskMemFree(wide);
@@ -411,7 +404,7 @@ static bool pick_path(char *out, size_t cap, bool folder)
         }
         pclose(pipe);
         buf[strcspn(buf, "\r\n")] = 0;
-        if (!buf[0] || strlen(buf) >= cap || (folder ? !is_dir(buf) : ph_file_size(buf) < 0))
+        if (!buf[0] || strlen(buf) >= cap || (folder ? !ph_place_is_directory(buf) : ph_file_size(buf) < 0))
             return false;
         snprintf(out, cap, "%s", buf);
         return true;
@@ -419,66 +412,303 @@ static bool pick_path(char *out, size_t cap, bool folder)
 #endif
 }
 
+static const char send_key_file[] = "local-send-key";
+
+#ifndef _WIN32
+static bool save_send_key(const char *encoded)
+{
+    char path[1100], temporary[1120];
+    if (!ph_config_path(send_key_file, path, sizeof path))
+        return false;
+    snprintf(temporary, sizeof temporary, "%s.XXXXXX", path);
+    /* Set owner-only access at creation so the key is private even during the write. */
+    int fd = mkstemp(temporary);
+    if (fd < 0)
+        return false;
+    FILE *file = fdopen(fd, "wb");
+    bool ok = file && fprintf(file, "%s\n", encoded) == 45 && ph_flush_file(file);
+    if (file)
+        ok = fclose(file) == 0 && ok;
+    else
+        close(fd);
+    if (ok && ph_rename(temporary, path) == 0)
+        return true;
+    ph_remove(temporary);
+    return false;
+}
+
+static bool load_send_key(char encoded[1024])
+{
+    char path[1100];
+    if (!ph_config_path(send_key_file, path, sizeof path))
+        return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+              (st.st_mode & (S_IRWXG | S_IRWXO)) == 0 && st.st_size == 45 &&
+              read(fd, encoded, 45) == 45 && encoded[44] == '\n';
+    close(fd);
+    encoded[44] = 0;
+    return ok;
+}
+#endif
+
+bool ph_place_create_send_key(uint8_t key[PH_PLACE_SEND_KEY_BYTES])
+{
+    if (RAND_bytes(key, PH_PLACE_SEND_KEY_BYTES) != 1)
+        return false;
+    char encoded[1024];
+#ifdef _WIN32
+    DATA_BLOB raw = {PH_PLACE_SEND_KEY_BYTES, key}, wrapped;
+    if (!CryptProtectData(&raw, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &wrapped))
+        return false;
+    DWORD len = sizeof encoded;
+    bool ok = CryptBinaryToStringA(wrapped.pbData, wrapped.cbData,
+                                   CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded, &len);
+    LocalFree(wrapped.pbData);
+    if (!ok)
+        return false;
+    bool saved = ph_config_write_line(send_key_file, encoded);
+#else
+    EVP_EncodeBlock((unsigned char *)encoded, key, PH_PLACE_SEND_KEY_BYTES);
+    bool saved = save_send_key(encoded);
+#endif
+    OPENSSL_cleanse(encoded, sizeof encoded);
+    return saved;
+}
+
+static bool read_send_key(uint8_t key[PH_PLACE_SEND_KEY_BYTES])
+{
+    char encoded[1024];
+    bool ok = false;
+#ifdef _WIN32
+    unsigned char wrapped[768];
+    DWORD len = sizeof wrapped;
+    if (ph_config_read_line(send_key_file, encoded, sizeof encoded) &&
+        CryptStringToBinaryA(encoded, 0, CRYPT_STRING_BASE64, wrapped, &len, NULL, NULL)) {
+        DATA_BLOB blob = {len, wrapped}, raw;
+        if (CryptUnprotectData(&blob, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &raw)) {
+            ok = raw.cbData == PH_PLACE_SEND_KEY_BYTES;
+            if (ok)
+                memcpy(key, raw.pbData, PH_PLACE_SEND_KEY_BYTES);
+            OPENSSL_cleanse(raw.pbData, raw.cbData);
+            LocalFree(raw.pbData);
+        }
+    }
+#else
+    unsigned char raw[33];
+    ok = load_send_key(encoded) && strlen(encoded) == 44 && encoded[43] == '=' &&
+         EVP_DecodeBlock(raw, (const unsigned char *)encoded, 44) == (int)sizeof raw;
+    if (ok)
+        memcpy(key, raw, PH_PLACE_SEND_KEY_BYTES);
+    OPENSSL_cleanse(raw, sizeof raw);
+#endif
+    OPENSSL_cleanse(encoded, sizeof encoded);
+    return ok;
+}
+
+static const char local_send_hello[] = "PORTHOLE-SEND 2 ";
+
+static bool make_send_nonce(char nonce[45])
+{
+    unsigned char random[32];
+    return RAND_bytes(random, sizeof random) == 1 &&
+           EVP_EncodeBlock((unsigned char *)nonce, random, sizeof random) == 44;
+}
+
+static bool valid_send_nonce(const char *nonce)
+{
+    return strlen(nonce) == 44 && nonce[43] == '=' &&
+           strspn(nonce, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") == 43;
+}
+
+/* Both proofs include both fresh nonces and use distinct roles. The client
+ * authenticates the listener before disclosing the path. */
+static bool send_proof(const uint8_t key[PH_PLACE_SEND_KEY_BYTES], const char *role,
+                       const char *client, const char *server, const char *path, char out[45])
+{
+    unsigned char digest[32];
+    char message[PH_PLACE_SEND_PATH_BYTES + 128];
+    int n = snprintf(message, sizeof message, "Porthole Send 2 %s %s %s %s", role, client,
+                     server, path);
+    unsigned int len = 0;
+    if (n < 0 || (size_t)n >= sizeof message ||
+        !HMAC(EVP_sha256(), key, PH_PLACE_SEND_KEY_BYTES, (const unsigned char *)message,
+              (size_t)n, digest, &len) || len != sizeof digest)
+        return false;
+    return EVP_EncodeBlock((unsigned char *)out, digest, sizeof digest) == 44;
+}
+
+static bool read_send_line(int fd, char *out, size_t capacity)
+{
+    uint64_t deadline = ph_metrics_now_ms() + 2000;
+    for (size_t i = 0; i < capacity; i++) {
+        uint64_t now = ph_metrics_now_ms();
+        struct pollfd socket = {.fd = fd, .events = POLLIN};
+        if (now >= deadline || ph_poll(&socket, 1, (int)(deadline - now)) <= 0 ||
+            recv(fd, out + i, 1, 0) != 1 || !out[i] || out[i] == '\r')
+            return false;
+        if (out[i] == '\n') {
+            out[i] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ph_place_read_send_request(int fd, const uint8_t key[PH_PLACE_SEND_KEY_BYTES], char *path,
+                                size_t capacity)
+{
+    char hello[sizeof local_send_hello + 44], nonce[45], proof[45], challenge[91];
+    const size_t prefix = sizeof local_send_hello - 1;
+    if (!read_send_line(fd, hello, sizeof hello) ||
+        strncmp(hello, local_send_hello, prefix) || !valid_send_nonce(hello + prefix) ||
+        !make_send_nonce(nonce) || !send_proof(key, "server", hello + prefix, nonce, "", proof))
+        return false;
+    snprintf(challenge, sizeof challenge, "%s %s\n", nonce, proof);
+    char line[PH_PLACE_SEND_PATH_BYTES + 45];
+    if (send(fd, challenge, sizeof challenge - 1, MSG_NOSIGNAL) != sizeof challenge - 1 ||
+        !read_send_line(fd, line, sizeof line) ||
+        strlen(line) < 46 || line[44] != ' ')
+        return false;
+    size_t length = strlen(line + 45);
+    if (length >= capacity || !send_proof(key, "file", hello + prefix, nonce, line + 45, proof) ||
+        CRYPTO_memcmp(line, proof, 44))
+        return false;
+    memcpy(path, line + 45, length + 1);
+    return true;
+}
+
+/* One file was queued, refused, or left uncertain by a lost connection. */
+static int send_request(int fd, const uint8_t key[PH_PLACE_SEND_KEY_BYTES], const char *path)
+{
+    char nonce[45], hello[sizeof local_send_hello + 45], challenge[90], proof[45];
+    if (!make_send_nonce(nonce))
+        return -1;
+    int n = snprintf(hello, sizeof hello, "%s%s\n", local_send_hello, nonce);
+    if (n < 0 || (size_t)n >= sizeof hello || send(fd, hello, n, MSG_NOSIGNAL) != n ||
+        !read_send_line(fd, challenge, sizeof challenge) || strlen(challenge) != 89 ||
+        challenge[44] != ' ')
+        return -1;
+    challenge[44] = 0;
+    if (!valid_send_nonce(challenge) || !send_proof(key, "server", nonce, challenge, "", proof) ||
+        CRYPTO_memcmp(challenge + 45, proof, 44) ||
+        !send_proof(key, "file", nonce, challenge, path, proof))
+        return -1;
+    char line[PH_PLACE_SEND_PATH_BYTES + 46], reply[8];
+    n = snprintf(line, sizeof line, "%s %s\n", proof, path);
+    if (n <= 0 || (size_t)n >= sizeof line || send(fd, line, n, MSG_NOSIGNAL) != n ||
+        !read_send_line(fd, reply, sizeof reply))
+        return -1;
+    return !strcmp(reply, "OK") ? 1 : !strcmp(reply, "NO") ? 0 : -1;
+}
+
 int ph_place_send_to_running(int count, char **paths)
 {
-    int taken = 0;
+    int taken = 0, fd = -1;
+    uint8_t key[PH_PLACE_SEND_KEY_BYTES];
+    if (!read_send_key(key))
+        return 0;
 
     for (int i = 0; i < count; i++) {
-        struct sockaddr_in addr;
-        char line[1200], reply[8] = "";
-        int fd = ph_sock_open(), n, got = 0;
-
-        if (fd < 0)
-            break;
-        memset(&addr, 0, sizeof addr);
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(PH_PLACE_SEND_PORT);
-        if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
-            ph_sock_close(fd);
-            break; /* Porthole is not running */
+        if (!paths[i] || !paths[i][0] || strlen(paths[i]) >= PH_PLACE_SEND_PATH_BYTES ||
+            strpbrk(paths[i], "\r\n"))
+            continue;
+        if (fd < 0) {
+            struct sockaddr_in addr = {0};
+            fd = ph_sock_open();
+            if (fd < 0)
+                break;
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(PH_PLACE_SEND_PORT);
+            if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0)
+                break; /* Porthole is not running */
+            ph_sock_timeout(fd, 5);
         }
-        ph_sock_timeout(fd, 5);
-        n = snprintf(line, sizeof line, "SEND %s\n", paths[i]);
-        if (n > 0 && n < (int)sizeof line && send(fd, line, n, MSG_NOSIGNAL) == n) {
-            while (got < (int)sizeof reply - 1 && recv(fd, reply + got, 1, 0) == 1 && reply[got] != '\n')
-                got++;
-            reply[got] = 0;
-            if (!strcmp(reply, "OK"))
-                taken++;
-        }
-        ph_sock_close(fd);
+        int queued = send_request(fd, key, paths[i]);
+        if (queued < 0)
+            break; /* reconnecting would pick a new recipient */
+        taken += queued;
     }
+    ph_sock_close(fd);
+    OPENSSL_cleanse(key, sizeof key);
     return taken;
+}
+
+static bool full_send_path(const char *path, char out[PH_PLACE_SEND_PATH_BYTES], bool *too_long)
+{
+#ifdef _WIN32
+    wchar_t *wide = ph_wide(path);
+    if (!wide)
+        return false;
+    wchar_t full[PH_PLACE_SEND_PATH_BYTES];
+    DWORD n = GetFullPathNameW(wide, PH_PLACE_SEND_PATH_BYTES, full, NULL);
+    free(wide);
+    if (!n)
+        return false;
+    if (n >= PH_PLACE_SEND_PATH_BYTES) {
+        *too_long = true;
+        return false;
+    }
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, full, -1, NULL, 0, NULL, NULL);
+    if (bytes > PH_PLACE_SEND_PATH_BYTES) {
+        *too_long = true;
+        return false;
+    }
+    return bytes > 0 && ph_narrow(full, out, PH_PLACE_SEND_PATH_BYTES);
+#else
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        if (errno == ENAMETOOLONG)
+            *too_long = true;
+        return false;
+    }
+    size_t n = strlen(resolved);
+    bool ok = n < PH_PLACE_SEND_PATH_BYTES;
+    if (ok)
+        memcpy(out, resolved, n + 1);
+    else
+        *too_long = true;
+    free(resolved);
+    return ok;
+#endif
 }
 
 int ph_place_send_command(int count, char **paths)
 {
+    if (count <= 0) {
+        fputs("Usage: porthole --send FILE...\n", stderr);
+        return 2;
+    }
     int taken = 0;
-
-    for (int i = 0; i < count; i++) {
-        char full[1100];
-        char *one = full;
-#ifdef _WIN32
-        snprintf(full, sizeof full, "%s", paths[i]);
-#else
-        if (!realpath(paths[i], full))
-            snprintf(full, sizeof full, "%s", paths[i]);
-#endif
-        taken += ph_place_send_to_running(1, &one);
+    bool too_long = false;
+    char **resolved = calloc((size_t)count, sizeof *resolved);
+    if (resolved) {
+        for (int i = 0; i < count; i++) {
+            char full[PH_PLACE_SEND_PATH_BYTES];
+            if (full_send_path(paths[i], full, &too_long))
+                resolved[i] = strdup(full);
+        }
+        taken = ph_place_send_to_running(count, resolved);
+        for (int i = 0; i < count; i++)
+            free(resolved[i]);
+        free(resolved);
     }
     if (taken < count) {
         char text[256];
-        snprintf(text, sizeof text,
-                 count == 1 ? "Couldn't send this file.\n\n"
-                              "Open Porthole on this PC, connect your iPhone, then try again."
-                            : "Sent %d of %d files.\n\n"
-                              "Open Porthole on this PC, connect your iPhone, then try again.",
-                 taken, count);
+        const char *hint = too_long ? "One or more file paths are too long. Choose a shorter path."
+                                   : "Open Porthole on this PC, connect your iPhone, then try again.";
+        if (count == 1)
+            snprintf(text, sizeof text, "Porthole couldn't send this file.\n\n%s", hint);
+        else
+            snprintf(text, sizeof text, "Porthole queued %d of %d files.\n\n%s", taken, count, hint);
 #ifdef _WIN32
         {
             wchar_t *wide = ph_wide(text);
-            MessageBoxW(NULL, wide ? wide : L"Couldn't send the files.", L"Porthole",
+            MessageBoxW(NULL, wide ? wide : L"Porthole couldn't send the files.", L"Porthole",
                         MB_OK | MB_ICONWARNING);
             free(wide);
         }

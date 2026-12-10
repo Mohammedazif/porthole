@@ -14,7 +14,6 @@ struct ph_accessibility {
     HWND window;
     SDL_Window *sdl_window;
     bool com_initialized;
-    ph_workspace *workspace;
     ph_accessibility_action run_action;
     void *context;
     ph_workspace_control *snapshot;
@@ -189,7 +188,7 @@ static HRESULT STDMETHODCALLTYPE get_name(IAccessible *self, VARIANT child, BSTR
 {
     const ph_workspace_control *item = control(self, child);
     if (item)
-        return string_result(out, item->name);
+        return string_result(out, item->static_text && item->value[0] ? item->value : item->name);
     return child_id(self, child) == CHILDID_SELF ? string_result(out, "Porthole") : E_INVALIDARG;
 }
 
@@ -199,7 +198,7 @@ static HRESULT STDMETHODCALLTYPE get_value(IAccessible *self, VARIANT child, BST
         return E_POINTER;
     *out = NULL;
     const ph_workspace_control *item = control(self, child);
-    return item && !item->sensitive && (item->editable || item->value[0])
+    return item && !item->sensitive && !item->static_text && (item->editable || item->value[0])
                ? string_result(out, item->value)
                : S_FALSE;
 }
@@ -218,7 +217,8 @@ static HRESULT STDMETHODCALLTYPE get_role(IAccessible *self, VARIANT child, VARI
 {
     const ph_workspace_control *item = control(self, child);
     if (item)
-        return integer_result(out, item->editable ? ROLE_SYSTEM_TEXT
+        return integer_result(out, item->static_text ? ROLE_SYSTEM_STATICTEXT
+                                   : item->editable ? ROLE_SYSTEM_TEXT
                                    : item->toggle ? ROLE_SYSTEM_CHECKBUTTON
                                                   : ROLE_SYSTEM_PUSHBUTTON);
     return child_id(self, child) == CHILDID_SELF ? integer_result(out, ROLE_SYSTEM_CLIENT)
@@ -230,15 +230,20 @@ static HRESULT STDMETHODCALLTYPE get_state(IAccessible *self, VARIANT child, VAR
     const ph_workspace_control *item = control(self, child);
     if (!item && child_id(self, child) != CHILDID_SELF)
         return E_INVALIDARG;
-    LONG value = item ? STATE_SYSTEM_FOCUSABLE : 0;
+    LONG value = item && !item->static_text && !item->disabled ? STATE_SYSTEM_FOCUSABLE : 0;
     if (item && item->focused)
         value |= STATE_SYSTEM_FOCUSED;
     if (item && item->checked)
         value |= STATE_SYSTEM_CHECKED;
     if (item && item->sensitive)
         value |= STATE_SYSTEM_PROTECTED;
-    if (!provider(self)->access->window)
+    HWND window = provider(self)->access->window;
+    if ((item && item->disabled) || !window)
         value |= STATE_SYSTEM_UNAVAILABLE;
+    if (!window || !IsWindowVisible(window) || IsIconic(window))
+        value |= STATE_SYSTEM_INVISIBLE;
+    if (item && (item->bounds.w <= 0 || item->bounds.h <= 0))
+        value |= STATE_SYSTEM_OFFSCREEN;
     return integer_result(out, value);
 }
 
@@ -270,7 +275,7 @@ static HRESULT STDMETHODCALLTYPE get_selection(IAccessible *self, VARIANT *out)
 static HRESULT STDMETHODCALLTYPE default_action(IAccessible *self, VARIANT child, BSTR *out)
 {
     const ph_workspace_control *item = control(self, child);
-    if (item)
+    if (item && !item->static_text && !item->disabled)
         return string_result(out, item->editable ? "Edit" : item->toggle ? "Toggle" : "Press");
     return no_string(self, child, out);
 }
@@ -283,10 +288,7 @@ static HRESULT invoke(IAccessible *self, VARIANT child, bool focus_only, const c
         return E_INVALIDARG;
     if (!access->window || GetWindowThreadProcessId(access->window, NULL) != GetCurrentThreadId())
         return E_FAIL;
-    if (!ph_workspace_accessible_invoke(access->workspace, item, focus_only, value))
-        return S_FALSE; /* The visible control has changed since the client read it. */
-    access->run_action(access->context);
-    return S_OK;
+    return access->run_action(access->context, item, focus_only, value) ? S_OK : S_FALSE;
 }
 
 static HRESULT STDMETHODCALLTYPE select_child(IAccessible *self, LONG flags, VARIANT child)
@@ -483,7 +485,7 @@ ph_accessibility *ph_accessibility_attach(SDL_Window *window, ph_accessibility_a
     access->run_action = run_action;
     access->context = context;
     access->com_initialized = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
-    access->snapshot = calloc(PH_WORKSPACE_MAX_CONTROLS, sizeof access->snapshot[0]);
+    access->snapshot = calloc(PH_ACCESSIBILITY_MAX_CONTROLS, sizeof access->snapshot[0]);
     if (!access->snapshot ||
         !SetWindowSubclass(access->window, window_accessibility, 1, (DWORD_PTR)access)) {
         ph_accessibility_detach(access);
@@ -492,28 +494,40 @@ ph_accessibility *ph_accessibility_attach(SDL_Window *window, ph_accessibility_a
     return access;
 }
 
-void ph_accessibility_update(ph_accessibility *access, ph_workspace *workspace)
+void ph_accessibility_update(ph_accessibility *access, const ph_workspace_control *controls, int count)
 {
     if (!access || !access->window)
         return;
-    int count = ph_workspace_accessible_count(workspace);
+    count = SDL_clamp(count, 0, PH_ACCESSIBILITY_MAX_CONTROLS);
     int focused = 0;
     bool changed = count != access->count;
+    bool name_changed[PH_ACCESSIBILITY_MAX_CONTROLS];
+    bool state_changed[PH_ACCESSIBILITY_MAX_CONTROLS];
     for (int i = 0; i < count; ++i) {
-        ph_workspace_control item;
-        if (!ph_workspace_accessible_control(workspace, i, &item))
-            break;
+        const ph_workspace_control *item = &controls[i];
         ph_workspace_control *previous = &access->snapshot[i];
-        changed = changed || previous->action != item.action || previous->item != item.item ||
-                  previous->revision != item.revision || strcmp(previous->name, item.name);
-        if (item.focused)
+        changed = changed || previous->action != item->action || previous->item != item->item ||
+                  previous->revision != item->revision || previous->window_action != item->window_action ||
+                  previous->static_text != item->static_text || previous->toggle != item->toggle ||
+                  previous->editable != item->editable;
+        name_changed[i] = strcmp(previous->name, item->name) ||
+                          (item->static_text && strcmp(previous->value, item->value));
+        state_changed[i] = previous->disabled != item->disabled || previous->checked != item->checked;
+        if (item->focused)
             focused = i + 1;
-        *previous = item;
+        *previous = *item;
     }
-    access->workspace = workspace;
     access->count = count;
     if (changed)
         NotifyWinEvent(EVENT_OBJECT_REORDER, access->window, OBJID_CLIENT, CHILDID_SELF);
+    else {
+        for (int i = 0; i < count; ++i) {
+            if (name_changed[i])
+                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, access->window, OBJID_CLIENT, i + 1);
+            if (state_changed[i])
+                NotifyWinEvent(EVENT_OBJECT_STATECHANGE, access->window, OBJID_CLIENT, i + 1);
+        }
+    }
     if (focused && (changed || focused != access->focused))
         NotifyWinEvent(EVENT_OBJECT_FOCUS, access->window, OBJID_CLIENT, focused);
     access->focused = focused;
@@ -526,7 +540,7 @@ void ph_accessibility_detach(ph_accessibility *access)
     if (access->window)
         RemoveWindowSubclass(access->window, window_accessibility, 1);
     access->window = NULL;
-    access->workspace = NULL;
+    access->run_action = NULL;
     if (access->com_initialized)
         CoUninitialize();
     release_access(access);

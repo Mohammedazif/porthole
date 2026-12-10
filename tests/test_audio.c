@@ -411,7 +411,15 @@ int main(int argc, char **argv)
     CHECK(queued > 0);
     CHECK(ph_audio_push_broadcast_timed(audio, pcm, sizeof pcm, capture + 1000000000ULL) == 1024);
     CHECK(ph_audio_queued_ms(audio) <= queued);
+    /* With no earlier audio, only the future chunk can account for the hold. */
+    ph_audio_flush(audio);
+    CHECK(ph_audio_push_broadcast_timed(audio, pcm, sizeof pcm, capture + 450000000ULL) == 1024);
+    CHECK(ph_audio_queued_ms(audio) == 0);
     CHECK(ph_audio_settings(audio, &settings) && settings.queued_ms >= 20);
+    ph_audio_set_sync_offset_ms(audio, -490);
+    ph_audio_pump(audio, 0);
+    CHECK(ph_audio_queued_ms(audio) > 0);
+    ph_audio_set_sync_offset_ms(audio, 0);
     /* Sound captured well before the drawn picture is skipped. */
     ph_audio_flush(audio);
     CHECK(ph_audio_push_broadcast_timed(audio, pcm, sizeof pcm, capture - 500000000ULL) == 1024);

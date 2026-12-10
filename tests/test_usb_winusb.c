@@ -14,44 +14,32 @@ static int g_failures;
         }                                                                                          \
     } while (0)
 
-static ph_usb_iface iface_of(int number, int cls, int subclass, int in_ep, bool bulk_in)
-{
-    ph_usb_iface iface;
-    memset(&iface, 0, sizeof iface);
-    iface.number = number;
-    iface.cls = cls;
-    iface.subclass = subclass;
-    iface.in_ep = in_ep;
-    iface.out_ep = 0x02;
-    iface.bulk_in = bulk_in;
-    return iface;
-}
-
 static void test_select(void)
 {
-    ph_usb_iface list[6];
+    const ph_usb_iface interfaces[] = {
+        {.configuration = 1, .number = 0, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x81, .out_ep = 2},
+        {.configuration = 1, .number = 1, .cls = PH_USB_VENDOR_CLASS, .in_ep = PH_USB_NOT_SCREEN_EP, .out_ep = 2},
+        {.configuration = 1, .number = 2, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x83, .out_ep = 2},
+        {.configuration = 1, .number = 4, .alternate = 1, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x85, .out_ep = 2},
+        {.configuration = 3, .number = 4, .alternate = 2, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x89, .out_ep = 3},
+        {.configuration = 3, .number = 4, .alternate = 0, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x87, .out_ep = 4},
+        {.configuration = 3, .number = 6, .cls = 0x01, .in_ep = 0x87, .out_ep = 2},
+        {.configuration = 3, .number = 7, .cls = PH_USB_VENDOR_CLASS, .in_ep = 0x89},
+    };
+    const ph_usb_iface *best = NULL;
 
-    list[0] = iface_of(0, PH_USB_VENDOR_CLASS, 0xFE, 0x81, true);
-    list[1] = iface_of(1, PH_USB_VENDOR_CLASS, 0xFE, PH_USB_NOT_SCREEN_EP, true);
-    list[2] = iface_of(2, PH_USB_VENDOR_CLASS, 0xFE, 0x83, true);
-    list[3] = iface_of(4, PH_USB_VENDOR_CLASS, 0x2A, 0x85, true);
-    list[4] = iface_of(6, 0x01, 0, 0x87, true);
-    list[5] = iface_of(7, PH_USB_VENDOR_CLASS, 0, 0x89, false);
-
-    CHECK(ph_usb_select_capture(list, 6) == 4);
-    CHECK(ph_usb_select_capture(list, 0) == -1);
-    CHECK(ph_usb_select_capture(list, -1) == -1);
-    CHECK(ph_usb_select_capture(NULL, 6) == -1);
-
-    {
-        ph_usb_iface only_skipped[2];
-        ph_usb_iface subclass_ok[1];
-        only_skipped[0] = iface_of(0, PH_USB_VENDOR_CLASS, 0x2A, 0x81, true);
-        only_skipped[1] = iface_of(3, PH_USB_VENDOR_CLASS, 0xFE, PH_USB_NOT_SCREEN_EP, true);
-        CHECK(ph_usb_select_capture(only_skipped, 2) == -1);
-        subclass_ok[0] = iface_of(3, PH_USB_VENDOR_CLASS, 0x2A, 0x81, true);
-        CHECK(ph_usb_select_capture(subclass_ok, 1) == 3);
+    for (size_t i = 0; i < sizeof interfaces / sizeof interfaces[0]; i++) {
+        if (ph_usb_prefer_capture(&interfaces[i], best, 3))
+            best = &interfaces[i];
     }
+    CHECK(best == &interfaces[5]);
+    CHECK(best && best->configuration == 3 && best->alternate == 0 && best->out_ep == 4);
+    CHECK(ph_usb_prefer_capture(&interfaces[3], best, 1));
+    CHECK(!ph_usb_prefer_capture(best, &interfaces[3], 1));
+    CHECK(!ph_usb_prefer_capture(&interfaces[0], NULL, 1));
+    CHECK(!ph_usb_prefer_capture(&interfaces[1], NULL, 1));
+    CHECK(!ph_usb_prefer_capture(&interfaces[7], &interfaces[2], 3));
+    CHECK(!ph_usb_prefer_capture(NULL, NULL, 1));
 }
 
 static int line_has_bare_vid_pid(const char *text, const char *needle)

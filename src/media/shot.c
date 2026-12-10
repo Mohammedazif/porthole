@@ -68,6 +68,13 @@ static int encode_png(const struct AVFrame *frame, uint8_t **out, size_t *out_le
                          NULL);
     if (!sws)
         goto done;
+    bool full_range = frame->color_range == AVCOL_RANGE_JPEG || frame->format == AV_PIX_FMT_YUVJ420P;
+    /* Match the mirror's SDL2 JPEG, BT.601 and BT.709 modes. */
+    int matrix = full_range || frame->colorspace == AVCOL_SPC_BT470BG ||
+                         frame->colorspace == AVCOL_SPC_SMPTE170M ? SWS_CS_ITU601 : SWS_CS_ITU709;
+    const int *coefficients = sws_getCoefficients(matrix);
+    if (sws_setColorspaceDetails(sws, coefficients, full_range, coefficients, 1, 0, 1 << 16, 1 << 16) < 0)
+        goto done;
     if (sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height,
                   rgb->data, rgb->linesize) <= 0)
         goto done;
@@ -116,7 +123,7 @@ int ph_shot_write_png(const struct AVFrame *frame, const char *path)
     bool written = fwrite(png, 1, len, out) == len;
     free(png);
     if (fclose(out) != 0 || !written) {
-        remove(path);
+        ph_remove(path);
         return -1;
     }
     return 0;
@@ -129,22 +136,22 @@ static bool crop_view(const struct AVFrame *frame, int x, int y, int w, int h, A
         return false;
     if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
         return false;
-    if (x + w > frame->width || y + h > frame->height)
+    if (frame->width < w || frame->height < h || x > frame->width - w || y > frame->height - h ||
+        !frame->data[0] || !frame->data[1] || !frame->data[2])
         return false;
     x &= ~1;
     y &= ~1;
     w &= ~1;
     h &= ~1;
-    if (w < 2 || h < 2 || x + w > frame->width || y + h > frame->height)
-        return false;
     memset(view, 0, sizeof *view);
     view->format = frame->format;
     view->color_range = frame->color_range;
+    view->colorspace = frame->colorspace;
     view->width = w;
     view->height = h;
-    view->data[0] = frame->data[0] + (size_t)y * (size_t)frame->linesize[0] + (size_t)x;
-    view->data[1] = frame->data[1] + (size_t)(y / 2) * (size_t)frame->linesize[1] + (size_t)(x / 2);
-    view->data[2] = frame->data[2] + (size_t)(y / 2) * (size_t)frame->linesize[2] + (size_t)(x / 2);
+    view->data[0] = frame->data[0] + (ptrdiff_t)y * frame->linesize[0] + x;
+    view->data[1] = frame->data[1] + (ptrdiff_t)(y / 2) * frame->linesize[1] + x / 2;
+    view->data[2] = frame->data[2] + (ptrdiff_t)(y / 2) * frame->linesize[2] + x / 2;
     view->linesize[0] = frame->linesize[0];
     view->linesize[1] = frame->linesize[1];
     view->linesize[2] = frame->linesize[2];
@@ -167,6 +174,7 @@ int ph_shot_png_rect(const struct AVFrame *frame, int x, int y, int w, int h, ui
     if (copy) {
         copy->format = view.format;
         copy->color_range = view.color_range;
+        copy->colorspace = view.colorspace;
         copy->width = view.width;
         copy->height = view.height;
         if (av_frame_get_buffer(copy, 64) == 0) {

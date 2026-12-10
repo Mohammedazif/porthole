@@ -106,18 +106,25 @@ static bool write_config_file(const char *path, const char *line)
                      random[7]);
     if (n < 0 || (size_t)n >= sizeof temporary)
         return false;
+#ifdef _WIN32
     f = ph_fopen(temporary, "wbx");
+#else
+    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        ph_remove(temporary);
+    }
+#endif
     if (!f)
         return false;
-    ok = true;
-#ifndef _WIN32
-    ok = fchmod(fileno(f), 0600) == 0;
-#endif
-    ok = ok && fprintf(f, "%s\n", line) > 0 && fflush(f) == 0;
+    ok = fprintf(f, "%s\n", line) > 0 && ph_flush_file(f);
     if (fclose(f) != 0)
         ok = false;
     if (ok && ph_rename(temporary, path) == 0)
-        return true;
+        return ph_flush_parent(path);
     ph_remove(temporary);
     return false;
 }

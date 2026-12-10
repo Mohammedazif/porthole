@@ -28,6 +28,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -172,7 +173,7 @@ static void take_push(int fd, const char *name, size_t size, bool update_control
     }
 }
 
-static void welcome(int fd)
+static void welcome(int fd, bool paired)
 {
     char response[256];
     line(fd, response, sizeof response);
@@ -185,7 +186,7 @@ static void welcome(int fd)
     CHECK(!strcmp(response, "SOUND READY"));
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "VOLUME READY"));
-    say(fd, "FILES 2\nRESUME?\n");
+    say(fd, paired ? "FILES 2\nRESUME?\n" : "RESUME?\n");
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "RESUME 2"));
 }
@@ -196,7 +197,7 @@ static int reconnect_phone(const char *token)
     char hello[64];
     snprintf(hello, sizeof hello, "HELLO %s\n", token);
     say(fd, hello);
-    welcome(fd);
+    welcome(fd, strlen(token) != 8);
     return fd;
 }
 
@@ -297,13 +298,13 @@ static void test_switch_request(ph_origin *origin, const char *first_key, const 
     CHECK(!strcmp(reply, "WAIT"));
     ph_origin_answer_switch(origin, wait_for_switch_request(origin), true);
     expect_switched(first);
-    welcome(second);
+    welcome(second, true);
     expect_selected(origin, second_id);
     CHECK(ph_origin_selection_serial(origin) != selection);
 
     /* Nothing shared now: the first iPhone takes over without asking. */
     first = ask_to_switch(first_key);
-    welcome(first);
+    welcome(first, true);
     expect_switched(second);
     expect_selected(origin, first_id);
     close_peer(first);
@@ -314,7 +315,7 @@ static void test_switch_request(ph_origin *origin, const char *first_key, const 
 
     /* As before: the second iPhone connected last, the first is selected. */
     second = ask_to_switch(second_key);
-    welcome(second);
+    welcome(second, true);
     CHECK(ph_origin_choose_phone(origin, first_id));
     expect_switched(second);
 }
@@ -459,6 +460,7 @@ static bool verify_broadcast_key(void *origin, const char *key)
 
 static atomic_int screen_audio_frames;
 static atomic_int screen_end_notices;
+static atomic_int screen_orientation;
 static _Atomic uint64_t screen_audio_time, screen_video_time;
 
 static void accept_screen_video(void *user, const uint8_t *video, size_t len, bool keyframe, uint64_t pts_ns)
@@ -483,10 +485,18 @@ static void accept_screen_end(void *user)
     atomic_fetch_add(&screen_end_notices, 1);
 }
 
+static void accept_screen_orientation(void *user, const uint8_t *data, size_t len)
+{
+    (void)user;
+    if (len == 1)
+        atomic_store(&screen_orientation, data[0]);
+}
+
 static void test_screen_channel(ph_origin *origin)
 {
     ph_screen_callbacks cb = {.user = origin, .authorize = verify_ticket,
                               .video = accept_screen_video, .audio = accept_screen_audio,
+                              .orientation = accept_screen_orientation,
                               .ended = accept_screen_end};
     ph_screen *server = ph_screen_start(&cb);
     CHECK(server);
@@ -536,6 +546,19 @@ static void test_screen_channel(ph_origin *origin)
     CHECK(SSL_write(peer_ssl(fd), end, sizeof end) == sizeof end);
     CHECK(read_peer(fd, &ack, 1, 0) == 1 && ack == 'E');
     CHECK(atomic_load(&screen_end_notices) == 1);
+    close_peer(fd);
+    fd = channel(PH_SCREEN_PORT);
+    say(fd, "PSCR 4\n");
+    const uint8_t heartbeat[] = {0, 0, 0, 0, 5};
+    const uint8_t orientation[] = {0, 0, 0, 1, 5, 0, 0, 0, 1, 0x87, 0x65, 0x43, 0x21, 6};
+    CHECK(SSL_write(peer_ssl(fd), heartbeat, sizeof heartbeat) == sizeof heartbeat);
+    CHECK(read_peer(fd, &ack, 1, 0) == 1 && ack == 'A' && !atomic_load(&screen_orientation));
+    CHECK(SSL_write(peer_ssl(fd), orientation, sizeof orientation) == sizeof orientation);
+    CHECK(read_peer(fd, &ack, 1, 0) == 1 && ack == 'A' && atomic_load(&screen_orientation) == 6);
+    CHECK(SSL_write(peer_ssl(fd), timed_frame, sizeof timed_frame) == sizeof timed_frame);
+    CHECK(read_peer(fd, &ack, 1, 0) == 1 && ack == 'A');
+    CHECK(SSL_write(peer_ssl(fd), end, sizeof end) == sizeof end);
+    CHECK(read_peer(fd, &ack, 1, 0) == 1 && ack == 'E');
     close_peer(fd);
     ph_screen_stop(server);
 }
@@ -794,13 +817,17 @@ static void test_resume_receive_sum_after(const char *dir, ph_origin *origin, co
     /* Cancelled on the PC mid-file: the iPhone hears CANCELLED, and a retry
      * of the same file is refused rather than started again. */
     const char *stopped = "PSHR 4 1\nITEM 00112233445566778899aabbccddeef2 FILE 10 stopped.txt\n";
+    uint64_t earlier_batch = ph_inbox_active_batch(inbox);
     fd = authenticated_channel(PH_INBOX_PORT, key);
     say(fd, stopped);
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "OFFSET 0"));
     say(fd, "abc");
-    nap(200);
-    ph_inbox_cancel(inbox);
+    uint64_t batch = ph_inbox_active_batch(inbox);
+    CHECK(batch && batch != earlier_batch);
+    CHECK(!ph_inbox_cancel_batch(inbox, earlier_batch, NULL));
+    CHECK(!ph_inbox_cancel_batch(inbox, batch, "00112233445566778899aabbccddeef1"));
+    CHECK(ph_inbox_cancel_batch(inbox, batch, "00112233445566778899aabbccddeef2"));
     line(fd, response, sizeof response);
     CHECK(!strcmp(response, "CANCELLED"));
     close_peer(fd);
@@ -869,7 +896,7 @@ static void test_inbox_probe(const char *dir, ph_origin *origin, const char *key
     ph_inbox *inbox = ph_inbox_start(dir, &callbacks);
     CHECK(inbox);
     int before = entries(dir);
-    CHECK(ph_inbox_folder_ready() == PH_INBOX_FOLDER_OK);
+    CHECK(ph_inbox_folder_ready(inbox) == PH_INBOX_FOLDER_OK);
     int fd = authenticated_channel(PH_INBOX_PORT, key);
     say(fd, "PROBE 1 00000000000000aa\n");
     line(fd, response, sizeof response);
@@ -879,7 +906,7 @@ static void test_inbox_probe(const char *dir, ph_origin *origin, const char *key
     CHECK(atomic_load(&probes_seen) == 1);
     /* The folder went away: the iPhone hears why. */
     CHECK(ph_rmdir(folder) == 0);
-    CHECK(ph_inbox_folder_ready() == PH_INBOX_FOLDER_UNAVAILABLE);
+    CHECK(ph_inbox_folder_ready(inbox) == PH_INBOX_FOLDER_UNAVAILABLE);
     fd = authenticated_channel(PH_INBOX_PORT, key);
     say(fd, "PROBE 1 00000000000000ab\n");
     line(fd, response, sizeof response);
@@ -992,8 +1019,8 @@ static bool verify_any_grant(void *origin, const char *grant)
 
 static bool revoke_grant(void *origin, const char *grant)
 {
-    char id[65];
-    return ph_origin_inbox_phone(origin, grant, id) && ph_origin_remove_saved_phone(origin, id);
+    char name[64], hint[96];
+    return ph_origin_revoke_inbox(origin, grant, name, hint);
 }
 
 
@@ -1188,9 +1215,14 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
     CHECK(ph_origin_choose_phone_for_send(origin, next_id, true) == PH_ORIGIN_PHONE_BUSY);
     CHECK(ph_origin_selected_id(origin, owner) && !strcmp(owner, first_id));
     CHECK(ph_origin_push_waiting(origin));
-    ph_origin_cancel_push(origin);
-    CHECK(ph_origin_take_send(origin, NULL) == PH_SEND_QUEUED);
-    CHECK(ph_origin_take_send(origin, NULL) == PH_SEND_CANCELED);
+    ph_origin_send queued;
+    CHECK(ph_origin_take_send(origin, &queued) == PH_SEND_QUEUED && !strcmp(queued.phone, first_id));
+    CHECK(ph_origin_choose_phone(origin, next_id) && !ph_origin_push_waiting(origin));
+    CHECK(!ph_origin_retry_file_for_phone(origin, &queued, true, first_id));
+    CHECK(!ph_origin_cancel_queued(origin, queued.history_id, queued.id));
+    CHECK(ph_origin_choose_phone(origin, first_id) && ph_origin_push_waiting(origin));
+    CHECK(ph_origin_cancel_queued(origin, queued.history_id, queued.id));
+    CHECK(ph_origin_take_send(origin, &queued) == PH_SEND_CANCELED && !strcmp(queued.phone, first_id));
     CHECK(ph_remove(explorer_file) == 0);
     CHECK(ph_origin_choose_phone_for_send(origin, next_id, false) == PH_ORIGIN_PHONE_BUSY);
     CHECK(ph_origin_choose_phone_for_send(origin, next_id, true) == PH_ORIGIN_PHONE_CHANGED);
@@ -1202,6 +1234,16 @@ static ph_origin *test_pairing(const char *dir, ph_origin *origin, const char *t
                                     .profile = receive_profile, .revoke = revoke_grant};
     ph_inbox *inbox = ph_inbox_start(dir, &callbacks);
     CHECK(inbox);
+    char registry[1100], registry_backup[1100];
+    CHECK(ph_config_path("companion-pairings", registry, sizeof registry));
+    CHECK(ph_config_path("companion-pairings.fixture-backup", registry_backup, sizeof registry_backup));
+    CHECK(ph_rename(registry, registry_backup) == 0 && ph_mkdir(registry) == 0);
+    fd = authenticated_channel(PH_INBOX_PORT, grant_second);
+    say(fd, "REVOKE 1\n");
+    line(fd, response, sizeof response);
+    CHECK(!strcmp(response, "NO") && ph_origin_inbox_phone(origin, grant_second, owner));
+    close_peer(fd);
+    CHECK(ph_rmdir(registry) == 0 && ph_rename(registry_backup, registry) == 0);
     fd = authenticated_channel(PH_INBOX_PORT, grant_second);
     say(fd, "REVOKE 1\n");
     line(fd, response, sizeof response);
@@ -1253,7 +1295,7 @@ int main(int argc, char **argv)
     char dir[1024], hint[96], token[16] = "", reply[256], name[96], path_a[1200], path_b[1200];
     char *paths[2] = {path_a, path_b};
     ph_origin *o;
-    int phone, results[2], percent_seen = -1;
+    int phone, results[2] = {0}, percent_seen = -1;
 
     (void)argc;
     (void)argv;
@@ -1324,6 +1366,9 @@ int main(int argc, char **argv)
     CHECK(!strcmp(reply, "SOUND READY"));
     line(phone, reply, sizeof reply);
     CHECK(!strcmp(reply, "VOLUME READY"));
+    CHECK(!ph_origin_companion_connected(o));
+    CHECK(!ph_origin_control_policy(o).connected);
+    CHECK(!ph_origin_ask(o, 42, 1, NULL, NULL, NULL, dir));
     const char *key = "9b60dadcd5a15f46fd9183e0b144db65";
     snprintf(reply, sizeof reply, "PAIR %s\n", key);
     say(phone, reply);
@@ -1345,12 +1390,18 @@ int main(int argc, char **argv)
     CHECK(strlen(tag) == 16 && !strcmp(tag, again) && strspn(tag, "0123456789abcdef") == 16);
     CHECK(!strstr(key, tag));
     CHECK(!ph_origin_pairing_tag(NULL, tag) && !ph_origin_trust_controls(NULL));
-    CHECK(!ph_origin_put_clip(o, 'T', "disabled", 8));
+    uint64_t clip_generation;
+    ph_origin_clip_flags(o, &clip_generation);
+    CHECK(!ph_origin_put_clip(o, clip_generation, 'T', "disabled", 8));
     const char *request = "1eecc050-8818-4079-9fb0-2e0143e55d96";
     snprintf(reply, sizeof reply, "SYNC %s 1\nFILES\n", request);
     say(phone, reply);
     line(phone, reply, sizeof reply);
     CHECK(!strcmp(reply, "SYNC OK 1eecc050-8818-4079-9fb0-2e0143e55d96 1"));
+    CHECK(ph_origin_clip_flags(o, &clip_generation) & PH_ORIGIN_CLIP_READY);
+    CHECK(!ph_origin_put_clip(o, clip_generation, 'T', "disabled", 8));
+    CHECK(!ph_origin_ask_clip(o));
+    ph_origin_clip_permissions(o, true, true);
     /* The phone's sound choice reaches the PC, which confirms it. */
     CHECK(ph_origin_sound_mode(o) == -1);
     snprintf(reply, sizeof reply, "SOUND %s iphone\n", request);
@@ -1385,8 +1436,8 @@ int main(int argc, char **argv)
     ph_origin_phone_name(o, device_name, sizeof device_name);
     CHECK(!strcmp(device_name, "Zoë’s iPhone"));
     nap(400);
-    CHECK(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY);
-    CHECK(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_clip_flags(o, &clip_generation) & PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_clip_flags(o, NULL) & PH_ORIGIN_CLIP_READY);
 
     /* Authenticated input preferences are acknowledged and can change live. */
     say(phone, "NAME  iPhone\nCLIP T 5\nphone");
@@ -1395,14 +1446,14 @@ int main(int argc, char **argv)
     CHECK(!strcmp(reply, "INPUT OK 00000000-0000-0000-0000-000000000001 1 1"));
     ph_origin_phone_name(o, device_name, sizeof device_name);
     CHECK(!strcmp(device_name, "iPhone"));
-    unsigned clipboard_flags = ph_origin_clip_flags(o);
+    unsigned clipboard_flags = ph_origin_clip_flags(o, &clip_generation);
     CHECK((clipboard_flags & (PH_ORIGIN_CLIP_READY | PH_ORIGIN_CLIP_GOT)) ==
           (PH_ORIGIN_CLIP_READY | PH_ORIGIN_CLIP_GOT));
-    CHECK(ph_origin_clip_flags(o) == PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_clip_flags(o, NULL) == PH_ORIGIN_CLIP_READY);
     char kind;
     void *clipboard;
     size_t clipboard_size;
-    CHECK(ph_origin_take_clip(o, &kind, &clipboard, &clipboard_size));
+    CHECK(ph_origin_take_clip(o, clip_generation, &kind, &clipboard, &clipboard_size));
     CHECK(kind == 'T' && clipboard_size == 5 && !memcmp(clipboard, "phone", 5));
     free(clipboard);
     ph_control_policy policy = ph_origin_control_policy(o);
@@ -1423,6 +1474,13 @@ int main(int argc, char **argv)
     snprintf(path_b, sizeof path_b, "%s/Résumé.txt", dir);
     write_file(path_a, 300000);
     write_file(path_b, 1234);
+#ifndef _WIN32
+    char local_key[1100];
+    struct stat private_key;
+    CHECK(ph_config_path("local-send-key", local_key, sizeof local_key));
+    CHECK(stat(local_key, &private_key) == 0 && private_key.st_uid == geteuid() &&
+          (private_key.st_mode & (S_IRWXG | S_IRWXO)) == 0);
+#endif
     CHECK(ph_place_send_to_running(2, paths) == 2);
     CHECK(ph_origin_push_busy(o, name, sizeof name));
     take_push(phone, "Q3 report.pdf", 300000, true);
@@ -1444,20 +1502,26 @@ int main(int argc, char **argv)
     CHECK(!ph_origin_push_busy(o, NULL, 0));
 
     /* Clipboard text the PC copies reaches the phone on the same link. */
-    CHECK(ph_origin_put_clip(o, 'T', "hello", 5));
+    ph_origin_clip_permissions(o, false, false);
+    CHECK(!ph_origin_clip_current(o, clip_generation));
+    CHECK(!ph_origin_put_clip(o, clip_generation, 'T', "disabled", 8));
+    ph_origin_clip_permissions(o, true, true);
+    CHECK(!ph_origin_put_clip(o, clip_generation, 'T', "old copy", 8));
+    CHECK(ph_origin_clip_flags(o, &clip_generation) & PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_put_clip(o, clip_generation, 'T', "hello", 5));
     line(phone, reply, sizeof reply);
     CHECK(!strcmp(reply, "CLIP T 5"));
     CHECK(read_peer(phone, reply, 5, 0) == 5 && !memcmp(reply, "hello", 5));
-    CHECK(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_clip_flags(o, NULL) & PH_ORIGIN_CLIP_READY);
     say(phone, "SYNC 1eecc050-8818-4079-9fb0-2e0143e55d96 0\n");
     line(phone, reply, sizeof reply);
     CHECK(!strcmp(reply, "SYNC OK 1eecc050-8818-4079-9fb0-2e0143e55d96 0"));
-    CHECK(!(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY));
-    CHECK(!ph_origin_put_clip(o, 'T', "disabled", 8));
+    CHECK(!(ph_origin_clip_flags(o, NULL) & PH_ORIGIN_CLIP_READY));
+    CHECK(!ph_origin_put_clip(o, clip_generation, 'T', "disabled", 8));
     say(phone, "NAME  Zoë’s iPhone\nSYNC 1eecc050-8818-4079-9fb0-2e0143e55d96 1\n");
     line(phone, reply, sizeof reply);
     CHECK(!strcmp(reply, "SYNC OK 1eecc050-8818-4079-9fb0-2e0143e55d96 1"));
-    CHECK(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY);
+    CHECK(ph_origin_clip_flags(o, NULL) & PH_ORIGIN_CLIP_READY);
     ph_origin_phone_name(o, device_name, sizeof device_name);
     CHECK(!strcmp(device_name, "Zoë’s iPhone"));
 
@@ -1465,7 +1529,7 @@ int main(int argc, char **argv)
     uint64_t first_context = ph_origin_check_context(o);
     close_peer(phone);
     nap(400);
-    CHECK(!(ph_origin_clip_flags(o) & PH_ORIGIN_CLIP_READY));
+    CHECK(!(ph_origin_clip_flags(o, NULL) & PH_ORIGIN_CLIP_READY));
     ph_origin_phone_name(o, device_name, sizeof device_name);
     CHECK(!strcmp(device_name, "Zoë’s iPhone"));
     policy = ph_origin_control_policy(o);

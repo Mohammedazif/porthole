@@ -4,16 +4,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
 
 #include "ui/generated/font_face.h"
+#ifdef PH_HAVE_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#elif defined(_WIN32)
+#include "core/upath.h"
+#endif
 
 typedef struct raster_font {
     unsigned first;
     int pixels;
     int style;
+    FT_Face face;
+    uint64_t used;
     SDL_Texture *atlas;
     SDL_Rect glyph[95];
     int bearing_x[95], bearing_y[95];
@@ -23,6 +31,8 @@ typedef struct raster_font {
 typedef struct font_context {
     SDL_Renderer *renderer;
     raster_font *sizes;
+    unsigned atlas_count;
+    uint64_t draw_serial;
     struct font_context *next;
 } font_context;
 
@@ -33,6 +43,17 @@ static FT_Library library;
 static FT_Face faces[PH_FONT_STYLES];
 static float advances[PH_FONT_STYLES][95];
 static bool faces_ready;
+static struct {
+    unsigned codepoint;
+    FT_Face face;
+} fallback_glyphs[512];
+#if defined(PH_HAVE_FONTCONFIG) || defined(_WIN32)
+static FT_Face fallback_faces[32];
+static size_t fallback_count;
+#endif
+#ifdef PH_HAVE_FONTCONFIG
+static FcConfig *font_config;
+#endif
 
 /* Legacy scales 1..8 are regular Geist; PH_TEXT(px, style) picks both. */
 static int font_size(int scale)
@@ -81,6 +102,17 @@ static unsigned next_character(const char **cursor)
 
 static void unload_faces(void)
 {
+#if defined(PH_HAVE_FONTCONFIG) || defined(_WIN32)
+    for (size_t i = 0; i < fallback_count; ++i)
+        FT_Done_Face(fallback_faces[i]);
+    fallback_count = 0;
+#endif
+#ifdef PH_HAVE_FONTCONFIG
+    if (font_config)
+        FcConfigDestroy(font_config);
+    font_config = NULL;
+#endif
+    memset(fallback_glyphs, 0, sizeof fallback_glyphs);
     for (int i = 0; i < PH_FONT_STYLES; i++) {
         if (faces[i])
             FT_Done_Face(faces[i]);
@@ -131,21 +163,119 @@ static bool load_faces(void)
     return true;
 }
 
-static unsigned supported(unsigned c, int style)
+static FT_Face load_fallback(unsigned c)
 {
-    return c >= 32 && (c < 127 || FT_Get_Char_Index(faces[style], c)) ? c : '?';
+#if defined(PH_HAVE_FONTCONFIG) || defined(_WIN32)
+    for (size_t i = 0; i < fallback_count; ++i)
+        if (FT_Get_Char_Index(fallback_faces[i], c))
+            return fallback_faces[i];
+    if (fallback_count == SDL_arraysize(fallback_faces))
+        return NULL;
+    FT_Face face = NULL;
+#endif
+#ifdef PH_HAVE_FONTCONFIG
+    if (!font_config)
+        font_config = FcInitLoadConfigAndFonts();
+    FcCharSet *charset = FcCharSetCreate();
+    FcPattern *pattern = FcPatternCreate();
+    if (font_config && charset && pattern && FcCharSetAddChar(charset, c) &&
+        FcPatternAddCharSet(pattern, FC_CHARSET, charset)) {
+        FcPatternAddBool(pattern, FC_SCALABLE, FcTrue);
+        FcConfigSubstitute(font_config, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+        FcResult result;
+        FcPattern *match = FcFontMatch(font_config, pattern, &result);
+        if (match) {
+            FcChar8 *path;
+            int index = 0;
+            FcPatternGetInteger(match, FC_INDEX, 0, &index);
+            if (FcPatternGetString(match, FC_FILE, 0, &path) == FcResultMatch &&
+                FT_New_Face(library, (const char *)path, index, &face) == 0 &&
+                (!FT_IS_SCALABLE(face) || !FT_Get_Char_Index(face, c))) {
+                FT_Done_Face(face);
+                face = NULL;
+            }
+            FcPatternDestroy(match);
+        }
+    }
+    if (pattern)
+        FcPatternDestroy(pattern);
+    if (charset)
+        FcCharSetDestroy(charset);
+#elif defined(_WIN32)
+    static const wchar_t *const filenames[] = {
+        L"segoeui.ttf", L"seguisym.ttf", L"seguiemj.ttf", L"YuGothM.ttc", L"meiryo.ttc",
+        L"msyh.ttc", L"msjh.ttc", L"malgun.ttf", L"LeelawUI.ttf", L"Nirmala.ttf", L"arial.ttf",
+    };
+    wchar_t directory[MAX_PATH], filename[MAX_PATH];
+    UINT length = GetWindowsDirectoryW(directory, SDL_arraysize(directory));
+    if (length && length < SDL_arraysize(directory)) {
+        for (size_t i = 0; i < SDL_arraysize(filenames); ++i) {
+            char path[MAX_PATH * 4];
+            FT_Face candidate;
+            int written = swprintf(filename, SDL_arraysize(filename), L"%ls\\Fonts\\%ls",
+                                   directory, filenames[i]);
+            if (written <= 0 || (size_t)written >= SDL_arraysize(filename) ||
+                !ph_narrow(filename, path, sizeof path) || FT_New_Face(library, path, 0, &candidate))
+                continue;
+            if (FT_IS_SCALABLE(candidate) && FT_Get_Char_Index(candidate, c)) {
+                face = candidate;
+                break;
+            }
+            FT_Done_Face(candidate);
+        }
+    }
+#else
+    (void)c;
+#endif
+#if defined(PH_HAVE_FONTCONFIG) || defined(_WIN32)
+    if (face)
+        fallback_faces[fallback_count++] = face;
+    return face;
+#else
+    return NULL;
+#endif
 }
+
+static FT_Face glyph_face(unsigned c, int style)
+{
+    if (c < 127 || FT_Get_Char_Index(faces[style], c))
+        return faces[style];
+    size_t slot = c % SDL_arraysize(fallback_glyphs);
+    if (fallback_glyphs[slot].codepoint != c) {
+        fallback_glyphs[slot].codepoint = c;
+        fallback_glyphs[slot].face = load_fallback(c);
+    }
+    return fallback_glyphs[slot].face;
+}
+
+enum { MISSING_GLYPH_CAPACITY = 16 };
+
+static void missing_glyph(unsigned c, char out[MISSING_GLYPH_CAPACITY])
+{
+    snprintf(out, MISSING_GLYPH_CAPACITY, "[U+%04X]", c);
+}
+
 static float advance(unsigned c, int size, int style)
 {
     if (!load_faces())
         return .6f * (float)size;
-    c = supported(c, style);
+    if (c < 32)
+        c = '?';
     if (c < 127)
         return advances[style][c - 32] * (float)size;
-    if (FT_Load_Char(faces[style], c, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING))
+    FT_Face face = glyph_face(c, style);
+    if (!face) {
+        char missing[MISSING_GLYPH_CAPACITY];
+        missing_glyph(c, missing);
+        float width = 0;
+        for (const char *p = missing; *p; ++p)
+            width += advances[style][*p - 32];
+        return width * (float)size;
+    }
+    if (FT_Load_Char(face, c, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING))
         return .6f * (float)size;
-    return (float)faces[style]->glyph->metrics.horiAdvance * (float)size /
-           (float)faces[style]->units_per_EM;
+    return (float)face->glyph->metrics.horiAdvance * (float)size / (float)face->units_per_EM;
 }
 bool ph_text_attach(SDL_Renderer *renderer)
 {
@@ -158,13 +288,26 @@ bool ph_text_attach(SDL_Renderer *renderer)
     return true;
 }
 
-static raster_font *rasterize(font_context *context, int pixels, int style, unsigned first)
+static raster_font *rasterize(font_context *context, int pixels, int style, unsigned first, FT_Face face)
 {
-    for (raster_font *r = context->sizes; r; r = r->next)
-        if (r->pixels == pixels && r->style == style && r->first == first)
+    raster_font **oldest = &context->sizes;
+    for (raster_font **link = &context->sizes; *link; link = &(*link)->next) {
+        raster_font *r = *link;
+        if (r->pixels == pixels && r->style == style && r->first == first && r->face == face) {
+            r->used = ++context->draw_serial;
             return r;
+        }
+        if (r->used < (*oldest)->used)
+            oldest = link;
+    }
+    if (context->atlas_count >= 48) {
+        raster_font *r = *oldest;
+        *oldest = r->next;
+        SDL_DestroyTexture(r->atlas);
+        free(r);
+        context->atlas_count--;
+    }
     raster_font *r = calloc(1, sizeof *r);
-    FT_Face face = faces[style];
     int cell = (first == 32 ? pixels : 2 * pixels) + 8, row = pixels * 2 + 4;
     int width = cell * 16, height = row * 6;
     SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_RGBA32);
@@ -173,7 +316,8 @@ static raster_font *rasterize(font_context *context, int pixels, int style, unsi
     }
     SDL_FillRect(surface, NULL, 0);
     for (unsigned int i = 0; i < 95; i++) {
-        if (FT_Load_Char(face, i + first, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT))
+        if (!FT_Get_Char_Index(face, i + first) ||
+            FT_Load_Char(face, i + first, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP))
             continue;
         FT_GlyphSlot g = face->glyph;
         int x = (int)(i % 16u) * cell, y = (int)(i / 16u) * row;
@@ -197,8 +341,11 @@ static raster_font *rasterize(font_context *context, int pixels, int style, unsi
     r->first = first;
     r->pixels = pixels;
     r->style = style;
+    r->face = face;
+    r->used = ++context->draw_serial;
     r->next = context->sizes;
     context->sizes = r;
+    context->atlas_count++;
     return r;
 }
 
@@ -253,6 +400,8 @@ static int layout(font_context *context, SDL_Color color, SDL_Renderer *renderer
     if (sy <= 0) sy = 1;
     if (!text || width < 1) return start_y;
     int pixels = SDL_clamp((int)lroundf(size * sy), 1, 256);
+    float ascent = context ? (float)faces[style]->ascender * (float)size / (float)faces[style]->units_per_EM
+                           : 0;
     raster_font *raster = NULL;
     while (*text) {
         if (*text == '\n') { x = 0; y += line; text++; continue; }
@@ -265,25 +414,40 @@ static int layout(font_context *context, SDL_Color color, SDL_Renderer *renderer
         for (const char *p = text; p < text + word;) {
             unsigned c = next_character(&p);
             float step = advance(c, size, style);
-            c = faces_ready ? supported(c, style) : '?';
-            unsigned first = 32 + ((c - 32) / 95) * 95, index = c - first;
-            if (context && (!raster || raster->first != first)) {
-                raster = rasterize(context, pixels, style, first);
-                if (raster) {
-                    SDL_SetTextureColorMod(raster->atlas, color.r, color.g, color.b);
-                    SDL_SetTextureAlphaMod(raster->atlas, color.a);
-                }
-            }
             if (x > 0 && x + step > (float)width) { x = 0; y += line; }
-            if (raster && raster->glyph[index].w && raster->glyph[index].h) {
-                SDL_Rect src = raster->glyph[index];
-                float ascent = (float)faces[style]->ascender * (float)size / (float)faces[style]->units_per_EM;
-                SDL_FRect dst = {
-                    (roundf(((float)start_x + x) * sx) + (float)raster->bearing_x[index]) / sx,
-                    (roundf(((float)y + ascent) * sy) - (float)raster->bearing_y[index]) / sy,
-                    (float)src.w / sx, (float)src.h / sy
-                };
-                SDL_RenderCopyF(renderer, raster->atlas, &src, &dst);
+            if (context) {
+                if (c < 32)
+                    c = '?';
+                FT_Face face = glyph_face(c, style);
+                char missing[MISSING_GLYPH_CAPACITY] = "";
+                if (!face) {
+                    missing_glyph(c, missing);
+                    face = faces[style];
+                }
+                float glyph_x = x;
+                size_t glyph_count = missing[0] ? strlen(missing) : 1;
+                for (size_t i = 0; i < glyph_count; ++i) {
+                    unsigned glyph = missing[0] ? (unsigned char)missing[i] : c;
+                    unsigned first = 32 + ((glyph - 32) / 95) * 95, index = glyph - first;
+                    if (!raster || raster->first != first || raster->face != face) {
+                        raster = rasterize(context, pixels, style, first, face);
+                        if (raster) {
+                            SDL_SetTextureColorMod(raster->atlas, color.r, color.g, color.b);
+                            SDL_SetTextureAlphaMod(raster->atlas, color.a);
+                        }
+                    }
+                    if (raster && raster->glyph[index].w && raster->glyph[index].h) {
+                        SDL_Rect src = raster->glyph[index];
+                        SDL_FRect dst = {
+                            (roundf(((float)start_x + glyph_x) * sx) + (float)raster->bearing_x[index]) / sx,
+                            (roundf(((float)y + ascent) * sy) - (float)raster->bearing_y[index]) / sy,
+                            (float)src.w / sx, (float)src.h / sy
+                        };
+                        SDL_RenderCopyF(renderer, raster->atlas, &src, &dst);
+                    }
+                    if (missing[0])
+                        glyph_x += advances[style][glyph - 32] * (float)size;
+                }
             }
             x += step;
         }

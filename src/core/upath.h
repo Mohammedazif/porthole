@@ -10,9 +10,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 #ifdef __linux__
 #include <sys/syscall.h>
-#include <fcntl.h>
 #include <errno.h>
 #endif
 
@@ -67,7 +69,8 @@ static inline int ph_remove(const char *path)
 static inline int ph_rename(const char *from, const char *to)
 {
     wchar_t *wf = ph_wide(from), *wt = ph_wide(to);
-    int r = wf && wt && MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) ? 0 : -1;
+    int r = wf && wt && MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED |
+                                             MOVEFILE_WRITE_THROUGH) ? 0 : -1;
     free(wf);
     free(wt);
     return r;
@@ -196,7 +199,7 @@ static inline bool ph_publish_new(const char *from, const char *to)
 {
 #ifdef _WIN32
     wchar_t *source = ph_wide(from), *target = ph_wide(to);
-    bool ok = source && target && MoveFileW(source, target);
+    bool ok = source && target && MoveFileExW(source, target, MOVEFILE_WRITE_THROUGH);
     free(source);
     free(target);
     return ok;
@@ -237,6 +240,30 @@ static inline bool ph_flush_file(FILE *file)
     return _commit(_fileno(file)) == 0;
 #else
     return fsync(fileno(file)) == 0;
+#endif
+}
+
+static inline bool ph_flush_parent(const char *path)
+{
+#ifdef _WIN32
+    (void)path;
+    /* The Windows publication and replace operations use MOVEFILE_WRITE_THROUGH. */
+    return true;
+#else
+    char parent[1200];
+    size_t length = strlen(path);
+    if (length >= sizeof parent)
+        return false;
+    memcpy(parent, path, length + 1);
+    char *slash = strrchr(parent, '/');
+    if (slash)
+        slash[slash == parent ? 1 : 0] = '\0';
+    int fd = open(slash ? parent : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
 #endif
 }
 

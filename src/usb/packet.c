@@ -30,7 +30,10 @@ static void w64(uint8_t *p, uint64_t v)
     w32(p + 4, (uint32_t)(v >> 32));
 }
 
-static void find_sdat(const uint8_t *data, size_t off, size_t end, ph_usb_frame *out)
+enum { SAMPLE_NESTING_LIMIT = 16 };
+
+static void find_sdat(const uint8_t *data, size_t off, size_t end, unsigned depth,
+                      ph_usb_frame *out)
 {
     while (off < end && end - off >= 8) {
         uint32_t clen = r32(data + off);
@@ -42,8 +45,8 @@ static void find_sdat(const uint8_t *data, size_t off, size_t end, ph_usb_frame 
             out->sdat_len = (size_t)clen - 8;
             return;
         }
-        if (magic == PH_USB_SBUF) {
-            find_sdat(data, off + 8, off + (size_t)clen, out);
+        if (magic == PH_USB_SBUF && depth < SAMPLE_NESTING_LIMIT) {
+            find_sdat(data, off + 8, off + (size_t)clen, depth + 1, out);
             if (out->sdat)
                 return;
         }
@@ -91,7 +94,7 @@ bool ph_usb_frame_parse(const uint8_t *data, size_t len, ph_usb_frame *out)
 
     if (out->kind == PH_USB_FRAME_ASYN &&
         (out->subtype == PH_USB_FEED || out->subtype == PH_USB_EAT) && len > 20)
-        find_sdat(data, 20, len, out);
+        find_sdat(data, 20, len, 0, out);
     return true;
 }
 

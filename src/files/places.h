@@ -5,6 +5,11 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#define PH_PLACE_SEND_PORT 47734
+#define PH_PLACE_SEND_KEY_BYTES 32
+#define PH_PLACE_SEND_PATH_BYTES 1024
 
 typedef enum ph_place {
     PH_PLACE_DOWNLOADS,
@@ -14,6 +19,7 @@ typedef enum ph_place {
 /* The user's Downloads or Desktop folder, created when missing. UTF-8, no trailing
  * separator. Windows asks the shell, so a moved Downloads folder is honoured. */
 bool ph_place_dir(ph_place place, char *out, size_t cap);
+bool ph_place_is_directory(const char *path);
 
 /* Where files shared from the iPhone are saved. Downloads until the user picks
  * a folder. The choice is remembered. */
@@ -50,8 +56,11 @@ bool ph_place_clipboard_file(char *out, size_t cap);
  * --send. Windows only; does nothing elsewhere. Safe to call on every start. */
 void ph_place_install_send_to(void);
 
-/* Hands each path to the running Porthole over 127.0.0.1. Returns how many it took. */
+/* Hands each path to the running Porthole under the same OS user. */
 int ph_place_send_to_running(int count, char **paths);
+bool ph_place_create_send_key(uint8_t key[PH_PLACE_SEND_KEY_BYTES]);
+bool ph_place_read_send_request(int fd, const uint8_t key[PH_PLACE_SEND_KEY_BYTES], char *path,
+                                size_t capacity);
 
 /* porthole --send FILE...: hands the files over and says so when it could not.
  * Returns the process exit code. */

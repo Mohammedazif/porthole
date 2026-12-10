@@ -14,34 +14,31 @@ static int start_code_len(const uint8_t *p, size_t n)
 size_t ph_usb_to_annexb(const uint8_t *src, size_t len, uint8_t *dst, size_t cap)
 {
     size_t off = 0;
-    size_t out = 0;
 
-    if (!src || !dst || len == 0)
+    if (!src || !dst || !len || cap < len)
         return 0;
-    if (start_code_len(src, len)) {
-        if (cap < len)
-            return 0;
-        memcpy(dst, src, len);
-        return len;
-    }
-    while (off + 4 <= len) {
+    /* A length such as 0x000001c3 shares the three-byte start prefix. Check
+     * complete length-prefixed framing before falling back to Annex-B. */
+    while (len - off >= 4) {
         uint32_t n = ((uint32_t)src[off] << 24) | ((uint32_t)src[off + 1] << 16) |
                      ((uint32_t)src[off + 2] << 8) | (uint32_t)src[off + 3];
         if (n == 0 || (size_t)n > len - off - 4)
-            return 0;
-        if (out + 4 + (size_t)n > cap)
-            return 0;
-        dst[out] = 0;
-        dst[out + 1] = 0;
-        dst[out + 2] = 0;
-        dst[out + 3] = 1;
-        memcpy(dst + out + 4, src + off + 4, (size_t)n);
-        out += 4 + (size_t)n;
+            break;
         off += 4 + (size_t)n;
     }
-    if (off != len)
+    if (off != len && !start_code_len(src, len))
         return 0;
-    return out;
+    memmove(dst, src, len);
+    if (off == len) {
+        for (off = 0; off < len;) {
+            uint32_t n = ((uint32_t)dst[off] << 24) | ((uint32_t)dst[off + 1] << 16) |
+                         ((uint32_t)dst[off + 2] << 8) | (uint32_t)dst[off + 3];
+            dst[off] = dst[off + 1] = dst[off + 2] = 0;
+            dst[off + 3] = 1;
+            off += 4 + (size_t)n;
+        }
+    }
+    return len;
 }
 
 static bool nal_is_key(uint8_t nal)

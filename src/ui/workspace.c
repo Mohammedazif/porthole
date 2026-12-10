@@ -83,6 +83,7 @@ struct ph_workspace {
     bool tip_visible;
     int hits_n, section, filter, scroll, theme, confirm;
     uint64_t confirm_id; /* the history record a question is about */
+    char confirm_file[256];
     int press_x, press_y; /* where the left button went down */
     int scroll_limit, detail_scroll, detail_scroll_limit;
     SDL_Rect detail_scroll_box;
@@ -116,6 +117,7 @@ struct ph_workspace {
     } thumbs[32];
     uint64_t thumb_clock;
     bool history_open, editing, tray, notifications, sync, to_phone, to_pc, shortcuts;
+    bool clipboard_preferences_failed;
     bool launch_at_sign_in, launch_managed, keep_aspect;
     bool saved_iphones_open;
     bool manual_pairing_pending; /* open Connect manually on the next pairing screen */
@@ -483,30 +485,35 @@ static void palette(ph_workspace *u)
     u->accent_line = colors->accent_line;
     u->text_selection = colors->text_selection;
 }
-static void save_preferences(ph_workspace *u)
+static const char clipboard_save_failure[] =
+    "Could not save clipboard settings. Sync is paused until you save or restart.";
+
+static bool save_preferences(ph_workspace *u)
 {
     char value[96];
-    snprintf(value, sizeof value, "%d %d %d %d %d %d %d", u->theme, u->tray, u->notifications,
-             u->sync, u->to_phone, u->to_pc, u->keep_aspect);
-    ph_config_write_line("desktop-preferences", value);
+    /* Older versions saved their default On even without a clipboard choice. */
+    snprintf(value, sizeof value, "%d %d %d %d %d %d %d clipboard-v1", u->theme, u->tray,
+             u->notifications, u->sync, u->to_phone, u->to_pc, u->keep_aspect);
+    return ph_config_write_line("desktop-preferences", value);
 }
 ph_workspace *ph_workspace_create(void)
 {
     ph_workspace *u = calloc(1, sizeof *u);
-    char value[96];
-    int theme = 2, tray = 1, notify = 1, sync = 1, to = 1, from = 1, keep_aspect = 1;
+    char value[96], clipboard_version[16] = "";
+    int theme = 2, tray = 1, notify = 1, sync = 0, to = 1, from = 1, keep_aspect = 1;
     if (!u)
         return NULL;
     if (ph_config_read_line("desktop-preferences", value, sizeof value))
-        if (sscanf(value, "%d %d %d %d %d %d %d",
-                   &theme, &tray, &notify, &sync, &to, &from, &keep_aspect) < 6)
+        if (sscanf(value, "%d %d %d %d %d %d %d %15s", &theme, &tray, &notify, &sync,
+                   &to, &from, &keep_aspect, clipboard_version) < 6)
             theme = 2;
     u->theme = theme >= 0 && theme <= 2 ? theme : 2;
     u->tray = tray != 0;
     u->notifications = notify != 0;
-    u->sync = sync != 0;
-    u->to_phone = to != 0;
-    u->to_pc = from != 0;
+    u->sync = !strcmp(clipboard_version, "clipboard-v1") && sync == 1 &&
+              (to == 0 || to == 1) && (from == 0 || from == 1);
+    u->to_phone = to == 1;
+    u->to_pc = from == 1;
     u->keep_aspect = keep_aspect != 0;
     u->launch_at_sign_in = ph_config_launch_at_sign_in();
     u->launch_managed = ph_config_launch_managed();
@@ -548,6 +555,12 @@ void ph_workspace_set_history(ph_workspace *u, ph_history *h)
         u->focused = (ui_hit){0};
         u->error[0] = 0;
         u->confirm = 0;
+        u->confirm_id = 0;
+        if (u->action == PH_WORKSPACE_CANCEL_SEND || u->action == PH_WORKSPACE_CANCEL_RECEIVE ||
+            u->action == PH_WORKSPACE_DEQUEUE) {
+            u->action = PH_WORKSPACE_NONE;
+            u->action_id = 0;
+        }
         if (u->editing) {
             SDL_StopTextInput();
             u->editing = false;
@@ -578,11 +591,11 @@ bool ph_workspace_keep_aspect(const ph_workspace *u)
 }
 bool ph_workspace_clip_send(const ph_workspace *u)
 {
-    return !u || (u->sync && u->to_phone);
+    return u && !u->clipboard_preferences_failed && u->sync && u->to_phone;
 }
 bool ph_workspace_clip_receive(const ph_workspace *u)
 {
-    return !u || (u->sync && u->to_pc);
+    return u && !u->clipboard_preferences_failed && u->sync && u->to_pc;
 }
 int ph_workspace_current_section(const ph_workspace *u)
 {
@@ -617,6 +630,12 @@ void ph_workspace_open_history(ph_workspace *u, bool received)
     u->date_menu = false;
     u->scroll = 0;
     u->search[0] = 0;
+}
+
+bool ph_workspace_received_list_visible(const ph_workspace *u)
+{
+    return u && u->view == PH_WORKSPACE_HISTORY && u->filter != 1 && !u->selected && !u->confirm &&
+           !u->date_menu && !u->date_range && !u->editing && !u->scroll && !u->search[0];
 }
 
 static void queue(ph_workspace *u, ph_workspace_action action, uint64_t id)
@@ -1127,7 +1146,7 @@ static void draw_file_rows(ph_workspace *u, SDL_Rect b, bool full)
             file_thumb(u, (SDL_Rect){b.x + 2, cy + 11, 44, 44}, f);
             bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
             bool cancellable = queued || (f->state == PH_TRANSFER_ACTIVE &&
-                               (f->incoming ? u->live.incoming_file[0] != 0 : u->live.active_file[0] != 0));
+                               f->id == (f->incoming ? u->live.receiving_id : u->live.sending_id));
             fitted_label(u, f->name, b.x + 58, cy + 12, b.w - right - 66 - (cancellable ? 34 : 0), 13, true,
                          u->ink);
             ph_icon_draw(u->renderer, f->incoming ? PH_ICON_RECEIVE : PH_ICON_SEND,
@@ -1206,7 +1225,7 @@ static void draw_file_detail(ph_workspace *u, SDL_Rect b)
     bool can_locate = state == PH_FILE_MISSING || state == PH_FILE_LOCATION_UNAVAILABLE;
     bool queued = !f->incoming && f->state == PH_TRANSFER_QUEUED;
     bool ongoing = queued || (f->state == PH_TRANSFER_ACTIVE &&
-                   (f->incoming ? u->live.incoming_file[0] : u->live.active_file[0]));
+                   f->id == (f->incoming ? u->live.receiving_id : u->live.sending_id));
     bool retry = !f->incoming && state == PH_FILE_PRESENT &&
                  (f->state == PH_TRANSFER_CHANGED || f->state == PH_TRANSFER_FAILED ||
                   f->state == PH_TRANSFER_PAUSED || f->state == PH_TRANSFER_CANCELED);
@@ -1388,11 +1407,14 @@ static void refresh_clipboard_search(ph_workspace *u)
 
 static bool clipboard_ready(const ph_workspace *u)
 {
-    return u->sync && (u->to_pc || u->to_phone) && u->live.connected && u->live.clipboard_available;
+    return (ph_workspace_clip_send(u) || ph_workspace_clip_receive(u)) &&
+           u->live.connected && u->live.clipboard_available;
 }
 
 static const char *clipboard_status(const ph_workspace *u, bool short_label)
 {
+    if (u->clipboard_preferences_failed)
+        return short_label ? "Paused" : clipboard_save_failure;
     if (!u->sync || (!u->to_pc && !u->to_phone))
         return short_label ? "Off" : "Clipboard sync is off";
     if (!u->live.connected)
@@ -1611,7 +1633,8 @@ static int incoming_progress(ph_workspace *u, int x, int y, int width)
     size_text(u->live.incoming_size, total);
     ph_icon_draw(u->renderer, PH_ICON_RECEIVE, (SDL_Rect){x, y + 4, 21, 21}, u->positive);
     fitted_label(u, u->live.incoming_file, x + 32, y, width - 68, 13, true, u->ink);
-    close_button(u, x + width - 28, y - 4, PH_WORKSPACE_CANCEL_RECEIVE);
+    if (u->live.receiving_id)
+        close_button_for(u, x + width - 28, y - 4, PH_WORKSPACE_CANCEL_RECEIVE, u->live.receiving_id);
     snprintf(label, sizeof label, "Receiving · %s of %s", done, total);
     text(u, label, x + 32, y + 21, width - 32, 11, false, u->muted);
     rounded(u, (SDL_Rect){x, y + 43, width, 4}, 2, u->border);
@@ -1632,7 +1655,8 @@ static int transfer_progress(ph_workspace *u, int x, int y, int width)
         fitted_label(u, u->live.active_file, x, y, width - 82, 12, true, u->ink);
         if (u->live.percent >= 0)
             text(u, progress, x + width - 76, y, 40, 11, false, u->muted);
-        close_button(u, x + width - 28, y - 7, PH_WORKSPACE_CANCEL_SEND);
+        if (u->live.sending_id)
+            close_button_for(u, x + width - 28, y - 7, PH_WORKSPACE_CANCEL_SEND, u->live.sending_id);
         rounded(u, (SDL_Rect){x, y + 23, width, 4}, 2, u->border);
         if (percent)
             rounded(u, (SDL_Rect){x, y + 23, width * percent / 100, 4}, 2, u->ink);
@@ -2829,7 +2853,8 @@ static int transfer_settings(ph_workspace *u, int x, int y, int width)
                                      PH_WORKSPACE_FOLDER, true);
     y = setting_group(u, x, y, width, "FILE STORAGE", &storage, 1);
     setting_row clipboard[] = {
-        toggle_row("Clipboard sync", "Manage synchronization permissions in the iPhone app.",
+        toggle_row("Clipboard sync", u->clipboard_preferences_failed ? clipboard_save_failure
+                   : "Share clipboard updates with your paired iPhone.",
                    UI_SYNC, u->sync),
         toggle_row("PC to iPhone", "Send clipboard updates to your iPhone.", UI_TO_PHONE, u->to_phone),
         toggle_row("iPhone to PC", "Receive clipboard updates from your iPhone.", UI_TO_PC, u->to_pc)
@@ -3217,10 +3242,11 @@ static void confirmation(ph_workspace *u)
         bool sending = u->confirm == 13, queued = u->confirm == 15;
         text(u, queued ? "Remove from the queue?" : sending ? "Cancel sending?" : "Stop receiving?", box.x + 22,
              box.y + 25, box.w - 70, 21, true, u->ink);
+        fitted_label(u, u->confirm_file, box.x + 22, box.y + 63, box.w - 44, 13, true, u->ink);
         text(u, queued    ? "It hasn't started yet and won't be sent. You can send it again any time."
                 : sending ? "What reached the iPhone is deleted. You can send it again any time."
                           : "What has arrived on this PC is deleted. Files already saved are kept.",
-             box.x + 22, box.y + 69, box.w - 44, 13, false, u->muted);
+             box.x + 22, box.y + 88, box.w - 44, 13, false, u->muted);
         button(u, (SDL_Rect){box.x + 22, box.y + 153, 164, 34},
                queued ? "Remove" : sending ? "Cancel sending" : "Stop receiving", UI_CONFIRM, 0, true, true);
         return;
@@ -3569,14 +3595,24 @@ static void activate(ph_workspace *u, ui_hit h)
     }
     /* Cancelling asks first. */
     if (a == PH_WORKSPACE_CANCEL_SEND || a == PH_WORKSPACE_CANCEL_RECEIVE || a == PH_WORKSPACE_DEQUEUE) {
+        if (!h.id)
+            return;
         u->confirm = a == PH_WORKSPACE_CANCEL_SEND ? 13 : a == PH_WORKSPACE_CANCEL_RECEIVE ? 14 : 15;
         u->confirm_id = h.id;
+        u->confirm_file[0] = 0;
+        for (size_t i = 0; i < ph_history_file_count(u->history); i++) {
+            const ph_file_entry *file = ph_history_file(u->history, i);
+            if (file->id == h.id) {
+                snprintf(u->confirm_file, sizeof u->confirm_file, "%s", file->name);
+                break;
+            }
+        }
         return;
     }
     if (a == UI_CONFIRM && (u->confirm == 13 || u->confirm == 14 || u->confirm == 15)) {
         queue(u, u->confirm == 13 ? PH_WORKSPACE_CANCEL_SEND
                  : u->confirm == 14 ? PH_WORKSPACE_CANCEL_RECEIVE : PH_WORKSPACE_DEQUEUE,
-              u->confirm == 15 ? u->confirm_id : 0);
+              u->confirm_id);
         u->confirm = 0;
         return;
     }
@@ -3793,13 +3829,22 @@ static void activate(ph_workspace *u, ui_hit h)
         return;
     }
     if (a == UI_TRAY || a == UI_NOTIFY || a == UI_SYNC || a == UI_TO_PHONE || a == UI_TO_PC) {
+        bool clipboard = a == UI_SYNC || a == UI_TO_PHONE || a == UI_TO_PC;
         bool *flag = a == UI_TRAY       ? &u->tray
                      : a == UI_NOTIFY   ? &u->notifications
                      : a == UI_SYNC     ? &u->sync
                      : a == UI_TO_PHONE ? &u->to_phone
                                         : &u->to_pc;
         *flag = !*flag;
-        save_preferences(u);
+        if (!save_preferences(u)) {
+            *flag = !*flag;
+            if (clipboard)
+                u->clipboard_preferences_failed = true;
+            snprintf(u->error, sizeof u->error, "%s", clipboard ? clipboard_save_failure
+                         : "Could not save this setting. Check local storage.");
+        } else if (clipboard) {
+            u->clipboard_preferences_failed = false;
+        }
         return;
     }
     if (a == PH_WORKSPACE_RESTART) {
@@ -4065,12 +4110,16 @@ bool ph_workspace_accessible_control(const ph_workspace *u, int index, ph_worksp
     *out = (ph_workspace_control){.bounds = h->box, .action = h->action, .item = h->id,
                                   .revision = h->revision, .focused = focused_index(u) == index};
     snprintf(out->name, sizeof out->name, "%s", h->name);
+    out->static_text = h->action == UI_STATUS_ROW;
     out->editable = h->action == UI_SEARCH || h->action == UI_EDIT_DEVICE;
     out->sensitive = h->action == UI_EDIT_DEVICE && u->confirm == 10;
     if (out->editable && !out->sensitive)
         snprintf(out->value, sizeof out->value, "%s",
                  h->action == UI_SEARCH && u->view == PH_WORKSPACE_CLIPBOARD ? u->clip_search
                  : h->action == UI_SEARCH ? u->search : u->edit_value);
+    if (out->editable)
+        out->text_cursor = u->editing && out->focused ? SDL_min(u->cursor, strlen(out->value))
+                                                     : strlen(out->value);
     size_t length = strlen(h->name);
     const char *suffix = length > 6 ? h->name + length - 6 : h->name;
     bool on = length >= 4 && !strcmp(h->name + length - 4, "(on)");
@@ -4082,14 +4131,15 @@ bool ph_workspace_accessible_control(const ph_workspace *u, int index, ph_worksp
         snprintf(out->value, sizeof out->value, "%s", u->live.code);
     else if (h->action == UI_COPY_CODE && u->confirm == 11)
         snprintf(out->value, sizeof out->value, "%s", ph_tls_fingerprint());
+    else if (h->action == UI_SYNC && u->clipboard_preferences_failed)
+        snprintf(out->value, sizeof out->value, "%s", clipboard_save_failure);
     return true;
 }
 
-#ifdef _WIN32
 bool ph_workspace_accessible_invoke(ph_workspace *u, const ph_workspace_control *control,
                                     bool focus_only, const char *value)
 {
-    if (!u || !control)
+    if (!u || !control || control->static_text || control->disabled)
         return false;
     for (int i = 0; i < u->hits_n; i++) {
         const ui_hit *h = &u->hits[i];
@@ -4116,7 +4166,6 @@ bool ph_workspace_accessible_invoke(ph_workspace *u, const ph_workspace_control 
     }
     return false;
 }
-#endif
 
 ph_workspace_action ph_workspace_take_action(ph_workspace *u, uint64_t *id)
 {

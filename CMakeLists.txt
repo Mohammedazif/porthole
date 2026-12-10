@@ -46,6 +46,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PORTHOLE_WITH_AIRPLAY)
     install(TARGETS porthole RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(PROGRAMS helpers/ble-bluez/porthole_ble.py
         DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/porthole")
+    install(FILES src/hid/hid_reports.c src/hid/hid_reports.h
+        DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/porthole")
     install(FILES packaging/linux/porthole.desktop
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     foreach(size IN ITEMS 32 48 64 128 256)
@@ -58,6 +60,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PORTHOLE_WITH_AIRPLAY)
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/porthole" RENAME UxPlay-LICENSE)
     install(FILES src/ui/fonts/LICENSE
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/porthole" RENAME Geist-LICENSE)
+    install(FILES src/ui/vendor/LICENSE.qrcodegen
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/porthole" RENAME Nayuki-QR-LICENSE)
 
     set(CPACK_GENERATOR DEB)
     set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")

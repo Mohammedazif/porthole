@@ -111,12 +111,13 @@ void ph_window_open_settings(ph_window *w);
 void ph_window_set_transfer_percent(ph_window *w, int percent);
 bool ph_window_set_active_transfer(ph_window *w, const char *line);
 void ph_window_show_transfers(ph_window *w);
-bool ph_window_take_cancel(ph_window *w);
+void ph_window_set_transfer_identity(ph_window *w, uint64_t sending_id, uint64_t receiving_id);
 
 /* Whether both the companion link and the screen-sharing listener started. */
 void ph_window_set_share_available(ph_window *w, bool available);
 void ph_window_set_clipboard_available(ph_window *w, bool available);
 void ph_window_note_received(ph_window *w, unsigned files);
+void ph_window_note_received_for(ph_window *w, const char *profile, unsigned files);
 void ph_window_open_received_history(ph_window *w);
 void ph_window_open_pairing(ph_window *w);
 void ph_window_set_pairing_status(ph_window *w, ph_origin_start_status status);
@@ -182,14 +183,18 @@ void ph_window_set_metrics(ph_window *w, const ph_metrics_snapshot *metrics,
 
 /* Uploads a YUV 4:2:0 frame and shows the `screen` part of it (the phone screen inside the
  * frame, see video/crop.h). The window is resized to fit when the screen size changes and
- * stays changed for a moment (so rotation animations don't make it jump). */
-void ph_window_present(ph_window *w, const struct AVFrame *frame, const ph_rect *screen);
+ * stays changed for a moment (so rotation animations don't make it jump). Returns true
+ * when the upload succeeds, including when a local overlay covers the live picture. */
+bool ph_window_present(ph_window *w, const struct AVFrame *frame, const ph_rect *screen);
+/* Whether the latest redraw showed the live phone picture. */
+bool ph_window_picture_presented(const ph_window *w);
 
 /* Applies pending resizes; call regularly from the event loop. */
 void ph_window_tick(ph_window *w);
 
 /* Redraws the last frame (after resize/expose) or a blank window if there is none. */
 void ph_window_redraw(ph_window *w);
+void ph_window_pump_accessibility(ph_window *w);
 
 /* Forgets the last frame and shows a blank window (e.g. when mirroring stops). */
 void ph_window_clear(ph_window *w);

@@ -12,11 +12,11 @@
  * PSCR 3 puts an 8-byte big-endian capture time in nanoseconds after the type.
  * The length still describes only the media payload. A zero length with type 4
  * explicitly ends PSCR 3, with no timestamp. The PC replies with 'E'.
- * PSCR 4 adds type 5, sent before the first frame and whenever it changes:
- * its first byte is the EXIF orientation (1 up, 3 down, 6 right, 8 left) that
- * turns the phone's screen as mounted upright. The phone places an absolute
- * pointer on its screen as mounted, so the PC undoes that turn for pointer
- * positions. Up to 15 more bytes describe the capture for the log. */
+ * PSCR 4 has two type 5 shapes. A zero length is a header-only heartbeat
+ * acknowledged with 'A'. An orientation packet has a capture timestamp and
+ * 1–16 payload bytes. Its first byte carries the EXIF orientation (1 up,
+ * 3 down, 6 right, 8 left). The PC uses the turn to map the absolute pointer
+ * to the phone as mounted. Additional bytes describe the capture. */
 #define PH_SCREEN_TURN_MAX 16u
 
 #include <stdbool.h>

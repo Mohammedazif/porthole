@@ -121,16 +121,14 @@ static bool scripted(ph_abs *a, double x1, double y1, double x2, double y2, uint
 {
     if (a->held || a->pending)
         return false; /* never script over a finger the user is holding */
-    unsigned int before = a->count;
     /* Already resting at the start (e.g. the wheel under a still mouse): press now. */
     bool settled = !a->count && a->sent_valid && !a->buttons && a->x == clamp01(x1)
                    && a->y == clamp01(y1) && now_ms >= a->moved_ms
                    && now_ms - a->moved_ms >= PH_ABS_SETTLE_MS;
-    uint64_t end = stroke(a, script_start(a, now_ms), x1, y1, x2, y2, glide_ms, hold_ms, settled);
-    if (a->count - before < 3) { /* queue full: drop the partial stroke */
-        a->count = before;
+    unsigned steps = glide_ms / PH_ABS_REPORT_MS + 2 + !settled + a->want_valid;
+    if (steps > PH_ABS_STEPS - a->count)
         return false;
-    }
+    uint64_t end = stroke(a, script_start(a, now_ms), x1, y1, x2, y2, glide_ms, hold_ms, settled);
     if (a->want_valid) /* afterwards the phone pointer goes back under the PC mouse */
         push(a, end + PH_ABS_REPORT_MS, 0, a->want_x, a->want_y);
     return true;
@@ -145,6 +143,8 @@ bool ph_abs_swipe(ph_abs *a, double x1, double y1, double x2, double y2, uint32_
 bool ph_abs_tap(ph_abs *a, double x, double y, int count, uint32_t hold_ms, uint64_t now_ms)
 {
     if (a->held || a->pending || count < 1 || count > 3)
+        return false;
+    if ((unsigned)(1 + 2 * count) > PH_ABS_STEPS - a->count)
         return false;
     uint64_t t = script_start(a, now_ms);
     push(a, t, 0, x, y);

@@ -15,6 +15,8 @@ packages=(
     libssl-dev libplist-dev libavahi-compat-libdnssd-dev
     # Video/audio decoding and the mirror window (Phase 1)
     libsdl2-dev libfreetype-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+    # Screen-reader access for the drawn desktop controls
+    libatk1.0-dev libatk-bridge2.0-dev
     # USB capture
     libusb-1.0-0-dev
     # Bluetooth mouse and keyboard helper

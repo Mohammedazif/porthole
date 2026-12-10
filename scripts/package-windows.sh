@@ -21,18 +21,25 @@ if ! git -C "$repo_root" diff --quiet || ! git -C "$repo_root" diff --cached --q
     git -C "$repo_root" diff --stat >&2
     exit 1
 fi
+source_revision=$(git -C "$repo_root" rev-parse HEAD)
+binary_revision=$(PORTHOLE_PACKAGING_BINARY="$(cygpath -aw "$binary")" +    powershell.exe -NoLogo -NoProfile -NonInteractive +        -Command '(Get-Item -LiteralPath $env:PORTHOLE_PACKAGING_BINARY).VersionInfo.Comments' | tr -d '\r')
+if [[ "$binary_revision" != "SourceRevision=$source_revision" ]]; then
+    echo 'Rebuild Porthole from this clean checkout before packaging. The executable identifies a different source revision.' >&2
+    exit 1
+fi
 mkdir -p "$package_dir/licenses" "$source_dir"
 cp "$binary" "$package_dir/porthole.exe"
 cp "$(dirname -- "$binary")/porthole-explorer.dll" "$package_dir/"
 cp "$repo_root/LICENSE" "$package_dir/LICENSE"
 cp "$repo_root/third_party/UxPlay/LICENSE" "$package_dir/licenses/UxPlay-LICENSE"
 cp "$repo_root/src/ui/fonts/LICENSE" "$package_dir/licenses/Geist-OFL-LICENSE"
+cp "$repo_root/src/ui/vendor/LICENSE.qrcodegen" "$package_dir/licenses/Nayuki-QR-LICENSE"
 cp "$repo_root/scripts/windows-firewall.ps1" "$package_dir/windows-firewall.ps1"
 helper_dir="$(dirname -- "$binary")/ble-winrt"
 if [[ -f "$helper_dir/porthole-ble-winrt.exe" ]]; then
     cp -a "$helper_dir" "$package_dir/ble-winrt"
 fi
-git -C "$repo_root" rev-parse HEAD > "$package_dir/REVISION.txt"
+printf '%s\n' "$source_revision" > "$package_dir/REVISION.txt"
 
 # Inspect every PE import recursively; never execute arbitrary dependency DLLs.
 # Each program gets its DLLs in its own folder, where Windows looks first.

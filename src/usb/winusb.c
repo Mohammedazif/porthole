@@ -4,25 +4,24 @@
 
 #include <stdio.h>
 
-int ph_usb_select_capture(const ph_usb_iface *list, int count)
+bool ph_usb_prefer_capture(const ph_usb_iface *candidate, const ph_usb_iface *best,
+                           int active_configuration)
 {
-    if (!list || count <= 0)
-        return -1;
-    int best = -1;
-    for (int i = 0; i < count; i++) {
-        const ph_usb_iface *iface = &list[i];
-        if (iface->number <= 0)
-            continue;
-        if (iface->cls != PH_USB_VENDOR_CLASS)
-            continue;
-        if (!iface->bulk_in)
-            continue;
-        if (iface->in_ep == PH_USB_NOT_SCREEN_EP)
-            continue;
-        if (iface->number >= best)
-            best = iface->number;
+    if (!candidate || candidate->configuration <= 0 || candidate->number <= 0 ||
+        candidate->cls != PH_USB_VENDOR_CLASS ||
+        candidate->in_ep <= 0x80 || candidate->in_ep > 0x8f ||
+        candidate->out_ep <= 0 || candidate->out_ep > 0x0f)
+        return false;
+    if (!best || candidate->number != best->number)
+        return !best || candidate->number > best->number;
+    if (candidate->configuration != best->configuration) {
+        if (candidate->configuration == active_configuration)
+            return true;
+        if (best->configuration == active_configuration)
+            return false;
+        return candidate->configuration < best->configuration;
     }
-    return best;
+    return candidate->alternate < best->alternate;
 }
 
 int ph_usb_winusb_inf(char *out, size_t out_len, int vid, int pid, int iface)

@@ -20,7 +20,7 @@ typedef struct ph_inbox ph_inbox;
 typedef struct ph_inbox_item {
     char id[33], name[96], path[1024], message[128];
     char digest[65];
-    uint64_t bytes, total;
+    uint64_t bytes, total, batch;
     /* CANCELED: the person cancelled it on the iPhone; what arrived is gone. */
     enum { PH_INBOX_RECEIVING, PH_INBOX_INTERRUPTED, PH_INBOX_STORED, PH_INBOX_CANCELED } state;
 } ph_inbox_item;
@@ -37,7 +37,7 @@ typedef struct ph_inbox_callbacks {
     bool (*allow)(void *user, const char *address);
     bool (*authorize)(void *user, const char *ticket);
     bool (*profile)(void *user, const char *ticket, char out[65]);
-    void (*progress)(void *user, int done, int total);
+    void (*progress)(void *user, uint64_t batch, int done, int total);
     void (*item)(void *user, const ph_inbox_item *item);
     void (*saved)(void *user, const char *path); /* already in the receive folder */
     /* A finished legacy batch: each saved file's final path, one per line. */
@@ -55,8 +55,10 @@ ph_inbox *ph_inbox_start(const char *dir, const ph_inbox_callbacks *callbacks);
 /* While the screen is shared, files from the iPhone are read no faster than
  * 12 MB/s, so the picture keeps its share of the Wi-Fi. */
 void ph_inbox_screen_shared(ph_inbox *inbox, bool shared);
-/* Stops the batch arriving now, as the person asked: what arrived is deleted. */
-void ph_inbox_cancel(ph_inbox *inbox);
+uint64_t ph_inbox_active_batch(ph_inbox *inbox);
+/* Stops the named batch and deletes its incomplete file. A file ID limits a
+ * history action to the displayed file. NULL stops from a confirmed batch card. */
+bool ph_inbox_cancel_batch(ph_inbox *inbox, uint64_t batch, const char *file_id);
 void ph_inbox_disconnect(ph_inbox *inbox);
 void ph_inbox_stop(ph_inbox *inbox);
 
@@ -69,7 +71,7 @@ int ph_inbox_parse_hello(const char *line);
  * "READY <id>" or "NOTREADY <id> <folder|space>" and saves nothing. */
 bool ph_inbox_parse_probe(const char *line, char id[17]);
 /* Whether a file could be saved now. May touch the disk: not for the UI thread. */
-ph_inbox_folder ph_inbox_folder_ready(void);
+ph_inbox_folder ph_inbox_folder_ready(const ph_inbox *inbox);
 /* True while an authorized batch is being served. */
 bool ph_inbox_receiving(ph_inbox *inbox);
 

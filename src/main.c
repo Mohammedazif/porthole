@@ -8,6 +8,9 @@
 #include "core/upath.h"
 #include "core/version.h"
 #include "files/places.h"
+#if defined(_WIN32) && defined(PH_USB_HAVE_LIBUSB)
+#include "usb/capture.h"
+#endif
 
 #ifdef PORTHOLE_HAVE_AIRPLAY
 #include <SDL.h>
@@ -43,12 +46,16 @@ static void print_usage(FILE *out, const char *argv0)
             "      --pin          Require a 4-digit PIN the first time a device connects\n"
             "      --four-k       Advertise a 3840x2160 H.264 or H.265 picture\n"
             "      --audio-delay MS  Shift PC audio relative to the picture (-500..500)\n"
-            "      --precise-touch HOST:PORT  Optional WebDriverAgent taps (off by default)\n"
+            "      --precise-touch HOST:PORT  Optional WebDriverAgent taps with relative pointer mode\n"
             "      --autostart    Write a Linux autostart entry for this executable\n"
 #ifdef _WIN32
             "      --start-in-tray  Start in the Windows notification area\n"
 #endif
-            "      --no-usb       Leave a plugged-in iPhone on its normal USB driver\n"
+            "      --usb          Opt in to experimental USB screen capture\n"
+            "      --no-usb       Leave connected devices on their normal drivers (default)\n"
+#if defined(_WIN32) && defined(PH_USB_HAVE_LIBUSB)
+            "      --write-winusb-inf PATH  Generate an INF for the USB screen interface and exit\n"
+#endif
             "      --ble-helper PATH  Bluetooth helper (Windows executable or Linux Python script)\n"
             "      --send FILE...  Send files to the iPhone through the Porthole already open\n"
             "      --debug       Log AirPlay protocol details\n"
@@ -67,7 +74,7 @@ static void print_usage(FILE *out, const char *argv0)
             "F1 help; F2 guided setup; F3 local timing diagnostics; F6 next device;\n"
             "F8 save a PNG; F9 start or stop an H.264 recording.\n"
             "Drag a fullscreen photo off the window to take its file.\n"
-            "A plugged-in iPhone becomes the picture after its first USB keyframe.\n"
+            "With --usb, a plugged-in iPhone becomes the picture after its first USB keyframe.\n"
             "Unplugging returns to Wi-Fi when a Wi-Fi frame arrived within 500 ms.\n",
             argv0, PORTHOLE_NAME);
 }
@@ -140,7 +147,7 @@ int main(int argc, char **argv)
 #endif
     bool audio = true;
     bool diagnostics = false, setup = false, auto_setup = false;
-    bool pin_required = false, four_k = false, autostart = false, usb = true;
+    bool pin_required = false, four_k = false, autostart = false, usb = false;
     bool start_in_tray = false;
     bool absolute_pointer = true; /* both Bluetooth helpers publish the absolute mouse */
     bool pointer_chosen = false;
@@ -195,8 +202,22 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "--start-in-tray")) {
             start_in_tray = true;
 #endif
+        } else if (!strcmp(arg, "--usb")) {
+            usb = true;
         } else if (!strcmp(arg, "--no-usb")) {
             usb = false;
+#if defined(_WIN32) && defined(PH_USB_HAVE_LIBUSB)
+        } else if (!strcmp(arg, "--write-winusb-inf")) {
+            if (argc != 3 || i != 1 || !argv[2][0]) {
+                fprintf(stderr, "Usage: %s --write-winusb-inf PATH\n", argv[0]);
+                return 2;
+            }
+            if (ph_usb_write_winusb_inf(argv[2]) != 0) {
+                fprintf(stderr, "%s: could not find a USB screen interface or write the INF\n", argv[0]);
+                return 1;
+            }
+            return 0;
+#endif
         } else if (!strcmp(arg, "--audio-delay")) {
             char *end = NULL;
             long delay;
@@ -238,7 +259,13 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!pointer_chosen) {
+    if (precise_touch) {
+        if (pointer_chosen && absolute_pointer) {
+            fprintf(stderr, "%s: --precise-touch requires relative pointer mode\n", argv[0]);
+            return 2;
+        }
+        absolute_pointer = false;
+    } else if (!pointer_chosen) {
         char mode[32];
         if (ph_config_read_line("pointer-mode", mode, sizeof mode)) {
             if (!strcmp(mode, "relative"))

@@ -129,7 +129,11 @@ void ph_window_set_transfer_percent(ph_window *w, int percent) { (void)w; (void)
 bool ph_window_set_active_transfer(ph_window *w, const char *line)
 { (void)w; (void)line; return false; }
 void ph_window_show_transfers(ph_window *w) { (void)w; }
-bool ph_window_take_cancel(ph_window *w) { (void)w; return false; }
+void ph_window_set_transfer_identity(ph_window *w, uint64_t sending, uint64_t receiving)
+{ (void)w; (void)sending; (void)receiving; }
+void ph_window_pump_accessibility(ph_window *w) { (void)w; }
+void ph_window_note_received_for(ph_window *w, const char *profile, unsigned files)
+{ (void)w; (void)profile; (void)files; }
 
 void ph_decoder_limit_edge(ph_decoder *d, int long_edge) { (void)d, (void)long_edge; }
 ph_drag_ghost *ph_drag_ghost_create(void) { return NULL; }
@@ -243,10 +247,12 @@ void ph_window_tick(ph_window *w)
         quit();
 }
 
-void ph_window_present(ph_window *w, const struct AVFrame *frame, const ph_rect *screen)
+bool ph_window_present(ph_window *w, const struct AVFrame *frame, const ph_rect *screen)
 {
     (void)w, (void)frame, (void)screen;
+    return true;
 }
+bool ph_window_picture_presented(const ph_window *w) { (void)w; return true; }
 void ph_window_redraw(ph_window *w) { (void)w; }
 void ph_window_clear(ph_window *w) { (void)w; }
 unsigned int ph_window_id(const ph_window *w) { (void)w; return 1; }

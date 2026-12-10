@@ -61,6 +61,25 @@ int wmain(int argc, wchar_t **argv)
         Sleep(INFINITE);
         return 0;
     }
+    if (!wcscmp(mode, L"stop-signal")) {
+        wchar_t text[32], *end = NULL;
+        DWORD chars = GetEnvironmentVariableW(L"PORTHOLE_HID_STOP_HANDLE", text,
+                                               sizeof text / sizeof text[0]);
+        if (!chars || chars >= sizeof text / sizeof text[0])
+            return 6;
+        HANDLE stop = (HANDLE)(uintptr_t)wcstoull(text, &end, 16);
+        if (*end || WaitForSingleObject(stop, 0) != WAIT_TIMEOUT || SetEvent(stop) ||
+            GetLastError() != ERROR_ACCESS_DENIED)
+            return 7;
+        puts("stop event ready");
+        fflush(stdout);
+        DWORD stopped = WaitForSingleObject(stop, 3000);
+        CloseHandle(stop);
+        if (stopped != WAIT_OBJECT_0)
+            return 8;
+        puts("stop signaled");
+        return 0;
+    }
     if (!wcscmp(mode, L"closed-output")) {
         CloseHandle(GetStdHandle(STD_OUTPUT_HANDLE));
         Sleep(INFINITE);

@@ -4,23 +4,22 @@
 /* Picks the QuickTime bulk interface and writes a WinUSB INF for that
  * interface only. No Win32 calls, so this compiles on Linux. */
 
-#include <stdbool.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 typedef struct ph_usb_iface {
+    int configuration;
     int number;
+    int alternate;
     int cls;
-    int subclass;
-    int protocol;
     int in_ep;
     int out_ep;
-    bool bulk_in;
 } ph_usb_iface;
 
-/* Interface number of the vendor-class bulk IN interface to claim, or -1.
- * Skips interface 0 and a bulk IN endpoint address of 0xFD. The highest
- * matching interface number wins. */
-int ph_usb_select_capture(const ph_usb_iface *list, int count);
+/* Prefer higher vendor interface numbers with both bulk endpoint directions.
+ * Break ties by active configuration, configuration number, then alternate. */
+bool ph_usb_prefer_capture(const ph_usb_iface *candidate, const ph_usb_iface *best,
+                           int active_configuration);
 
 /* INF text binding WinUSB to USB\VID_xxxx&PID_xxxx&MI_xx. Returns 0, or -1
  * if the buffer is too small or the arguments are out of range. */

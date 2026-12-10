@@ -95,7 +95,8 @@ struct ph_transfer_card {
     int partial_of;   /* the batch stopped: item_count of this many arrived */
     /* While receiving: Cancel, then Stop receiving / Keep to confirm. */
     SDL_Rect cancel_r, keep_r;
-    bool hot_cancel, hot_keep, confirming, cancel_requested;
+    bool hot_cancel, hot_keep, confirming;
+    uint64_t receive_batch, cancel_batch;
     bool put_away; /* closed while this batch arrives: it stays away until the batch ends */
     SDL_Rect open_r, show_r, close_r;
 };
@@ -287,7 +288,7 @@ static int list_rows(const ph_transfer_card *c)
 
 static bool can_cancel(const ph_transfer_card *c)
 {
-    return c->batch && !c->received && c->total > 0;
+    return c->receive_batch && c->batch && !c->received && c->total > 0;
 }
 
 static int wanted_height(const ph_transfer_card *c)
@@ -751,6 +752,19 @@ void ph_transfer_card_place(ph_transfer_card *c, const char *place)
     c->dirty = true;
 }
 
+void ph_transfer_card_set_receive_batch(ph_transfer_card *c, uint64_t batch)
+{
+    if (!c || c->receive_batch == batch)
+        return;
+    c->receive_batch = batch;
+    if (batch)
+        c->batch = false; /* The following receiving event starts this batch's card. */
+    c->confirming = false;
+    c->dirty = true;
+    fit_height(c);
+    layout_buttons(c);
+}
+
 void ph_transfer_card_show(ph_transfer_card *c, const char *path, int done, int total,
                            bool can_show, Uint64 now)
 {
@@ -764,6 +778,7 @@ void ph_transfer_card_show(ph_transfer_card *c, const char *path, int done, int 
     if (path && path[0] && strcmp(path, c->path) == 0)
         same_path = true;
     c->batch = false;
+    ph_transfer_card_set_receive_batch(c, 0);
     c->item_count = 0;
     c->expanded = false;
     if (path && path[0]) {
@@ -835,6 +850,7 @@ void ph_transfer_card_receiving(ph_transfer_card *c, const char *name, unsigned 
         c->check_at = 0;
         c->path[0] = 0;
         c->name[0] = 0;
+        c->current[0] = 0;
     }
     if (name && name[0])
         snprintf(c->current, sizeof c->current, "%s", name);
@@ -922,12 +938,13 @@ void ph_transfer_card_stop_receiving(ph_transfer_card *c, Uint64 now)
     PH_LOGI("transfer: received %d of %d items; the iPhone stopped", c->item_count, c->partial_of);
 }
 
-bool ph_transfer_card_take_cancel(ph_transfer_card *c)
+uint64_t ph_transfer_card_take_cancel(ph_transfer_card *c)
 {
-    if (!c || !c->cancel_requested)
-        return false;
-    c->cancel_requested = false;
-    return true;
+    if (!c)
+        return 0;
+    uint64_t batch = c->cancel_batch;
+    c->cancel_batch = 0;
+    return batch;
 }
 
 void ph_transfer_card_tick(ph_transfer_card *c, Uint64 now)
@@ -1066,7 +1083,7 @@ bool ph_transfer_card_event(ph_transfer_card *c, const SDL_Event *event, Uint64 
         if (cancel || keep) {
             /* Cancel asks first; Stop receiving? confirms. */
             if (cancel && c->confirming)
-                c->cancel_requested = true;
+                c->cancel_batch = c->receive_batch;
             c->confirming = cancel && !c->confirming;
             c->dirty = true;
             paint(c, now);

@@ -18,16 +18,22 @@ spec.loader.exec_module(ble)
 
 class SenderTests(unittest.TestCase):
     def test_repeated_final_neutral_reports_continue_after_teardown_errors(self):
-        reports = {kind: Mock() for kind in (1, 2, 3)}
+        reports = {kind: Mock() for kind in (1, 2, 3, 4)}
         reports[1].notify.side_effect = ble.dbus.exceptions.DBusException('radio removed')
         reports[2].notify.side_effect = ble.dbus.exceptions.DBusException('provider gone')
         with patch.object(ble, 'log') as log:
             ble.release_reports(reports)
             ble.release_reports(reports)
-        for kind, size in ((1, 8), (2, 7), (3, 2)):
+        for kind, size in ((1, 8), (2, 7), (3, 2), (4, 6)):
             self.assertEqual([call.args for call in reports[kind].notify.call_args_list],
                              [(bytes(size),), (bytes(size),)])
         self.assertEqual(log.call_count, 4)
+
+    def test_hid_notifications_do_not_change_the_readable_report(self):
+        report = SimpleNamespace(value=bytes(8), PropertiesChanged=Mock())
+        ble.Characteristic.notify(report, b"\0\0\x04" + bytes(5))
+        self.assertEqual(report.value, bytes(8))
+        report.PropertiesChanged.assert_called_once()
 
     def test_mouse_alone_cannot_mark_composite_input_ready(self):
         reports = {kind: Mock(subscribed_at=0.0) for kind in (1, 2, 3)}
@@ -252,7 +258,7 @@ class ConnectionTests(unittest.TestCase):
             and h.manager.GetManagedObjects.called
             and callable(h.application.on_device))
         h.bus.get_object.side_effect = lambda service, path: path
-        h.manager.GetManagedObjects.side_effect = lambda: h.objects
+        h.manager.GetManagedObjects.side_effect = lambda **kwargs: h.objects
         h.properties.Get.return_value = True
 
         def properties_for(path):
@@ -466,9 +472,10 @@ class ConnectionTests(unittest.TestCase):
         self.run_helper(scenario)
 
     def test_stop_notify_invalidates_the_subscription(self):
-        report = SimpleNamespace(subscribed_at=10.0)
+        report = SimpleNamespace(subscribed_at=10.0, on_subscribe=Mock())
         ble.Characteristic.StopNotify(report)
         self.assertEqual(report.subscribed_at, 0.0)
+        report.on_subscribe.assert_called_once()
 
     def test_initial_unknown_private_client_is_identified_by_our_gatt_read(self):
         def scenario(h):
@@ -486,6 +493,8 @@ class ConnectionTests(unittest.TestCase):
             h.device.Disconnect.assert_not_called()
             h.gatt.UnregisterApplication.assert_not_called()
             h.subscribe(12.0)
+            self.assertNotIn(('subscribed',), [call.args for call in h.emit.call_args_list])
+            h.added(path, {'Connected': True, 'Paired': True, 'Bonded': True})
             h.emit.assert_any_call('subscribed')
         self.run_helper(scenario)
 
@@ -511,7 +520,7 @@ class ConnectionTests(unittest.TestCase):
     def test_early_cccds_are_reconciled_when_unknown_client_is_identified_later(self):
         def scenario(h):
             path = '/adapter/dev_PRIVATE'
-            h.added(path, {'Connected': True, 'Paired': False, 'Bonded': False, 'Trusted': False})
+            h.added(path, {'Connected': True, 'Paired': True, 'Bonded': True, 'Trusted': False})
             h.subscribe(11.0)  # No Device1 Connected delta or identifying read yet.
             self.assertNotIn(('subscribed',), [call.args for call in h.emit.call_args_list])
             h.clock.return_value = 20.0
@@ -614,6 +623,36 @@ class ConnectionTests(unittest.TestCase):
                                            'Bonded': True, 'Trusted': True})
             self.assertTrue(all(report.subscribed_at == 0 for report in h.reports.values()))
             self.assertNotIn(('subscribed',), [call.args for call in h.emit.call_args_list])
+            h.loop.quit.assert_called_once()
+        self.run_helper(scenario)
+
+    def test_dispatch_waits_for_an_exclusive_owner_and_retires_the_old_epoch(self):
+        def scenario(h):
+            h.added('/adapter/dev_PHONE', {'Connected': True, 'Icon': 'phone',
+                                          'Bonded': True, 'Trusted': True})
+            h.subscribe(11.0)
+            arguments = next(call.kwargs['kwargs'] for call in h.threads.call_args_list
+                             if call.kwargs.get('target') == ble.sender)
+            epoch = arguments['forwarding_epoch']()
+            self.assertIsNotNone(epoch)
+            report = h.reports[ble.FRAME_KEYBOARD]
+            report_bytes = bytes(8)
+            arguments['send_report'](report, report_bytes, epoch)
+            report.notify.assert_called_once_with(report_bytes)
+
+            # The adapter snapshot can change before its event reaches GLib.
+            h.objects['/adapter/dev_HEADSET'] = {ble.DEVICE_IFACE: {'Connected': True}}
+            arguments['send_report'](report, report_bytes, epoch)
+            report.notify.assert_called_once()
+            self.assertIsNone(arguments['forwarding_epoch']())
+            h.event(False, '/adapter/dev_HEADSET')
+            h.fire(next(timer for timer in h.timers if timer[0] == 500))
+            h.registered()
+            h.subscribe(12.0)
+            self.assertNotEqual(arguments['forwarding_epoch'](), epoch)
+            self.assertIsNotNone(arguments['forwarding_epoch']())
+            arguments['send_report'](report, report_bytes, epoch)
+            report.notify.assert_called_once()
         self.run_helper(scenario)
 
     def test_removing_the_active_device_invalidates_its_cached_subscriptions(self):
@@ -849,6 +888,8 @@ class ConnectionTests(unittest.TestCase):
 
     def test_teardown_attempts_all_neutrals_and_remaining_unregisters_after_errors(self):
         def scenario(h):
+            h.event(True)
+            h.subscribe(11.0)
             h.reports[1].notify.side_effect = ble.dbus.exceptions.DBusException('lost keyboard')
             h.reports[2].notify.side_effect = ble.dbus.exceptions.DBusException('lost mouse')
             h.gatt.UnregisterApplication.side_effect = ble.dbus.exceptions.DBusException('radio removed')

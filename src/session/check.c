@@ -1,4 +1,5 @@
 #include "session/check.h"
+#include "core/log.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -25,6 +26,9 @@ static ph_check_next restart_for(ph_check_source source)
                                              : PH_CHECK_NEXT_RESTART_SHARING;
 }
 
+static void set(ph_check_row *row, ph_check_level level, ph_check_next next,
+                const char *format, ...) PH_PRINTF_FMT(4, 5);
+
 static void set(ph_check_row *row, ph_check_level level, ph_check_next next, const char *format, ...)
 {
     va_list args;
@@ -46,9 +50,10 @@ static void phone_row(const ph_check_snapshot *s, ph_check_row *row)
         set(row, PH_CHECK_FAIL, PH_CHECK_NEXT_RETRY_PAIRING, "Pairing unavailable on this PC");
     else if (!s->paired)
         set(row, PH_CHECK_FAIL, PH_CHECK_NEXT_SHOW_CODE, "No iPhone paired");
+    else if (s->connected && s->phone_name[0])
+        set(row, PH_CHECK_OK, PH_CHECK_NEXT_NONE, "Connected · %s", s->phone_name);
     else if (s->connected)
-        set(row, PH_CHECK_OK, PH_CHECK_NEXT_NONE, s->phone_name[0] ? "Connected · %s" : "Connected",
-            s->phone_name);
+        set(row, PH_CHECK_OK, PH_CHECK_NEXT_NONE, "Connected");
     else if (s->reconnecting)
         set(row, PH_CHECK_WAIT, PH_CHECK_NEXT_NONE, "Reconnecting…");
     else
@@ -362,6 +367,8 @@ typedef struct report {
     bool overflow;
 } report;
 
+static void put(report *r, const char *format, ...) PH_PRINTF_FMT(2, 3);
+
 static void put(report *r, const char *format, ...)
 {
     va_list args;
@@ -496,6 +503,7 @@ ph_check_files ph_check_parse_word(const char *word)
 
 bool ph_check_probe_answer(ph_check_probe *p, const char *line, uint64_t now)
 {
+    ph_check_probe_tick(p, now);
     char id[17], receive[16], send[16], extra;
     if (!p->running || !line ||
         sscanf(line, "CHECK %16s RECEIVE %15s SEND %15s %c", id, receive, send, &extra) != 3 ||

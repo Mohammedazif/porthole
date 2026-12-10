@@ -598,6 +598,7 @@ internal sealed class WinRtHidPeripheral : IReportNotifier, IAsyncDisposable
         {
             lock (stateLock)
             {
+                if (ct.IsCancellationRequested) return false;
                 if (activePeer == token.Peer && gate.IsCurrent(token)) DropPeerLocked();
             }
             log($"{kind} notification failed: {e.Message}");
@@ -605,7 +606,7 @@ internal sealed class WinRtHidPeripheral : IReportNotifier, IAsyncDisposable
         }
         lock (stateLock)
         {
-            if (closing || retiring || pipeLifetime.RestartRequired || !gate.IsCurrent(token)
+            if (ct.IsCancellationRequested || closing || retiring || pipeLifetime.RestartRequired || !gate.IsCurrent(token)
                 || activePeer != token.Peer || !IsCapturedTargetRegisteredLocked(target)) return false;
             if (result.Status != GattCommunicationStatus.Success)
             {

@@ -131,18 +131,19 @@ static void test_png_rect(void)
         }
     uint8_t *whole = NULL, *part = NULL;
     size_t whole_len = 0, part_len = 0;
+    const int crop_x = 26, crop_y = 18, crop_width = 20, crop_height = 16;
     CHECK(ph_shot_png_rect(frame, 0, 0, 64, 48, &whole, &whole_len) == 0);
-    CHECK(ph_shot_png_rect(frame, 34, 26, 20, 16, &part, &part_len) == 0);
-    CHECK(be32(part + 16) == 20 && be32(part + 20) == 16);
+    CHECK(ph_shot_png_rect(frame, crop_x, crop_y, crop_width, crop_height, &part, &part_len) == 0);
+    CHECK(be32(part + 16) == (uint32_t)crop_width && be32(part + 20) == (uint32_t)crop_height);
     AVFrame *a = decode_png(whole, whole_len), *b = decode_png(part, part_len);
-    CHECK(b->width == 20 && b->height == 16);
-    for (int y = 0; y < 16; y++)
-        for (int x = 0; x < 20; x++)
-            for (int c = 0; c < 3; c++)
-                CHECK(b->data[0][y * b->linesize[0] + x * 3 + c] ==
-                      a->data[0][(y + 26) * a->linesize[0] + (x + 34) * 3 + c]);
-    /* The bottom-right quadrant is not the top-left one. */
-    CHECK(memcmp(b->data[0], a->data[0], 3) != 0);
+    CHECK(b->width == crop_width && b->height == crop_height);
+    for (int y = 0; y < crop_height; y++)
+        CHECK(memcmp(b->data[0] + y * b->linesize[0],
+                     a->data[0] + (y + crop_y) * a->linesize[0] + crop_x * 3,
+                     (size_t)crop_width * 3) == 0);
+    /* The crop crosses both quadrant boundaries. */
+    CHECK(memcmp(b->data[0], b->data[0] + (crop_height - 1) * b->linesize[0], 3) != 0);
+    CHECK(memcmp(b->data[0], b->data[0] + (crop_width - 1) * 3, 3) != 0);
     av_frame_free(&a);
     av_frame_free(&b);
     free(whole);

@@ -21,6 +21,8 @@ typedef struct capture {
     size_t len;
     int calls;
     int fail;
+    ph_wda *wda;
+    const char *session_reply;
 } capture;
 
 static int capture_send(void *user, const uint8_t *data, size_t len)
@@ -33,6 +35,8 @@ static int capture_send(void *user, const uint8_t *data, size_t len)
     memcpy(cap->data, data, len);
     cap->data[len] = '\0';
     cap->len = len;
+    if (cap->session_reply && !strncmp(cap->data, "POST /session ", sizeof "POST /session " - 1))
+        ph_wda_note_response(cap->wda, cap->session_reply);
     return 0;
 }
 
@@ -72,12 +76,18 @@ int main(void)
     ph_wda *wda;
     const char *body;
     int calls;
+    int port;
+    char host[256];
 
     memset(&cap, 0, sizeof cap);
+    CHECK(!ph_wda_parse_endpoint("[::1]:8102", host, sizeof host, &port));
+    CHECK(!strcmp(host, "::1") && port == 8102);
+    CHECK(ph_wda_parse_endpoint("localhost:65536", host, sizeof host, &port) == -1);
     CHECK(ph_wda_create(NULL, 8100) == NULL);
     CHECK(ph_wda_create("", 8100) == NULL);
     wda = ph_wda_create("127.0.0.1", 8100);
     CHECK(wda);
+    cap.wda = wda;
     ph_wda_set_send(wda, capture_send, &cap);
 
     CHECK(ph_wda_tap(wda, 12, 34) == -1);
@@ -87,7 +97,7 @@ int main(void)
     CHECK(ph_wda_note_response(wda, "{\"value\":{}}") == -1);
     CHECK(ph_wda_tap(wda, 1, 1) == -1);
 
-    CHECK(ph_wda_create_session(wda) == 0);
+    CHECK(ph_wda_create_session(wda) == -1);
     CHECK(cap.calls == 1);
     CHECK(strstr(cap.data, "POST /session HTTP/1.1\r\n"));
     CHECK(strstr(cap.data, "Host: 127.0.0.1:8100\r\n"));
@@ -96,7 +106,10 @@ int main(void)
     body = strstr(cap.data, "\r\n\r\n");
     CHECK(body && strcmp(body + 4, "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\"}}}") == 0);
 
-    CHECK(ph_wda_note_response(wda, "HTTP/1.1 200 OK\r\n\r\n{\"value\":{},\"sessionId\":\"sess-1\"}") == 0);
+    CHECK(ph_wda_note_response(wda, "{\"sessionId\":\"incomplete\"") == -1);
+    CHECK(ph_wda_tap(wda, 1, 1) == -1);
+    cap.session_reply = "{\"value\": { \"sessionId\": \"sess-1\" }}";
+    CHECK(ph_wda_create_session(wda) == 0);
 
     CHECK(ph_wda_tap(wda, 12, 34) == 0);
     CHECK(strstr(cap.data, "POST /session/sess-1/wda/tap HTTP/1.1\r\n"));

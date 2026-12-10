@@ -136,6 +136,88 @@ internal static class Program
         Check(reports.Count(Nonzero) == 2 && reports.TakeLast(3).All(n => !Nonzero(n)), "Key/consumer drain or releases were lost.");
     }
 
+    private static async Task DesktopStopDiscardsQueuedInput()
+    {
+        bool previousAbsolute = HidDescriptor.Absolute;
+        try
+        {
+            await CheckDesktopCutoff(parentSignals: true);
+            await CheckDesktopCutoff(parentSignals: false);
+        }
+        finally { HidDescriptor.Absolute = previousAbsolute; }
+    }
+
+    private static async Task CheckDesktopCutoff(bool parentSignals)
+    {
+        HidDescriptor.Absolute = !parentSignals;
+        using var f = new Fixture();
+        using var input = new PushStream();
+        using var stop = new ManualResetEvent(false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var blockedKey = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blockedMotion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishKeyRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int stopping = 0, lateAudio = 0;
+        f.Notifier.BeforeSend = async (_, kind, bytes, ct) =>
+        {
+            if (kind == ReportKind.Keyboard && bytes[2] == 5)
+            {
+                blockedKey.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            if (kind == ReportKind.Mouse && bytes[1] == 7)
+            {
+                blockedMotion.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            if (kind == ReportKind.Keyboard && bytes.All(b => b == 0) && Volatile.Read(ref stopping) == 1)
+            {
+                releasing.TrySetResult();
+                await finishKeyRelease.Task.WaitAsync(ct);
+            }
+            return true;
+        };
+        var options = new RunnerOptions { DiscardInputOnEof = true, MotionCapacity = 2, KeyCapacity = 1 };
+        var runner = new ProtocolRunner(f.Gate, f.Notifier, f.Status.Enqueue, f.Clock, options, () => stop.WaitOne(0));
+        runner.PhoneAudio = enable =>
+        {
+            if (enable) Interlocked.Increment(ref lateAudio);
+            else queued.TrySetResult();
+        };
+        Task running = runner.RunAsync(input, timeout.Token);
+
+        input.Push(Join(Key(4), parentSignals ? Frame(2, 1, 0, 0, 0, 0, 0, 0) : Abs(1, 0), Sync(70)));
+        await Until(() => f.Status.Contains("sync 70") && f.Notifier.Sent.Count(Nonzero) == 2);
+        input.Push(Join(Key(5), parentSignals ? Mouse(7) : Abs(1, 7)));
+        await Task.WhenAll(blockedKey.Task, blockedMotion.Task).WaitAsync(timeout.Token);
+        input.Push(Join(Key(6), parentSignals ? Mouse(9) : Abs(1, 9), Sync(71), Frame(19, 0)));
+        await queued.Task.WaitAsync(timeout.Token);
+
+        Volatile.Write(ref stopping, 1);
+        if (parentSignals)
+        {
+            stop.Set();
+            // The reader sees the stop even before the parent wait continuation cancels it.
+            input.Push(Frame(19, 1));
+        }
+        else input.Complete();
+        await releasing.Task.WaitAsync(timeout.Token);
+        await Until(() => f.Notifier.Sent.Count(n => n.Kind != ReportKind.Keyboard && !Nonzero(n)) == 4);
+        finishKeyRelease.TrySetResult();
+        await running.WaitAsync(timeout.Token);
+
+        var sent = f.Notifier.Sent.ToArray();
+        var kinds = Enum.GetValues<ReportKind>();
+        var releases = sent.TakeLast(kinds.Length).ToArray();
+        Check(sent.Count(Nonzero) == 2 && !f.Status.Contains("sync 71") && lateAudio == 0,
+            "Desktop stop sent pending input, acknowledged a discarded fence, or enabled phone audio.");
+        Check(releases.Select(n => n.Kind).Order().SequenceEqual(kinds) && releases.All(n =>
+            n.Token.Peer == f.Peer && n.Value.Length == HidDescriptor.GetReportLength(n.Kind) && !Nonzero(n)),
+            "Desktop stop did not release every report on the original peer.");
+    }
+
     private static Task AdvertisingStartup()
     {
         var transient = new AdvertisingStartupState();
@@ -371,6 +453,7 @@ internal static class Program
             ("advertising startup transitions", AdvertisingStartup),
             ("raw session observation and late activation", RawSessionTests.Run),
             ("empty fence, priming and EOF releases", EmptyFenceAndEof), ("motion order and pacing", PacingAndOrder),
+            ("desktop stop discards full input queues before neutral release", DesktopStopDiscardsQueuedInput),
             ("independent keyboard lane", IndependentLanes), ("dispatch ACK and failure", AwaitDispatchAndFailure),
             ("queued epoch/client isolation", EpochIsolation), ("invalid input and bounded queues", BadInputAndOverflow),
             ("phone audio setting", PhoneAudio),

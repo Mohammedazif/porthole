@@ -1,5 +1,8 @@
 #include "files/thumbs.h"
 
+#include "core/metrics.h"
+#include "core/upath.h"
+
 #include <ctype.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -32,7 +35,8 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     pthread_t thread;
-    bool running, stop;
+    bool running;
+    atomic_bool stop;
     uint64_t clock;
     job jobs[JOBS];
 } T = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
@@ -93,13 +97,15 @@ static uint8_t *shell_picture(const char *path, int side, int *width, int *heigh
     SIZE size = {side, side};
     HBITMAP bitmap = NULL;
     HRESULT hr = IShellItemImageFactory_GetImage(factory, size,
-                                                 SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &bitmap);
+                                                 SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK |
+                                                 SIIGBF_INCACHEONLY, &bitmap);
     IShellItemImageFactory_Release(factory);
     if (FAILED(hr) || !bitmap)
         return NULL;
     BITMAP info;
     uint8_t *pixels = NULL;
-    if (GetObject(bitmap, sizeof info, &info) && info.bmWidth > 0 && info.bmHeight > 0) {
+    if (GetObject(bitmap, sizeof info, &info) && info.bmWidth > 0 && info.bmHeight > 0 &&
+        info.bmWidth <= 4096 && info.bmHeight <= 4096) {
         int w = info.bmWidth, h = info.bmHeight;
         BITMAPINFO bi = {0};
         bi.bmiHeader.biSize = sizeof bi.bmiHeader;
@@ -152,8 +158,14 @@ static int rotation_of(const AVStream *st)
     return angle != angle ? 0 : (int)(angle < 0 ? angle - 0.5 : angle + 0.5);
 }
 
+static int stop_thumbnail(void *user)
+{
+    const uint64_t *deadline = user;
+    return atomic_load(&T.stop) || ph_metrics_now_ms() >= *deadline;
+}
+
 static uint8_t *decode_frame(AVFormatContext *fmt, int stream, const AVCodec *codec, int side,
-                             double duration, int *width, int *height)
+                             double duration, uint64_t *deadline, int *width, int *height)
 {
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     AVPacket *packet = av_packet_alloc();
@@ -163,6 +175,7 @@ static uint8_t *decode_frame(AVFormatContext *fmt, int stream, const AVCodec *co
         avcodec_parameters_to_context(ctx, fmt->streams[stream]->codecpar) < 0)
         goto out;
     ctx->thread_count = 1;
+    ctx->max_pixels = INT64_C(64) * 1024 * 1024;
     if (avcodec_open2(ctx, codec, NULL) < 0)
         goto out;
     /* A frame a little way in, past fades from black. */
@@ -171,12 +184,12 @@ static uint8_t *decode_frame(AVFormatContext *fmt, int stream, const AVCodec *co
         av_seek_frame(fmt, -1, (int64_t)(at * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
     }
     bool got = false;
-    for (int n = 0; n < 600 && !got && av_read_frame(fmt, packet) >= 0; n++) {
+    for (int n = 0; n < 600 && !got && !stop_thumbnail(deadline) && av_read_frame(fmt, packet) >= 0; n++) {
         if (packet->stream_index == stream && avcodec_send_packet(ctx, packet) >= 0)
             got = avcodec_receive_frame(ctx, frame) >= 0;
         av_packet_unref(packet);
     }
-    if (!got && avcodec_send_packet(ctx, NULL) >= 0)
+    if (!got && !stop_thumbnail(deadline) && avcodec_send_packet(ctx, NULL) >= 0)
         got = avcodec_receive_frame(ctx, frame) >= 0;
     if (!got || frame->width <= 0 || frame->height <= 0)
         goto out;
@@ -210,8 +223,21 @@ out:
  * picture (or this isn't Windows). */
 static void probe(const char *path, int side, ph_thumb *t)
 {
-    AVFormatContext *fmt = NULL;
-    if (avformat_open_input(&fmt, path, NULL, NULL) < 0)
+    uint64_t deadline = ph_metrics_now_ms() + 3000;
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt)
+        return;
+    fmt->interrupt_callback = (AVIOInterruptCB){stop_thumbnail, &deadline};
+    fmt->probesize = 4 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    AVDictionary *options = NULL;
+    if (av_dict_set(&options, "protocol_whitelist", "file", 0) < 0) {
+        avformat_free_context(fmt);
+        return;
+    }
+    int opened = avformat_open_input(&fmt, path, NULL, &options);
+    av_dict_free(&options);
+    if (opened < 0)
         return;
     if (avformat_find_stream_info(fmt, NULL) >= 0) {
         if (t->kind != PH_THUMB_IMAGE && fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0)
@@ -228,7 +254,7 @@ static void probe(const char *path, int side, ph_thumb *t)
             }
             if (!t->rgba && codec)
                 t->rgba = decode_frame(fmt, stream, codec, side, t->kind == PH_THUMB_VIDEO ? t->duration : 0,
-                                       &t->width, &t->height);
+                                       &deadline, &t->width, &t->height);
         }
     }
     avformat_close_input(&fmt);
@@ -255,7 +281,7 @@ static void *worker(void *unused)
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 #endif
     pthread_mutex_lock(&T.lock);
-    while (!T.stop) {
+    while (!atomic_load(&T.stop)) {
         job *next = NULL;
         for (int i = 0; i < JOBS; i++)
             if (T.jobs[i].state == JOB_QUEUED && (!next || T.jobs[i].stamp > next->stamp))
@@ -288,7 +314,7 @@ void ph_thumbs_start(void)
 {
     pthread_mutex_lock(&T.lock);
     if (!T.running) {
-        T.stop = false;
+        atomic_store(&T.stop, false);
         T.running = pthread_create(&T.thread, NULL, worker, NULL) == 0;
     }
     pthread_mutex_unlock(&T.lock);
@@ -298,7 +324,7 @@ void ph_thumbs_stop(void)
 {
     pthread_mutex_lock(&T.lock);
     bool running = T.running;
-    T.stop = true;
+    atomic_store(&T.stop, true);
     pthread_cond_broadcast(&T.wake);
     pthread_mutex_unlock(&T.lock);
     if (running)
@@ -315,7 +341,8 @@ void ph_thumbs_stop(void)
 bool ph_thumbs_take(const char *path, int side, ph_thumb *out)
 {
     memset(out, 0, sizeof *out);
-    if (!path || !path[0] || strlen(path) >= sizeof T.jobs[0].path)
+    if (!path || !ph_path_absolute(path) || strlen(path) >= sizeof T.jobs[0].path ||
+        side < 1 || side > 4096)
         return false;
     ph_thumbs_start();
     pthread_mutex_lock(&T.lock);

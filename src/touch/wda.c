@@ -13,6 +13,64 @@ struct ph_wda {
     void *user;
 };
 
+static bool ascii_alnum(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool valid_host(const char *host)
+{
+    if (!host || !host[0] || strlen(host) > 253)
+        return false;
+    for (const char *p = host; *p; p++) {
+        if (!ascii_alnum(*p) && *p != '.' && *p != '-' && *p != ':' && *p != '%')
+            return false;
+    }
+    return true;
+}
+
+int ph_wda_parse_endpoint(const char *text, char *host, size_t cap, int *port)
+{
+    if (!text || !text[0] || !host || !port)
+        return -1;
+    const char *start = text;
+    const char *end = text + strlen(text);
+    const char *service = NULL;
+    if (*text == '[') {
+        start++;
+        end = strchr(start, ']');
+        if (!end || (end[1] && end[1] != ':'))
+            return -1;
+        service = end[1] == ':' ? end + 2 : NULL;
+    } else {
+        const char *colon = strchr(text, ':');
+        if (colon && !strchr(colon + 1, ':')) {
+            end = colon;
+            service = colon + 1;
+        }
+    }
+    size_t len = (size_t)(end - start);
+    if (len == 0 || len >= cap)
+        return -1;
+    memcpy(host, start, len);
+    host[len] = '\0';
+    if (!valid_host(host))
+        return -1;
+    int parsed = 8100;
+    if (service) {
+        parsed = 0;
+        for (const char *p = service; *p; p++) {
+            if (*p < '0' || *p > '9' || parsed > 6553)
+                return -1;
+            parsed = parsed * 10 + (*p - '0');
+        }
+        if (parsed == 0 || parsed > 65535)
+            return -1;
+    }
+    *port = parsed;
+    return 0;
+}
+
 static bool format_number(char *dst, size_t cap, double value)
 {
     int n;
@@ -32,17 +90,17 @@ static int ph_wda_post(ph_wda *wda, const char *path, const char *body)
     size_t body_len, header_len, total;
     uint8_t *message;
     int n, rc;
-
     if (!wda || !wda->send || !wda->host || !path || !body)
         return -1;
+    const char *open = strchr(wda->host, ':') ? "[" : "";
     body_len = strlen(body);
     n = snprintf(header, sizeof header,
                  "POST %s HTTP/1.1\r\n"
-                 "Host: %s:%d\r\n"
+                 "Host: %s%s%s:%d\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "\r\n",
-                 path, wda->host, wda->port, body_len);
+                 path, open, wda->host, *open ? "]" : "", wda->port, body_len);
     if (n < 0 || (size_t)n >= sizeof header)
         return -1;
     header_len = (size_t)n;
@@ -74,7 +132,7 @@ ph_wda *ph_wda_create(const char *host, int port)
     ph_wda *wda;
     size_t n;
 
-    if (!host || host[0] == '\0')
+    if (!valid_host(host) || port <= 0 || port > 65535)
         return NULL;
     wda = calloc(1, sizeof *wda);
     if (!wda)
@@ -109,34 +167,167 @@ void ph_wda_set_send(ph_wda *wda, int (*send)(void *user, const uint8_t *data, s
 
 int ph_wda_create_session(ph_wda *wda)
 {
-    return ph_wda_post(wda, "/session",
-                       "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\"}}}");
+    if (!wda)
+        return -1;
+    wda->session_id[0] = '\0';
+    if (ph_wda_post(wda, "/session",
+                    "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\"}}}") != 0) {
+        wda->session_id[0] = '\0';
+        return -1;
+    }
+    return wda->session_id[0] ? 0 : -1;
+}
+
+static const char *json_space(const char *p)
+{
+    return p + strspn(p, " \t\r\n");
+}
+
+/* Returns just past the closing quote. The caller compares the raw contents
+ * only for protocol member names and the ASCII session identifier. */
+static const char *json_string(const char *p)
+{
+    if (*p++ != '"')
+        return NULL;
+    while (*p && *p != '"') {
+        if ((unsigned char)*p < 32)
+            return NULL;
+        if (*p++ != '\\')
+            continue;
+        if (*p == 'u') {
+            p++;
+            for (int i = 0; i < 4; i++) {
+                if (!*p || !strchr("0123456789abcdefABCDEF", *p++))
+                    return NULL;
+            }
+        } else if (!*p || !strchr("\"\\/bfnrt", *p++)) {
+            return NULL;
+        }
+    }
+    return *p ? p + 1 : NULL;
+}
+
+static const char *json_number(const char *p)
+{
+    if (*p == '-')
+        p++;
+    if (*p == '0') {
+        p++;
+    } else {
+        if (*p < '1' || *p > '9')
+            return NULL;
+        p += strspn(p, "0123456789");
+    }
+    if (*p == '.') {
+        size_t digits = strspn(++p, "0123456789");
+        if (!digits)
+            return NULL;
+        p += digits;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-')
+            p++;
+        size_t digits = strspn(p, "0123456789");
+        if (!digits)
+            return NULL;
+        p += digits;
+    }
+    return p;
+}
+
+enum json_member { JSON_IGNORE, JSON_ROOT, JSON_VALUE, JSON_SESSION };
+
+typedef struct json_response {
+    char session[sizeof ((ph_wda *)0)->session_id];
+} json_response;
+
+static bool json_key(const char *start, const char *end, const char *key)
+{
+    return (size_t)(end - start) == strlen(key) && memcmp(start, key, strlen(key)) == 0;
+}
+
+static const char *json_value(const char *p, int depth, enum json_member member,
+                              json_response *response)
+{
+    p = json_space(p);
+    if (depth > 24)
+        return NULL;
+    if (member == JSON_SESSION) {
+        if (strncmp(p, "null", 4) == 0)
+            return p + 4;
+        const char *end = json_string(p);
+        if (!end)
+            return NULL;
+        size_t n = (size_t)(end - p - 2);
+        if (!n || n >= sizeof response->session)
+            return NULL;
+        for (size_t i = 1; i <= n; i++) {
+            if (!ascii_alnum(p[i]) && p[i] != '-' && p[i] != '_')
+                return NULL;
+        }
+        if (response->session[0] &&
+            (strlen(response->session) != n || memcmp(response->session, p + 1, n) != 0))
+            return NULL;
+        memcpy(response->session, p + 1, n);
+        response->session[n] = '\0';
+        return end;
+    }
+    if (*p == '{' || *p == '[') {
+        bool object = *p == '{';
+        char closing = object ? '}' : ']';
+        p = json_space(p + 1);
+        if (*p == closing)
+            return p + 1;
+        for (;;) {
+            enum json_member child = JSON_IGNORE;
+            if (object) {
+                const char *after_key = json_string(p);
+                if (!after_key)
+                    return NULL;
+                if ((member == JSON_ROOT || member == JSON_VALUE) &&
+                    json_key(p, after_key, "\"sessionId\""))
+                    child = JSON_SESSION;
+                if (member == JSON_ROOT && json_key(p, after_key, "\"value\""))
+                    child = JSON_VALUE;
+                p = json_space(after_key);
+                if (*p++ != ':')
+                    return NULL;
+            }
+            p = json_value(p, depth + 1, child, response);
+            if (!p)
+                return NULL;
+            p = json_space(p);
+            if (*p == closing)
+                return p + 1;
+            if (*p++ != ',')
+                return NULL;
+            p = json_space(p);
+        }
+    }
+    if (*p == '"')
+        return json_string(p);
+    if (strncmp(p, "true", 4) == 0 || strncmp(p, "null", 4) == 0)
+        return p + 4;
+    if (strncmp(p, "false", 5) == 0)
+        return p + 5;
+    return json_number(p);
+}
+
+static bool parse_response(const char *body, json_response *response)
+{
+    if (!body || *json_space(body) != '{')
+        return false;
+    const char *end = json_value(body, 0, JSON_ROOT, response);
+    return end && !*json_space(end);
 }
 
 int ph_wda_note_response(ph_wda *wda, const char *http_body)
 {
-    const char *mark = "\"sessionId\":\"";
-    const char *start, *end;
-    size_t n, i;
-
-    if (!wda || !http_body)
+    json_response response = {0};
+    if (!wda || !parse_response(http_body, &response) || !response.session[0])
         return -1;
-    start = strstr(http_body, mark);
-    if (!start)
-        return -1;
-    start += strlen(mark);
-    end = strchr(start, '"');
-    if (!end || end == start)
-        return -1;
-    n = (size_t)(end - start);
-    if (n >= sizeof wda->session_id)
-        return -1;
-    for (i = 0; i < n; i++) {
-        if (start[i] == '\r' || start[i] == '\n')
-            return -1;
-    }
-    memcpy(wda->session_id, start, n);
-    wda->session_id[n] = '\0';
+    memcpy(wda->session_id, response.session, sizeof response.session);
     return 0;
 }
 

@@ -99,6 +99,7 @@ typedef struct ph_workspace_live {
     char pc[64], phone[128], address[96], code[40], folder[128], detail[256], active_file[128];
     char incoming_file[128];
     uint64_t incoming_bytes, incoming_size;
+    uint64_t sending_id, receiving_id; /* active history rows, zero when unavailable */
     int percent, receiving_done, receiving_total, volume;
     unsigned unread_files;
     ph_check_snapshot check;
@@ -109,16 +110,15 @@ typedef struct ph_workspace_control {
     int action;
     uint64_t item, revision;
     char name[96];
-    char value[256];
-    bool editable, toggle, checked, focused, sensitive;
+    char value[768];
+    size_t text_cursor;
+    bool editable, toggle, checked, focused, sensitive, disabled, static_text, window_action;
 } ph_workspace_control;
 
 int ph_workspace_accessible_count(const ph_workspace *ui);
 bool ph_workspace_accessible_control(const ph_workspace *ui, int index, ph_workspace_control *out);
-#ifdef _WIN32
 bool ph_workspace_accessible_invoke(ph_workspace *ui, const ph_workspace_control *control,
                                     bool focus_only, const char *value);
-#endif
 
 ph_workspace *ph_workspace_create(void);
 void ph_workspace_destroy(ph_workspace *ui);
@@ -148,6 +148,7 @@ const char *ph_workspace_device(const ph_workspace *ui);
 const char *ph_workspace_value(const ph_workspace *ui);
 void ph_workspace_open_section(ph_workspace *ui, int section);
 void ph_workspace_open_history(ph_workspace *ui, bool received);
+bool ph_workspace_received_list_visible(const ph_workspace *ui);
 void ph_workspace_set_send_count(ph_workspace *ui, size_t count);
 bool ph_workspace_target(ph_workspace *ui, ph_workspace_action action, int *x, int *y);
 /* The confirm button of the question showing now (Cancel sending?, …). */
